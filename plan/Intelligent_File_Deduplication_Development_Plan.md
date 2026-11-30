@@ -502,6 +502,7 @@ Embedded dates may not contain timezone information. Preserve the original date 
 - Keep/move recommendations.
 - Duplicate relocation and zero-byte relocation.
 - Dry-run mode, rollback manifest, and JSON reports.
+
 ### Version 2.0
 
 - Image perceptual hashing.
