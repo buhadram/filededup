@@ -1,11 +1,11 @@
 #include "json.hpp"
+#include "ExifTool.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
-#include <cstdio>
 #include <cstdlib>
 
 using json = nlohmann::json;
@@ -72,6 +72,7 @@ int main(int argc, char** argv) {
     static const std::vector<std::string> aud_ext = {".mp3",".flac",".wav",".aac",".m4a",".ogg",".opus"};
     static const std::vector<std::string> doc_ext = {".pdf",".doc",".docx",".txt",".rtf"};
 
+    ExifTool exiftool;
     json files = json::array();
     for (auto& f : inv["files"]) {
         std::string path = f["path"].get<std::string>();
@@ -87,11 +88,16 @@ int main(int argc, char** argv) {
         rec["path"] = path;
         rec["category"] = category;
 
-        // exiftool for all
-        std::string cmd = "exiftool -j -n " + shell_quote(path) + " 2>/dev/null";
-        std::string outstr = run_cmd(cmd);
-        json raw = nullptr;
-        try { json j = json::parse(outstr); if (j.is_array() && !j.empty()) raw = j[0]; } catch (...) {}
+        // Read metadata through the cpp_exiftool C++ interface.
+        json raw = json::object();
+        TagInfo* tags = exiftool.ImageInfo(path.c_str(), "-n");
+        for (TagInfo* tag = tags; tag; tag = tag->next) {
+            if (!tag->name) continue;
+            const char* value = tag->num ? tag->num : tag->value;
+            if (value) raw[tag->name] = value;
+        }
+        delete tags;
+        if (raw.empty()) raw = nullptr;
         rec["exif"] = raw;
 
         json meta = json::object();

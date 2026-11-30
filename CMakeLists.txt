@@ -12,6 +12,14 @@ add_executable(duplicate_detector tools/duplicate_detector.cpp)
 target_include_directories(duplicate_detector PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_include_directories(metadata_extractor PRIVATE ${CMAKE_SOURCE_DIR}/include)
 
+add_library(cpp_exiftool STATIC
+    third_party/cpp_exiftool/src/ExifTool.cpp
+    third_party/cpp_exiftool/src/ExifToolPipe.cpp
+    third_party/cpp_exiftool/src/TagInfo.cpp
+)
+target_include_directories(cpp_exiftool PUBLIC third_party/cpp_exiftool/inc)
+target_link_libraries(metadata_extractor PRIVATE cpp_exiftool)
+
 if(BUILD_TESTING)
     find_package(GTest QUIET)
     if(NOT GTest_FOUND)

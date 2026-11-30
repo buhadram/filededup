@@ -34,7 +34,7 @@ The system consists of independent tools connected through standardized JSON int
 
 JSON is the contract between tools. Each tool reads an input manifest and writes an output manifest; modules should not depend on one another's internal C++ classes.
 
-Creation date: for media files, first try to extract dates from embedded metadata (for example EXIF, XMP, and MP4/MKV container atoms). Filesystem timestamps may be recorded separately for reporting or scoring, but must not be treated as embedded dates or used by the renamer. Use suitable libraries where practical; otherwise invoke tools such as ExifTool or FFprobe as subprocesses. Do not require compiling or linking these standalone tools into the application.
+Creation date: for media files, first try to extract dates from embedded metadata (for example EXIF, XMP, and MP4/MKV container atoms). Filesystem timestamps may be recorded separately for reporting or scoring, but must not be treated as embedded dates or used by the renamer. Use suitable libraries where practical; otherwise invoke tools such as ExifTool or FFprobe as subprocesses (popen). Do not require compiling or linking these standalone tools into the application.
 
 ## 3. Tool Specifications
 
