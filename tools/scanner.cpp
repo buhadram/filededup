@@ -33,6 +33,10 @@ int main(int argc, char** argv) {
     std::string out = "file_inventory.json";
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+        if (a == "--help" || a == "-h") {
+            std::cout << "Usage: filededup [roots...] [--output file_inventory.json]\n";
+            return 0;
+        }
         if (a == "--output" && i + 1 < argc) { out = argv[++i]; }
         else roots.push_back(a);
     }
