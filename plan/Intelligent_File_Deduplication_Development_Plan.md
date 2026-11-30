@@ -10,6 +10,8 @@ Develop a modular set of file-management tools designed to scan, analyze, identi
 - Identify potential duplicate media files, including files with different names or encodings.
 - Recommend the best file to retain using configurable scoring criteria.
 - Move duplicate candidates to a designated review directory instead of deleting them.
+- Use any optimized and efficient disk I/O
+- Use multithreading if possible
 - Identify zero-byte files and move them to a separate directory.
 - Rename files using dates extracted from embedded metadata.
 - Optionally convert renamed filenames to lowercase, controlled by a command-line argument (default: preserve original case).
@@ -30,10 +32,9 @@ The system consists of independent tools connected through standardized JSON int
 | Tool 6 — File Renamer | Rename files using embedded creation dates; optionally lowercase names via an argument. |
 | Tool 7 — Audit / Reporter | Generate reports and operation history. |
 
-JSON is the contract between tools. Each tool reads an input manifest and writes an output manifest; modules should not depend on one another's internal Python classes.
+JSON is the contract between tools. Each tool reads an input manifest and writes an output manifest; modules should not depend on one another's internal C++ classes.
 
-Creation date: for media file, try to extract creation date from embedded metadata (EXIF, XMP, container atoms for MP4/MKV/WAV, for example) as possible.  The last resort for creation date is from filesystem itself.
-The tools may need to use external command-line utilities such as exiftool or ffprobe (try to internally compile and link the modules, if possible.  Otherwise, call them as subprocess)
+Creation date: for media files, first try to extract dates from embedded metadata (for example EXIF, XMP, and MP4/MKV container atoms). Filesystem timestamps may be recorded separately for reporting or scoring, but must not be treated as embedded dates or used by the renamer. Use suitable libraries where practical; otherwise invoke tools such as ExifTool or FFprobe as subprocesses. Do not require compiling or linking these standalone tools into the application.
 
 ## 3. Tool Specifications
 
@@ -128,15 +129,17 @@ Overall score: S = sum(w_i × s_i), where S is the overall score, w_i is the fac
 
 #### Illustrative duplicate-photo evaluation
 
-| Factor | File A | File B | File C |
-| --- | --- | --- | --- |
-| Metadata | 100 | 10 | 60 |
-| Original date | 100 | 0 | 80 |
-| Resolution | 100 | 70 | 100 |
-| Format | 100 | 80 | 80 |
-| Information richness | 100 | 60 | 90 |
+| Factor | Weight | File A | File B | File C |
+| --- | --- | --- | --- | --- |
+| Metadata completeness | 30% | 100 | 10 | 60 |
+| Original date | 20% | 100 | 0 | 80 |
+| Resolution | 20% | 100 | 70 | 100 |
+| Format | 10% | 100 | 80 | 80 |
+| Information richness | 10% | 100 | 60 | 90 |
+| Filesystem timestamp reliability | 5% | 100 | 50 | 80 |
+| Filename quality | 5% | 100 | 50 | 90 |
 
-Illustrative recommendation: File A (98/100) — keep; File B (35/100) — move to review; File C (81/100) — move to review. These are sample scores only.
+Using the weighted-sum formula above, the rounded scores are File A 100, File B 36, and File C 80. These scores illustrate calculation only; a separate configurable confidence/score-gap policy determines whether a group is marked REVIEW or eligible for relocation.
 
 #### Evaluator safeguards
 
@@ -150,10 +153,10 @@ Illustrative recommendation: File A (98/100) — keep; File B (35/100) — move 
 - If scores are close, mark the group for manual review.
 | Classification | Meaning |
 | --- | --- |
-| KEEP | Recommended original. |
-| REVIEW | Ambiguous result; manual decision required. |
-| DUPLICATE | Strong candidate for relocation. |
-| POSSIBLE_DUPLICATE | Similar content, not proven identical. |
+| KEEP | File recommended to retain; never moved by the organizer. |
+| REVIEW | Ambiguous result; manual decision required and no automatic move. |
+| DUPLICATE | Exact-match non-keeper eligible for relocation when dry-run is disabled. |
+| POSSIBLE_DUPLICATE | Similar content, not proven identical; report for review and never move automatically. |
 
 Output: duplicate_recommendations.json
 
@@ -197,7 +200,9 @@ Output: file_operations.json
 
 ### 3.6 Tool 6 — Metadata-Based File Renamer
 
-Purpose: rename files using embedded creation/capture dates. This tool should run independently from duplicate detection. It's optional depending on the control set by user. The default is not to rename (leave file as is)
+
+Purpose: Renamer is optional. If is set, rename files using embedded creation/capture dates, if any. Do not rename file based on the filesystem's creation date as it might be bogus/not accurate.
+ This tool should run independently from duplicate detection. It's optional depending on the control set by user. The default is not to rename (leave file as is)
 
 Recommended naming format: YYYY-MM-DD_hh-mm-ss_original-name.extension
 
@@ -205,14 +210,15 @@ Recommended naming format: YYYY-MM-DD_hh-mm-ss_original-name.extension
 | --- | --- |
 | Original filename | IMG_1234.JPG |
 | Embedded date | 2024:05:17 14:32:45 |
-| New filename | 2024-05-17_14-32-45_img_1234.jpg |
+| New filename (default, preserve case) | 2024-05-17_14-32-45_IMG_1234.JPG |
+| New filename (`--lowercase`) | 2024-05-17_14-32-45_img_1234.jpg |
 
 #### Renaming rules
 
 1. Extract the best available embedded creation date.
-1. Prioritize original capture/recording date over digitization or modification dates.
+1. Prefer the original capture/recording date. Do not use digitization dates or filesystem modification/creation dates for renaming.
 1. Do not rename files without valid embedded creation-date metadata.
-1. Convert the entire filename to lowercase, including extension.
+1. Convert the entire filename to lowercase, including extension, if a flag is to do so is set by user.
 1. Preserve extension, changing only letter case.
 1. Avoid collisions by appending a deterministic suffix.
 1. Never overwrite existing files.
@@ -220,8 +226,8 @@ Recommended naming format: YYYY-MM-DD_hh-mm-ss_original-name.extension
 1. Record every rename.
 | File type | Date priority |
 | --- | --- |
-| Images | EXIF DateTimeOriginal → DateTimeDigitized |
-| Videos | Embedded creation_time → format creation_time |
+| Images | EXIF DateTimeOriginal; no fallback to DateTimeDigitized |
+| Videos | Embedded capture/recording date; use container creation_time only when it represents the original recording time |
 | Audio | Recording date, with configurable policy |
 | Documents | Embedded creation date |
 
@@ -238,10 +244,10 @@ Do not substitute filesystem timestamps for missing embedded dates.
 Example usage:
 ```bash
 # Rename using embedded dates, preserving filename case
-python file_renamer.py --input file_inventory.json --metadata file_metadata.json
+filededup file_renamer.cpp --input file_inventory.json --metadata file_metadata.json
 
 # Rename using embedded dates and lowercase the full filename
-python file_renamer.py --input file_inventory.json --metadata file_metadata.json --lowercase
+filededup file_renamer.cpp --input file_inventory.json --metadata file_metadata.json --lowercase
 ```
 
 
@@ -290,8 +296,8 @@ JSON is the system's communication contract. Every tool should use versioned man
     "extension": ".JPG",
     "size_bytes": 4521980,
     "filesystem": {
-      "created_time": "2024-05-17T14:32:45",
-      "modified_time": "2024-05-17T14:32:45"
+      "created_time": {"value": "2024-05-17T14:32:45", "timezone_status": "unknown"},
+      "modified_time": {"value": "2024-05-17T14:32:45", "timezone_status": "unknown"}
     },
     "sha256": null,
     "metadata_status": "pending"
@@ -324,7 +330,7 @@ JSON is the system's communication contract. Every tool should use versioned man
     "group_id": "dup_000001",
     "keep_file_id": "file_000001",
     "move_file_ids": ["file_000125", "file_000890"],
-    "decision": "automatic_candidate",
+    "decision": "DUPLICATE",
     "scores": {
       "file_000001": 98,
       "file_000125": 35,
@@ -375,7 +381,7 @@ The renamer should be independently executable and may reuse scanner and metadat
 
 | Component | Technology |
 | --- | --- |
-| Core implementation | Python 3.12+ |
+| Core implementation | Modern C++  |
 | JSON | Standard json library |
 | Schema validation | Pydantic / JSON Schema |
 | Hashing | hashlib |
@@ -386,8 +392,8 @@ The renamer should be independently executable and may reuse scanner and metadat
 | Audio metadata | Mutagen |
 | PDF metadata | pypdf |
 | Parallel processing | concurrent.futures |
-| Logging | Python logging |
-| Testing | pytest |
+| Logging | C++ logging |
+| Testing | Googletest |
 | Optional GUI | Qt6 / PySide6 |
 | Configuration | YAML or JSON |
 
@@ -408,31 +414,31 @@ file_manager/
 │   ├── recommendations.schema.json
 │   └── operations.schema.json
 ├── tools/
-│   ├── scanner.py
-│   ├── metadata_extractor.py
-│   ├── duplicate_detector.py
-│   ├── duplicate_evaluator.py
-│   ├── file_organizer.py
-│   ├── file_renamer.py
-│   └── reporter.py
+│   ├── scanner.cpp
+│   ├── metadata_extractor.cpp
+│   ├── duplicate_detector.cpp
+│   ├── duplicate_evaluator.cpp
+│   ├── file_organizer.cpp
+│   ├── file_renamer.cpp
+│   └── reporter.cpp
 ├── core/
-│   ├── json_interface.py
-│   ├── file_identity.py
-│   ├── hashing.py
-│   ├── metadata_rules.py
-│   ├── scoring_engine.py
-│   ├── transaction_manager.py
-│   └── logger.py
+│   ├── json_interface.cpp
+│   ├── file_identity.cpp
+│   ├── hashing.cpp
+│   ├── metadata_rules.cpp
+│   ├── scoring_engine.cpp
+│   ├── transaction_manager.cpp
+│   └── logger.cpp
 ├── workflows/
-│   ├── duplicate_workflow.py
-│   └── rename_workflow.py
+│   ├── duplicate_workflow.cpp
+│   └── rename_workflow.cpp
 ├── tests/
-│   ├── test_scanner.py
-│   ├── test_metadata.py
-│   ├── test_duplicates.py
-│   ├── test_scoring.py
-│   ├── test_organizer.py
-│   └── test_renamer.py
+│   ├── test_scanner.cpp
+│   ├── test_metadata.cpp
+│   ├── test_duplicates.cpp
+│   ├── test_scoring.cpp
+│   ├── test_organizer.cpp
+│   └── test_renamer.cpp
 ├── workspace/
 │   ├── inventory/
 │   ├── metadata/
@@ -440,7 +446,7 @@ file_manager/
 │   ├── recommendations/
 │   └── operations/
 ├── reports/
-└── main.py
+└── main.cpp
 ```
 
 ## 8. Development Phases
@@ -495,7 +501,6 @@ Embedded dates may not contain timezone information. Preserve the original date 
 - Metadata-based duplicate scoring.
 - Keep/move recommendations.
 - Duplicate relocation and zero-byte relocation.
-- Metadata-based date renaming and lowercase names.
 - Dry-run mode, rollback manifest, and JSON reports.
 ### Version 2.0
 
@@ -503,10 +508,12 @@ Embedded dates may not contain timezone information. Preserve the original date 
 - Video frame similarity.
 - Audio fingerprinting.
 - More advanced scoring.
+- Stretch goal: metadata-based date renaming.
+- Optional and not essential: `--lowercase` option for the metadata renamer.
 - Qt6 review interface.
 ## 11. Architectural Recommendations
 
-1. JSON is the public interface between tools. Modules should be independently executable and avoid coupling through internal Python objects.
+1. JSON is the public interface between tools. Modules should be independently executable and avoid coupling through internal C++ objects.
 1. A shared file-identity and transaction system is essential to avoid inconsistent references when files are moved or renamed.
 1. The recommendation engine must be explainable: every keep/move decision should include a score, confidence, and human-readable reasons.
 This architecture should scale to large archives and remain extensible as new file formats and detection techniques are added.
@@ -521,10 +528,10 @@ Settle these choices before implementation, or use the suggested defaults:
 | User interface | CLI engine first; Qt6 GUI later |
 | Media support | Images, videos, audio, documents |
 | Duplicate handling | Always move candidates to review; never auto-delete |
-| Implementation | Python core + future Qt6 interface |
+| Implementation | C++ plus future Qt6 interface |
 
 ### Recommended starting configuration
 
-Linux, Python core with a future Qt6 interface, JSON-based module communication, and conservative file relocation. This provides a robust foundation while keeping the system extensible.
+Linux, C++ with a future Qt6 interface, JSON-based module communication, and conservative file relocation. This provides a robust foundation while keeping the system extensible.
 
 ### Future Design Goals
