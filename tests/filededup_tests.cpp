@@ -122,6 +122,9 @@ TEST_F(FileDedupCliTest, SkipsSymbolicLinks) {
 }
 
 TEST_F(FileDedupCliTest, ExtractsImageAndVideoMetadata) {
+#ifndef METADATA_EXTRACTOR_EXECUTABLE
+    GTEST_SKIP() << "metadata_extractor target is disabled (third_party/cpp_exiftool not present)";
+#else
     const fs::path input_dir = temp_dir / "media";
     const fs::path mock_bin = temp_dir / "mock-bin";
     fs::create_directories(input_dir);
@@ -171,6 +174,7 @@ TEST_F(FileDedupCliTest, ExtractsImageAndVideoMetadata) {
     EXPECT_EQ(video.at("metadata").at("height"), 1080);
     EXPECT_EQ(video.at("metadata").at("video_codec"), "h264");
     EXPECT_EQ(video.at("metadata").at("frame_rate"), "30/1");
+#endif
 }
 
 }  // namespace

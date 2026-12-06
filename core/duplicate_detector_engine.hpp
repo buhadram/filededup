@@ -1,0 +1,52 @@
+#pragma once
+
+#include "json.hpp"
+
+#include <cstddef>
+#include <string>
+
+namespace filededup {
+
+struct DetectorConfig {
+    std::size_t threads = 0;  // 0 = auto (hardware_concurrency)
+
+    // Stage toggles
+    bool enable_exact = true;
+    bool enable_image_similarity = true;
+    bool enable_video_similarity = true;
+    bool enable_audio_similarity = true;
+
+    // Exact hashing optimization
+    std::size_t partial_hash_chunk_bytes = 65536;  // 64 KiB head + 64 KiB tail
+
+    // Image similarity settings
+    std::string image_algorithm = "both";  // "both", "phash", "dhash"
+    int image_threshold = 8;               // max pHash Hamming distance (0..64)
+    int image_dhash_threshold = 10;        // max dHash Hamming distance (0..64)
+    double image_aspect_tolerance = 0.15;  // max relative aspect ratio diff
+
+    // Video similarity settings
+    double video_duration_tolerance_seconds = 2.0;
+    double video_duration_tolerance_ratio = 0.05;
+    int video_frames = 5;
+    int video_frame_threshold = 10;        // max average frame pHash Hamming distance
+    bool video_audio_fp = true;
+
+    // Audio similarity settings
+    double audio_duration_tolerance_seconds = 2.0;
+    double audio_duration_tolerance_ratio = 0.05;
+    double audio_fp_threshold = 0.85;      // min normalized bitwise similarity (0..1)
+
+    // Optional upstream paths recorded in output manifest
+    std::string inventory_source;
+    std::string metadata_source;
+};
+
+class DuplicateDetectorEngine {
+public:
+    static nlohmann::json run(const nlohmann::json& inventory_manifest,
+                              const nlohmann::json& metadata_manifest,
+                              const DetectorConfig& config = DetectorConfig{});
+};
+
+}  // namespace filededup
