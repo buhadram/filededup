@@ -638,6 +638,54 @@ TEST_F(DuplicateDetectorTest, AudioMetadataFallbackMatchesNormalizedArtistTitle)
     EXPECT_TRUE(grp.at("details").at("metadata_match").at("artist").get<bool>());
 }
 
+TEST_F(DuplicateDetectorTest, IgnoresMetadataFileIdsThatPointAtDifferentPaths) {
+    const fs::path img1 = temp_dir / "p1.bmp";
+    const fs::path img2 = temp_dir / "p2.bmp";
+    const fs::path img3 = temp_dir / "p3_small.bmp";
+    write_bmp_24(img1, 128, 96, scene_landscape);
+    fs::copy_file(img1, img2);
+    write_bmp_24(img3, 64, 48, scene_landscape);
+
+    const fs::path unrelated = temp_dir / "notes.txt";
+    {
+        std::ofstream ofs(unrelated);
+        ofs << "not an image\n";
+    }
+
+    auto inv = make_inventory({
+        {"file_000001", img1},
+        {"file_000002", img2},
+        {"file_000003", img3},
+    });
+    // Same file_ids as the images, but these records describe other files.
+    // The resized BMP must stay an image; a document category must not stick.
+    json meta = {
+        {"schema_version", "1.0"},
+        {"files", json::array({
+            {{"file_id", "file_000001"}, {"path", unrelated.string()}, {"category", "other"}, {"metadata", json::object()}},
+            {{"file_id", "file_000002"}, {"path", unrelated.string()}, {"category", "other"}, {"metadata", json::object()}},
+            {{"file_id", "file_000003"}, {"path", unrelated.string()}, {"category", "document"}, {"metadata", json::object()}}
+        })}
+    };
+
+    json out = filededup::DuplicateDetectorEngine::run(inv, meta);
+    EXPECT_EQ(out.at("summary").at("exact_groups"), 1);
+    EXPECT_EQ(out.at("summary").at("similar_image_groups"), 1);
+
+    // A path that is the same file, including a redundant "./", still applies.
+    json matching_meta = {
+        {"schema_version", "1.0"},
+        {"files", json::array({
+            {{"file_id", "file_000003"},
+             {"path", (img3.parent_path() / "." / img3.filename()).string()},
+             {"category", "document"},
+             {"metadata", json::object()}}
+        })}
+    };
+    json suppressed = filededup::DuplicateDetectorEngine::run(inv, matching_meta);
+    EXPECT_EQ(suppressed.at("summary").at("similar_image_groups"), 0);
+}
+
 // =============================================================================
 // 6. CLI End-to-End Integration
 // =============================================================================

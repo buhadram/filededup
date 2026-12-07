@@ -69,6 +69,35 @@ bool is_audio_ext(const std::string& ext) {
     return kExts.count(ext) > 0;
 }
 
+// file_id is only unique within one scan. A metadata manifest from another
+// inventory can reuse the same ids for different files, so a path (when present)
+// must identify the inventory file before its category or tags are trusted.
+bool metadata_record_matches_file(const json& meta, const std::string& inventory_path) {
+    if (!meta.is_object() || !meta.contains("path") || !meta["path"].is_string()) return true;
+    const std::string meta_path = meta["path"].get<std::string>();
+    if (meta_path.empty()) return true;
+
+    const fs::path inventory(inventory_path);
+    const fs::path recorded(meta_path);
+    std::error_code exists_a;
+    std::error_code exists_b;
+    if (fs::exists(inventory, exists_a) && fs::exists(recorded, exists_b)) {
+        std::error_code canon_a;
+        std::error_code canon_b;
+        const fs::path ca = fs::weakly_canonical(inventory, canon_a);
+        const fs::path cb = fs::weakly_canonical(recorded, canon_b);
+        if (!canon_a && !canon_b) return ca == cb;
+    }
+
+    auto normalize = [](const fs::path& p) {
+        std::error_code ec;
+        fs::path abs = fs::absolute(p, ec);
+        if (ec) abs = p;
+        return abs.lexically_normal();
+    };
+    return normalize(inventory) == normalize(recorded);
+}
+
 struct DisjointSet {
     std::vector<std::size_t> parent;
 
@@ -249,7 +278,7 @@ json DuplicateDetectorEngine::run(const json& inventory_manifest,
             }
 
             auto mit = meta_by_id.find(rec.file_id);
-            if (mit != meta_by_id.end()) {
+            if (mit != meta_by_id.end() && metadata_record_matches_file(mit->second, rec.path)) {
                 rec.meta_record = mit->second;
                 if (rec.meta_record.contains("category") && rec.meta_record["category"].is_string()) {
                     rec.category = to_lower_ascii(rec.meta_record["category"].get<std::string>());
