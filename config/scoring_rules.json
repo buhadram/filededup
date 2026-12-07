@@ -1,0 +1,12 @@
+{
+  "weights": {
+    "metadata_completeness": 0.30,
+    "original_date": 0.20,
+    "resolution": 0.20,
+    "format_quality": 0.10,
+    "information_richness": 0.10,
+    "filesystem_timestamp": 0.05,
+    "filename_quality": 0.05
+  },
+  "review_score_gap": 10
+}
