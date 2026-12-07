@@ -1,12 +1,14 @@
 #include "json.hpp"
-#include "ExifTool.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
+#include <map>
+#include <cstdio>
 #include <cstdlib>
+#include <cctype>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -53,16 +55,20 @@ static json get_field(const json& o, const std::vector<std::string>& keys) {
 int main(int argc, char** argv) {
     std::string input = "file_inventory.json";
     std::string out = "file_metadata.json";
+    bool input_provided = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--input" && i + 1 < argc) input = argv[++i];
-        else if (a == "--output" && i + 1 < argc) out = argv[++i];
+        if (a == "--input" && i + 1 < argc) { input = argv[++i]; input_provided = true; }
+        else if ((a == "--output" || a == "--out") && i + 1 < argc) out = argv[++i];
         else if (a == "--help" || a == "-h") {
             std::cout << "Usage: metadata_extractor --input file_inventory.json --output file_metadata.json\n";
             return 0;
         }
     }
 
+    if (!input_provided) {
+        std::cout << "No --input provided; using default input file: " << input << "\n";
+    }
     std::ifstream ifs(input);
     if (!ifs) { std::cerr << "Cannot open " << input << "\n"; return 1; }
     json inv; ifs >> inv;
@@ -72,8 +78,25 @@ int main(int argc, char** argv) {
     static const std::vector<std::string> aud_ext = {".mp3",".flac",".wav",".aac",".m4a",".ogg",".opus"};
     static const std::vector<std::string> doc_ext = {".pdf",".doc",".docx",".txt",".rtf"};
 
-    ExifTool exiftool;
+    std::string argfile = "/tmp/filededup_exif_args.txt";
+    {
+        std::ofstream af(argfile);
+        for (auto& f : inv["files"]) af << f["path"].get<std::string>() << "\n";
+    }
+    std::string cmd = "timeout 590 exiftool -j -n -@ " + shell_quote(argfile) + " 2>/dev/null";
+    std::string outstr = run_cmd(cmd);
+    json exif_arr = json::array();
+    try { exif_arr = json::parse(outstr); } catch (...) {}
+    std::map<std::string,json> exif_map;
+    if (exif_arr.is_array()) {
+        for (auto& r : exif_arr) {
+            if (r.is_object() && r.contains("SourceFile")) exif_map[r["SourceFile"].get<std::string>()] = r;
+        }
+    }
+
     json files = json::array();
+    size_t total = inv["files"].size();
+    size_t done = 0;
     for (auto& f : inv["files"]) {
         std::string path = f["path"].get<std::string>();
         std::string ext = lower_ext(path);
@@ -88,21 +111,13 @@ int main(int argc, char** argv) {
         rec["path"] = path;
         rec["category"] = category;
 
-        // Read metadata through the cpp_exiftool C++ interface.
-        json raw = json::object();
-        TagInfo* tags = exiftool.ImageInfo(path.c_str(), "-n");
-        for (TagInfo* tag = tags; tag; tag = tag->next) {
-            if (!tag->name) continue;
-            const char* value = tag->num ? tag->num : tag->value;
-            if (value) raw[tag->name] = value;
-        }
-        delete tags;
-        if (raw.empty()) raw = nullptr;
+        json raw = nullptr;
+        auto it = exif_map.find(path);
+        if (it != exif_map.end()) raw = it->second;
         rec["exif"] = raw;
 
         json meta = json::object();
         if (raw.is_object()) {
-            // common
             auto w = get_field(raw, {"ImageWidth","ExifImageWidth"});
             auto h = get_field(raw, {"ImageHeight","ExifImageHeight"});
             if (!w.is_null()) meta["width"] = w;
@@ -121,9 +136,8 @@ int main(int argc, char** argv) {
             if (!author.is_null()) meta["author"] = author;
         }
 
-        // ffprobe for video/audio
         if (category == "video" || category == "audio") {
-            std::string ffcmd = "ffprobe -v quiet -print_format json -show_format -show_streams " + shell_quote(path) + " 2>/dev/null";
+            std::string ffcmd = "timeout 60 ffprobe -v quiet -print_format json -show_format -show_streams " + shell_quote(path) + " 2>/dev/null";
             std::string ffout = run_cmd(ffcmd);
             json ff = nullptr;
             try { ff = json::parse(ffout); } catch (...) {}
@@ -151,6 +165,9 @@ int main(int argc, char** argv) {
 
         rec["metadata"] = meta;
         files.push_back(rec);
+        if (++done % 1000 == 0) {
+            std::cerr << "Processed " << done << " / " << total << "\n";
+        }
     }
 
     json manifest;

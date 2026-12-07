@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
     std::string meta_path = "file_metadata.json";
     std::string out_path = "duplicate_groups.json";
     bool metadata_explicitly_set = false;
+    bool inventory_explicitly_set = false;
 
     filededup::DetectorConfig config;
 
@@ -63,8 +64,9 @@ int main(int argc, char** argv) {
             if (arg == "-h" || arg == "--help") {
                 print_usage();
                 return 0;
-            } else if (arg == "--inventory") {
+            } else if (arg == "--inventory" || arg == "--input") {
                 inv_path = require_value(arg);
+                inventory_explicitly_set = true;
             } else if (arg == "--metadata") {
                 meta_path = require_value(arg);
                 metadata_explicitly_set = true;
@@ -147,6 +149,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!inventory_explicitly_set) {
+        std::cout << "No --input/--inventory provided; using default input file: " << inv_path << "\n";
+    }
     std::ifstream ifs(inv_path);
     if (!ifs) {
         std::cerr << "Cannot open inventory file: " << inv_path << "\n";
