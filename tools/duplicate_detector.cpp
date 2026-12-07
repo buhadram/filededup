@@ -1,206 +1,206 @@
+#include "duplicate_detector_engine.hpp"
 #include "json.hpp"
+
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <sstream>
 #include <string>
-#include <vector>
-#include <map>
-#include <set>
-#include <cstdio>
-#include <cstdlib>
-#include <cctype>
-#include <algorithm>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
-static std::string shell_quote(const std::string& s){ std::string out="'"; for(char c:s){ if(c=='\'') out+="'\\''"; else out+=c;} out+="'"; return out; }
-static std::string run_cmd(const std::string& cmd){ std::string r; FILE*p=popen(cmd.c_str(),"r"); if(!p) return r; char buf[4096]; while(fgets(buf,sizeof(buf),p)) r+=buf; pclose(p); return r; }
+namespace {
 
-static std::string lower_ext(const std::string& p){ std::string e=fs::path(p).extension().string(); for(auto&c:e) c=(char)std::tolower((unsigned char)c); return e; }
-
-static bool is_image(const std::string& e){ static std::vector<std::string> v={".jpg",".jpeg",".png",".tif",".tiff",".heic",".webp",".bmp",".gif"}; for(auto&x:v) if(x==e) return true; return false; }
-
-static long long file_size(const std::string& p){ std::error_code ec; return (long long)fs::file_size(p,ec); }
-
-static std::string sha256_of(const std::string& p){
-    std::string cmd = "sha256sum " + shell_quote(p) + " 2>/dev/null";
-    std::string r = run_cmd(cmd);
-    // first token
-    std::istringstream iss(r);
-    std::string h; iss >> h;
-    return h;
+void print_usage() {
+    std::cout
+        << "Usage: duplicate_detector [options]\n"
+        << "\n"
+        << "Options:\n"
+        << "  --inventory <path>                 Input inventory manifest (default: file_inventory.json)\n"
+        << "  --metadata <path>                  Optional metadata manifest (default: file_metadata.json)\n"
+        << "  --output <path>                    Output duplicate groups manifest (default: duplicate_groups.json)\n"
+        << "  --threads <N>                      Worker threads (default: auto)\n"
+        << "  --exact-only                       Run only exact SHA-256 duplicate detection\n"
+        << "  --no-exact                         Disable exact duplicate detection\n"
+        << "  --no-images                        Disable image similarity detection\n"
+        << "  --no-videos                        Disable video similarity detection\n"
+        << "  --no-audio                         Disable audio similarity detection\n"
+        << "  --image-algorithm <both|phash|dhash> Image perceptual hash mode (default: both)\n"
+        << "  --image-threshold <0..64>          Max image pHash Hamming distance (default: 8)\n"
+        << "  --image-dhash-threshold <0..64>    Max image dHash Hamming distance (default: 10)\n"
+        << "  --image-aspect-tolerance <float>   Max relative aspect ratio difference (default: 0.15)\n"
+        << "  --video-duration-tolerance <sec>   Max video duration difference in seconds (default: 2.0)\n"
+        << "  --video-frames <N>                 Number of video frames to sample (default: 5)\n"
+        << "  --video-frame-threshold <0..64>    Max avg video frame pHash distance (default: 10)\n"
+        << "  --no-video-audio-fp                Disable optional audio fingerprinting for videos\n"
+        << "  --audio-duration-tolerance <sec>   Max audio duration difference in seconds (default: 2.0)\n"
+        << "  --audio-fp-threshold <0..1>        Min audio fingerprint similarity (default: 0.85)\n"
+        << "  -h, --help                         Show this help message\n";
 }
 
-// hamming distance between two phash hex strings of equal length
-static int hamming(const std::string& a, const std::string& b){
-    if(a.size()!=b.size()) return 9999;
-    int d=0;
-    for(size_t i=0;i<a.size();++i){
-        char ca=a[i], cb=b[i];
-        int va = (ca>='a')? (ca-'a'+10): (ca-'0');
-        int vb = (cb>='a')? (cb-'a'+10): (cb-'0');
-        int x = va ^ vb;
-        for(int k=0;k<4;++k) if(x&(1<<k)) d++;
-    }
-    return d;
-}
+}  // namespace
 
-int main(int argc,char**argv){
-    std::string inv="file_inventory.json";
-    std::string meta="file_metadata.json";
-    std::string out="duplicate_groups.json";
-    for(int i=1;i<argc;++i){
-        std::string a=argv[i];
-        if(a=="--inventory"&&i+1<argc) inv=argv[++i];
-        else if(a=="--metadata"&&i+1<argc) meta=argv[++i];
-        else if(a=="--output"&&i+1<argc) out=argv[++i];
-        else if(a=="--help"||a=="-h"){ std::cout<<"Usage: duplicate_detector --inventory file_inventory.json --metadata file_metadata.json --output duplicate_groups.json\n"; return 0; }
-    }
-    std::ifstream ifs(inv); if(!ifs){std::cerr<<"no inv\n";return 1;} json invj; ifs>>invj;
-    json metaj; std::ifstream mfs(meta); if(mfs) mfs>>metaj;
+int main(int argc, char** argv) {
+    std::string inv_path = "file_inventory.json";
+    std::string meta_path = "file_metadata.json";
+    std::string out_path = "duplicate_groups.json";
+    bool metadata_explicitly_set = false;
 
-    // map file_id->path
-    std::map<std::string,std::string> id2path;
-    for(auto&f: invj["files"]) id2path[f["file_id"].get<std::string>()]=f["path"].get<std::string>();
+    filededup::DetectorConfig config;
 
-    // metadata lookup
-    auto get_meta=[&](const std::string& id)->json{
-        if(!metaj.is_object()||!metaj.contains("files")) return nullptr;
-        for(auto&f:metaj["files"]) if(f["file_id"]==id) return f;
-        return nullptr;
-    };
-
-    json groups=json::array();
-    int gid=1;
-
-    // Exact duplicates: group by size then sha256
-    std::map<long long,std::vector<std::string>> bysize;
-    for(auto&[id,path]:id2path) bysize[file_size(path)].push_back(id);
-    for(auto&[sz,ids]:bysize){
-        if(ids.size()<2||sz==0) continue;
-        std::map<std::string,std::vector<std::string>> byhash;
-        for(auto&id:ids){
-            std::string h=sha256_of(id2path[id]);
-            byhash[h].push_back(id);
-        }
-        for(auto&[h,grp]:byhash){
-            if(grp.size()<2) continue;
-            json g;
-            char buf[32]; snprintf(buf,sizeof(buf),"dup_%06d",gid++);
-            g["group_id"]=buf;
-            g["detection_type"]="exact";
-            g["matching_algorithm"]="sha256";
-            g["files"]=grp;
-            groups.push_back(g);
-        }
-    }
-
-    // Image similarity via phash
-    std::vector<std::string> img_ids;
-    for(auto&[id,path]:id2path){ if(is_image(lower_ext(path))) img_ids.push_back(id); }
-    if(!img_ids.empty()){
-        std::string cmd="python3 tools/compute_phash.py";
-        for(auto&id:img_ids) cmd+=" "+shell_quote(id2path[id]);
-        std::string outstr=run_cmd(cmd);
-        json phashmap=nullptr;
-        try{phashmap=json::parse(outstr);}catch(...){}
-        // map id->hash
-        std::map<std::string,std::string> idhash;
-        if(phashmap.is_object()){
-            // keyed by path; reverse
-            for(auto&id:img_ids){
-                std::string p=id2path[id];
-                if(phashmap.contains(p) && phashmap[p].is_string()) idhash[id]=phashmap[p].get<std::string>();
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto require_value = [&](const std::string& flag) -> const char* {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for " << flag << "\n";
+                std::exit(2);
             }
-        }
-        // cluster by hamming <=8
-        std::set<std::string> used;
-        for(size_t i=0;i<img_ids.size();++i){
-            if(used.count(img_ids[i])) continue;
-            std::vector<std::string> cluster={img_ids[i]};
-            used.insert(img_ids[i]);
-            for(size_t j=i+1;j<img_ids.size();++j){
-                if(used.count(img_ids[j])) continue;
-                if(!idhash.count(img_ids[i])||!idhash.count(img_ids[j])) continue;
-                if(hamming(idhash[img_ids[i]],idhash[img_ids[j]])<=8){
-                    cluster.push_back(img_ids[j]); used.insert(img_ids[j]);
+            return argv[++i];
+        };
+
+        try {
+            if (arg == "-h" || arg == "--help") {
+                print_usage();
+                return 0;
+            } else if (arg == "--inventory") {
+                inv_path = require_value(arg);
+            } else if (arg == "--metadata") {
+                meta_path = require_value(arg);
+                metadata_explicitly_set = true;
+            } else if (arg == "--output") {
+                out_path = require_value(arg);
+            } else if (arg == "--threads") {
+                long v = std::stol(require_value(arg));
+                if (v < 0) throw std::invalid_argument("threads must be >= 0");
+                config.threads = static_cast<std::size_t>(v);
+            } else if (arg == "--exact-only") {
+                config.enable_exact = true;
+                config.enable_image_similarity = false;
+                config.enable_video_similarity = false;
+                config.enable_audio_similarity = false;
+            } else if (arg == "--no-exact") {
+                config.enable_exact = false;
+            } else if (arg == "--no-images") {
+                config.enable_image_similarity = false;
+            } else if (arg == "--no-videos") {
+                config.enable_video_similarity = false;
+            } else if (arg == "--no-audio") {
+                config.enable_audio_similarity = false;
+            } else if (arg == "--image-algorithm") {
+                config.image_algorithm = require_value(arg);
+                if (config.image_algorithm != "both" &&
+                    config.image_algorithm != "phash" &&
+                    config.image_algorithm != "dhash") {
+                    throw std::invalid_argument("image-algorithm must be both, phash, or dhash");
                 }
+            } else if (arg == "--image-threshold") {
+                config.image_threshold = std::stoi(require_value(arg));
+                if (config.image_threshold < 0 || config.image_threshold > 64) {
+                    throw std::invalid_argument("image-threshold must be in [0, 64]");
+                }
+            } else if (arg == "--image-dhash-threshold") {
+                config.image_dhash_threshold = std::stoi(require_value(arg));
+                if (config.image_dhash_threshold < 0 || config.image_dhash_threshold > 64) {
+                    throw std::invalid_argument("image-dhash-threshold must be in [0, 64]");
+                }
+            } else if (arg == "--image-aspect-tolerance") {
+                config.image_aspect_tolerance = std::stod(require_value(arg));
+                if (config.image_aspect_tolerance < 0.0) {
+                    throw std::invalid_argument("image-aspect-tolerance must be >= 0");
+                }
+            } else if (arg == "--video-duration-tolerance") {
+                config.video_duration_tolerance_seconds = std::stod(require_value(arg));
+                if (config.video_duration_tolerance_seconds < 0.0) {
+                    throw std::invalid_argument("video-duration-tolerance must be >= 0");
+                }
+            } else if (arg == "--video-frames") {
+                config.video_frames = std::stoi(require_value(arg));
+                if (config.video_frames < 1) {
+                    throw std::invalid_argument("video-frames must be >= 1");
+                }
+            } else if (arg == "--video-frame-threshold") {
+                config.video_frame_threshold = std::stoi(require_value(arg));
+                if (config.video_frame_threshold < 0 || config.video_frame_threshold > 64) {
+                    throw std::invalid_argument("video-frame-threshold must be in [0, 64]");
+                }
+            } else if (arg == "--no-video-audio-fp") {
+                config.video_audio_fp = false;
+            } else if (arg == "--audio-duration-tolerance") {
+                config.audio_duration_tolerance_seconds = std::stod(require_value(arg));
+                if (config.audio_duration_tolerance_seconds < 0.0) {
+                    throw std::invalid_argument("audio-duration-tolerance must be >= 0");
+                }
+            } else if (arg == "--audio-fp-threshold") {
+                config.audio_fp_threshold = std::stod(require_value(arg));
+                if (config.audio_fp_threshold < 0.0 || config.audio_fp_threshold > 1.0) {
+                    throw std::invalid_argument("audio-fp-threshold must be in [0, 1]");
+                }
+            } else {
+                std::cerr << "Unknown option: " << arg << "\n";
+                print_usage();
+                return 2;
             }
-            if(cluster.size()>=2){
-                json g;
-                char buf[32]; snprintf(buf,sizeof(buf),"dup_%06d",gid++);
-                g["group_id"]=buf;
-                g["detection_type"]="similar_image";
-                g["matching_algorithm"]="phash";
-                g["files"]=cluster;
-                groups.push_back(g);
-            }
+        } catch (const std::exception& ex) {
+            std::cerr << "Invalid argument for " << arg << ": " << ex.what() << "\n";
+            return 2;
         }
     }
 
-    // Video similarity: group by duration+resolution
-    {
-        std::map<std::string,std::vector<std::string>> buckets;
-        for(auto&[id,path]:id2path){
-            if(lower_ext(path)!=".mp4"&&lower_ext(path)!=".mov"&&lower_ext(path)!=".mkv"&&lower_ext(path)!=".avi"&&lower_ext(path)!=".webm"&&lower_ext(path)!=".m4v") continue;
-            json m=get_meta(id);
-            std::string key="video";
-            if(m.is_object()&&m.contains("metadata")){
-                auto&mm=m["metadata"];
-                if(mm.contains("duration_seconds")) key+= "|"+mm["duration_seconds"].dump();
-                if(mm.contains("width")) key+="|"+mm["width"].dump();
-                if(mm.contains("height")) key+="|"+mm["height"].dump();
-            }
-            buckets[key].push_back(id);
-        }
-        for(auto&[k,grp]:buckets){
-            if(grp.size()<2||k=="video") continue;
-            json g;
-            char buf[32]; snprintf(buf,sizeof(buf),"dup_%06d",gid++);
-            g["group_id"]=buf;
-            g["detection_type"]="similar_video";
-            g["matching_algorithm"]="metadata";
-            g["files"]=grp;
-            groups.push_back(g);
-        }
+    std::ifstream ifs(inv_path);
+    if (!ifs) {
+        std::cerr << "Cannot open inventory file: " << inv_path << "\n";
+        return 1;
     }
 
-    // Audio similarity: group by duration+title+artist
-    {
-        std::map<std::string,std::vector<std::string>> buckets;
-        for(auto&[id,path]:id2path){
-            std::string e=lower_ext(path);
-            if(e!=".mp3"&&e!=".flac"&&e!=".wav"&&e!=".aac"&&e!=".m4a"&&e!=".ogg"&&e!=".opus") continue;
-            json m=get_meta(id);
-            std::string key="audio";
-            if(m.is_object()&&m.contains("metadata")){
-                auto&mm=m["metadata"];
-                if(mm.contains("duration_seconds")) key+="|"+mm["duration_seconds"].dump();
-                if(mm.contains("title")) key+="|"+mm["title"].dump();
-                if(mm.contains("author")) key+="|"+mm["author"].dump();
-            }
-            buckets[key].push_back(id);
-        }
-        for(auto&[k,grp]:buckets){
-            if(grp.size()<2||k=="audio") continue;
-            json g;
-            char buf[32]; snprintf(buf,sizeof(buf),"dup_%06d",gid++);
-            g["group_id"]=buf;
-            g["detection_type"]="similar_audio";
-            g["matching_algorithm"]="metadata";
-            g["files"]=grp;
-            groups.push_back(g);
-        }
+    json inv_json;
+    try {
+        ifs >> inv_json;
+    } catch (const std::exception& ex) {
+        std::cerr << "Failed to parse inventory JSON (" << inv_path << "): " << ex.what() << "\n";
+        return 1;
     }
 
-    json manifest;
-    manifest["schema_version"]="1.0";
-    manifest["tool"]="duplicate_detector";
-    manifest["duplicate_groups"]=groups;
-    std::ofstream ofs(out);
-    ofs<<manifest.dump(2);
-    std::cout<<"Found "<<groups.size()<<" duplicate groups -> "<<out<<"\n";
+    json meta_json = nullptr;
+    if (fs::exists(meta_path)) {
+        std::ifstream mfs(meta_path);
+        if (mfs) {
+            try {
+                mfs >> meta_json;
+                config.metadata_source = fs::absolute(meta_path).string();
+            } catch (const std::exception& ex) {
+                std::cerr << "Failed to parse metadata JSON (" << meta_path << "): " << ex.what() << "\n";
+                if (metadata_explicitly_set) return 1;
+            }
+        }
+    } else if (metadata_explicitly_set) {
+        std::cerr << "Cannot open metadata file: " << meta_path << "\n";
+        return 1;
+    }
+
+    config.inventory_source = fs::absolute(inv_path).string();
+
+    json manifest = filededup::DuplicateDetectorEngine::run(inv_json, meta_json, config);
+
+    fs::path out_p(out_path);
+    if (out_p.has_parent_path()) {
+        std::error_code ec;
+        fs::create_directories(out_p.parent_path(), ec);
+    }
+
+    std::ofstream ofs(out_path);
+    if (!ofs) {
+        std::cerr << "Cannot write output file: " << out_path << "\n";
+        return 1;
+    }
+    ofs << manifest.dump(2) << "\n";
+
+    const auto& s = manifest["summary"];
+    std::cout << "Found " << s["total_groups"].get<std::size_t>() << " duplicate groups ("
+              << s["exact_groups"].get<std::size_t>() << " exact, "
+              << s["similar_image_groups"].get<std::size_t>() << " similar_image, "
+              << s["similar_video_groups"].get<std::size_t>() << " similar_video, "
+              << s["similar_audio_groups"].get<std::size_t>() << " similar_audio) -> "
+              << out_path << "\n";
     return 0;
 }

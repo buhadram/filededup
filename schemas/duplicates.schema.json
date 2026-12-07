@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://filededup.local/schemas/duplicates.schema.json",
+  "title": "Duplicate Groups Manifest",
+  "description": "Output manifest produced by Tool 3 (Duplicate Detector) for downstream evaluation.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "tool",
+    "created_at",
+    "status",
+    "summary",
+    "duplicate_groups",
+    "errors"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "workflow_id": {
+      "type": "string"
+    },
+    "tool": {
+      "type": "string",
+      "const": "duplicate_detector"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["completed", "completed_with_errors", "failed"]
+    },
+    "inputs": {
+      "type": "object",
+      "properties": {
+        "inventory": { "type": ["string", "null"] },
+        "metadata": { "type": ["string", "null"] }
+      }
+    },
+    "config": {
+      "type": "object"
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "total_files",
+        "exact_groups",
+        "similar_image_groups",
+        "similar_video_groups",
+        "similar_audio_groups",
+        "total_groups",
+        "zero_byte_files_skipped",
+        "errors"
+      ],
+      "properties": {
+        "total_files": { "type": "integer", "minimum": 0 },
+        "exact_groups": { "type": "integer", "minimum": 0 },
+        "similar_image_groups": { "type": "integer", "minimum": 0 },
+        "similar_video_groups": { "type": "integer", "minimum": 0 },
+        "similar_audio_groups": { "type": "integer", "minimum": 0 },
+        "total_groups": { "type": "integer", "minimum": 0 },
+        "zero_byte_files_skipped": { "type": "integer", "minimum": 0 },
+        "errors": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "duplicate_groups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "group_id",
+          "detection_type",
+          "matching_algorithm",
+          "confidence",
+          "auto_move_eligible",
+          "files"
+        ],
+        "properties": {
+          "group_id": {
+            "type": "string",
+            "pattern": "^dup_[0-9]{6,}$"
+          },
+          "detection_type": {
+            "type": "string",
+            "enum": ["exact", "similar_image", "similar_video", "similar_audio"]
+          },
+          "matching_algorithm": {
+            "type": "string"
+          },
+          "confidence": {
+            "type": "string",
+            "enum": ["exact", "similar"]
+          },
+          "auto_move_eligible": {
+            "type": "boolean"
+          },
+          "files": {
+            "type": "array",
+            "minItems": 2,
+            "uniqueItems": true,
+            "items": { "type": "string" }
+          },
+          "details": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["file_id", "path", "stage", "message"],
+        "properties": {
+          "file_id": { "type": "string" },
+          "path": { "type": "string" },
+          "stage": { "type": "string" },
+          "message": { "type": "string" }
+        }
+      }
+    }
+  }
+}

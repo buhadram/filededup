@@ -4,12 +4,30 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(CTest)
+find_package(Threads REQUIRED)
+find_package(OpenSSL QUIET)
+
 add_executable(filededup tools/scanner.cpp)
 target_include_directories(filededup PRIVATE ${CMAKE_SOURCE_DIR}/include)
 
-add_executable(metadata_extractor tools/metadata_extractor.cpp)
+add_library(duplicate_detector_core STATIC
+    core/hashing.cpp
+    core/media_similarity.cpp
+    core/duplicate_detector_engine.cpp
+)
+target_include_directories(duplicate_detector_core PUBLIC
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/core
+)
+target_link_libraries(duplicate_detector_core PUBLIC Threads::Threads)
+if(OpenSSL_FOUND)
+    target_link_libraries(duplicate_detector_core PRIVATE OpenSSL::Crypto)
+    target_compile_definitions(duplicate_detector_core PRIVATE FILEDEDUP_HAVE_OPENSSL=1)
+endif()
+
 add_executable(duplicate_detector tools/duplicate_detector.cpp)
-target_include_directories(duplicate_detector PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(duplicate_detector PRIVATE duplicate_detector_core)
+
 add_executable(duplicate_evaluator tools/duplicate_evaluator.cpp)
 target_include_directories(duplicate_evaluator PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_executable(file_organizer tools/file_organizer.cpp)
@@ -18,15 +36,23 @@ add_executable(file_renamer tools/file_renamer.cpp)
 target_include_directories(file_renamer PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_executable(reporter tools/reporter.cpp)
 target_include_directories(reporter PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_include_directories(metadata_extractor PRIVATE ${CMAKE_SOURCE_DIR}/include)
 
-add_library(cpp_exiftool STATIC
-    third_party/cpp_exiftool/src/ExifTool.cpp
-    third_party/cpp_exiftool/src/ExifToolPipe.cpp
-    third_party/cpp_exiftool/src/TagInfo.cpp
-)
-target_include_directories(cpp_exiftool PUBLIC third_party/cpp_exiftool/inc)
-target_link_libraries(metadata_extractor PRIVATE cpp_exiftool)
+if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/cpp_exiftool/src/ExifTool.cpp")
+    add_executable(metadata_extractor tools/metadata_extractor.cpp)
+    target_include_directories(metadata_extractor PRIVATE ${CMAKE_SOURCE_DIR}/include)
+
+    add_library(cpp_exiftool STATIC
+        third_party/cpp_exiftool/src/ExifTool.cpp
+        third_party/cpp_exiftool/src/ExifToolPipe.cpp
+        third_party/cpp_exiftool/src/TagInfo.cpp
+    )
+    target_include_directories(cpp_exiftool PUBLIC third_party/cpp_exiftool/inc)
+    target_link_libraries(metadata_extractor PRIVATE cpp_exiftool)
+    set(HAVE_METADATA_EXTRACTOR TRUE)
+else()
+    message(STATUS "third_party/cpp_exiftool not found; skipping metadata_extractor target")
+    set(HAVE_METADATA_EXTRACTOR FALSE)
+endif()
 
 if(BUILD_TESTING)
     find_package(GTest QUIET)
@@ -46,9 +72,22 @@ if(BUILD_TESTING)
     target_link_libraries(filededup_tests PRIVATE GTest::gtest_main)
     target_compile_definitions(filededup_tests PRIVATE
         FILEDEDUP_EXECUTABLE="$<TARGET_FILE:filededup>"
-        METADATA_EXTRACTOR_EXECUTABLE="$<TARGET_FILE:metadata_extractor>"
     )
-    add_dependencies(filededup_tests metadata_extractor)
+    if(HAVE_METADATA_EXTRACTOR)
+        target_compile_definitions(filededup_tests PRIVATE
+            METADATA_EXTRACTOR_EXECUTABLE="$<TARGET_FILE:metadata_extractor>"
+        )
+        add_dependencies(filededup_tests metadata_extractor)
+    endif()
+
+    add_executable(test_duplicates tests/test_duplicates.cpp)
+    target_link_libraries(test_duplicates PRIVATE duplicate_detector_core GTest::gtest_main)
+    target_compile_definitions(test_duplicates PRIVATE
+        DUPLICATE_DETECTOR_EXECUTABLE="$<TARGET_FILE:duplicate_detector>"
+    )
+    add_dependencies(test_duplicates duplicate_detector)
+
     include(GoogleTest)
     gtest_discover_tests(filededup_tests)
+    gtest_discover_tests(test_duplicates)
 endif()
