@@ -1,15 +1,70 @@
 # Intelligent File Deduplication & Metadata-Based File Management
 
-CLI tools (C++) connected via JSON manifests.
+Modular C++20 CLI tools for scanning, extracting metadata, detecting exact/similar duplicates, scoring, organizing, renaming, and reporting.
 
-## Build
+> **Storage migration status:** The CLI tools currently communicate via JSON manifests (v1.0). **Phase M0** adds the LMDB-backed `catalog_store` static library (`core/catalog_store.{hpp,cpp}`) as the foundation for migrating all tools to `filededup.lmdb/` (see `plan/Intelligent_File_Deduplication_Development_Plan.md`, Section 13).
+
+## Prerequisites & Setup
+
+### Ubuntu / Debian / Linux Mint
+
+Install build tools, **LMDB** (required for `catalog_store` and upcoming M1–M3 tool migrations), and optional media/hashing dependencies:
+
+```bash
+sudo apt update
+sudo apt install -y \
+  build-essential cmake pkg-config \
+  liblmdb-dev lmdb-utils python3-lmdb \
+  libssl-dev \
+  libimage-exiftool-perl ffmpeg \
+  python3-pil python3-tabulate
+```
+
+- `liblmdb-dev` — C header (`lmdb.h`) and library (`-llmdb`) for `catalog_store`
+- `lmdb-utils` — CLI utilities (`mdb_stat`, `mdb_copy`, `mdb_dump`) for inspecting and backing up `.lmdb` catalogs
+- `python3-lmdb` — Python bindings for upcoming `tools/display_metadata.py --db` support
+- `libssl-dev` — enables hardware-accelerated OpenSSL EVP SHA-256 (falls back to pure C++ FIPS 180-4 if absent)
+- `libimage-exiftool-perl` & `ffmpeg` — used by `metadata_extractor` and media similarity detection
+- `python3-pil` & `python3-tabulate` — used by `tools/compute_phash.py` and `tools/display_metadata.py`
+
+Verify LMDB is detected:
+
+```bash
+pkg-config --modversion lmdb
+python3 -c "import lmdb; print(lmdb.__version__)"
+```
+
+*(Note: GoogleTest is picked up automatically if installed, e.g. `libgtest-dev`, or fetched via CMake `FetchContent` during configure.)*
+
+## Build & Test
 
 ```bash
 cmake -S . -B build
-cmake --build build
+cmake --build build -j
+ctest --test-dir build --output-on-failure
 ```
 
-## Tools and parameters
+To build without tests (skips GoogleTest lookup/fetch):
+
+```bash
+cmake -S . -B build -DBUILD_TESTING=OFF
+cmake --build build -j
+```
+
+If LMDB is installed in a non-standard prefix, pass `-DCMAKE_PREFIX_PATH=/path/to/lmdb` (or `-DLMDB_INCLUDE_DIR=... -DLMDB_LIBRARY=...`).
+
+### LMDB Catalog Notes
+
+- An LMDB catalog is a **directory** (e.g., `filededup.lmdb/`) containing `data.mdb` and `lock.mdb`.
+- LMDB enforces a 511-byte key limit; `catalog_store` uses `uint64_t file_id` (`MDB_INTEGERKEY`) as the primary key and indexes arbitrary-length paths via 32-byte `SHA-256(path)` with exact-path verification.
+- Inspect or safely back up a catalog using:
+
+```bash
+mdb_stat -e filededup.lmdb
+mdb_copy -c filededup.lmdb filededup_backup.lmdb
+```
+
+## Tools and Parameters
 
 ### 1. File Scanner (`build/filededup`)
 
@@ -18,7 +73,7 @@ cmake --build build
 ```
 
 - `roots...` — directories to scan (default: current directory)
-- `--output, --out` — output inventory path (default: `file_inventory.json`)
+- `--output` — output inventory path (default: `file_inventory.json`)
 
 ### 2. Metadata Extractor (`build/metadata_extractor`)
 
@@ -39,6 +94,7 @@ cmake --build build
 - `--metadata` — metadata manifest (default: `file_metadata.json`)
 - `--output` — output groups path (default: `duplicate_groups.json`)
 - `--threads N`, `--exact-only`, `--no-exact`, `--no-images`, `--no-videos`, `--no-audio`
+- Run `./build/duplicate_detector --help` for perceptual/audio threshold flags.
 
 ### 4. Duplicate Evaluator (`build/duplicate_evaluator`)
 
@@ -64,7 +120,7 @@ cmake --build build
 ./build/reporter --inventory file_inventory.json --metadata file_metadata.json --groups duplicate_groups.json --recommendations duplicate_recommendations.json --operations file_operations.json --renames rename_operations.json
 ```
 
-## Metadata display
+## Metadata Display
 
 ```bash
 python3 tools/display_metadata.py --input file_metadata.json [--limit N]

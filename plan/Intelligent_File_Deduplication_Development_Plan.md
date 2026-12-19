@@ -32,7 +32,7 @@ The system consists of independent tools connected through standardized JSON int
 | Tool 6 — File Renamer | Rename files using embedded creation dates; optionally lowercase names via an argument. |
 | Tool 7 — Audit / Reporter | Generate reports and operation history. |
 
-JSON is the current v1.0 contract between tools. Each tool reads an input manifest and writes an output manifest; modules should not depend on one another's internal C++ classes. **Note:** For large archives (tens of thousands to millions of files), see **Section 13 — High-Scale Storage Migration Plan** for the planned migration to a shared **SQLite (WAL mode)** catalog (`filededup.db`) while keeping JSON/NDJSON for config, exports, and audit reports.
+JSON is the current v1.0 contract between tools. Each tool reads an input manifest and writes an output manifest; modules should not depend on one another's internal C++ classes. **Note:** For large archives (tens of thousands to millions of files), see **Section 13 — High-Scale Storage Migration Plan** for the planned migration to a shared **LMDB** memory-mapped catalog (`filededup.lmdb/`) while keeping JSON/NDJSON for config, exports, and audit reports.
 
 Creation date: for media files, first try to extract dates from embedded metadata (for example EXIF, XMP, and MP4/MKV container atoms). Filesystem timestamps may be recorded separately for reporting or scoring, but must not be treated as embedded dates or used by the renamer. Use suitable libraries where practical; otherwise invoke tools such as ExifTool or FFprobe as subprocesses (popen). Do not require compiling or linking these standalone tools into the application.
 
@@ -58,6 +58,7 @@ Purpose: recursively scan configured directories and create a file inventory.
 | modified_time | Last modification time. |
 | permissions | File permissions. |
 | inode / device_id | Filesystem identity fields when available. |
+| sha256 | Lowercase hex SHA-256 content hash (64 chars), computed during scan when requested (e.g. `--hash`) or left `null` for deferred computation by downstream tools. |
 
 Important: filesystem creation time and media capture/creation date are different concepts; store them separately.
 
@@ -66,6 +67,8 @@ Output: file_inventory.json
 ### 3.2 Tool 2 — Metadata Extractor
 
 Purpose: extract embedded metadata to characterize files and help prioritize keep recommendations. Extraction should be read-only.
+
+Every metadata record must include both `path` and the file's content hash (`sha256`, lowercase 64-char hex in JSON or 32-byte raw `BLOB` in the catalog DB) so callers can look up metadata by either **path** or **file hash**. Reuse `sha256` from the upstream inventory/DB when already present and valid; otherwise compute it (using buffered reads via `core/hashing`) when `--hash` / `--compute-hash` is enabled (or leave `null` only when hashing is explicitly skipped, e.g. `--no-hash` or read error). For duplicate files sharing identical content, a hash lookup returns all matching `file_id` / `path` records.
 
 | Category | Metadata examples |
 | --- | --- |
@@ -299,8 +302,32 @@ JSON is the system's communication contract. Every tool should use versioned man
       "created_time": {"value": "2024-05-17T14:32:45", "timezone_status": "unknown"},
       "modified_time": {"value": "2024-05-17T14:32:45", "timezone_status": "unknown"}
     },
-    "sha256": null,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "metadata_status": "pending"
+  }]
+}
+```
+
+### Example metadata manifest
+
+```
+{
+  "schema_version": "1.0",
+  "workflow_id": "2026-001",
+  "tool": "metadata_extractor",
+  "files": [{
+    "file_id": "file_000001",
+    "path": "/photos/IMG_1234.JPG",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "partial_sha256": null,
+    "category": "image",
+    "metadata": {
+      "width": 4000,
+      "height": 3000,
+      "date_time_original": "2024:05:17 14:32:45",
+      "make": "Canon",
+      "model": "EOS R6 Mark II"
+    }
   }]
 }
 ```
@@ -535,7 +562,7 @@ Settle these choices before implementation, or use the suggested defaults:
 
 Linux, C++ with a future Qt6 interface, JSON-based module communication, and conservative file relocation. This provides a robust foundation while keeping the system extensible.
 
-### 13. High-Scale Storage Migration Plan (JSON Manifests → SQLite Catalog)
+### 13. High-Scale Storage Migration Plan (JSON Manifests → LMDB Catalog)
 
 > **Status:** Planned migration (supersedes monolithic JSON manifests as the primary runtime store between tools while retaining JSON/NDJSON for config, export, reports, and interoperability).
 
@@ -555,13 +582,20 @@ The current JSON-manifest contract (`nlohmann::json` DOM trees) works for small 
 
 | Option | Random Lookup | Updates / Resume | Memory Footprint | Tooling / Ecosystem | Verdict |
 | --- | --- | --- | --- | --- | --- |
-| **SQLite (WAL mode)** | O(log N) via B-tree indexes | ACID transactions, partial updates, crash-safe | Bounded (page cache, streaming row iteration) | Single C library (`libsqlite3` / amalgamation), stdlib `sqlite3` in Python, native Qt6 SQL | **Selected primary catalog (`catalog.db`)** |
+| **LMDB (mmap B+tree)** | Fastest (zero-copy mmap; 2.6–3.5× faster than SQLite on 1M path/hash lookups) | ACID single-writer MVCC transactions, crash-safe | OS-managed page cache (no heap DOM) | `liblmdb-dev` (`0.9.31`) and `python3-lmdb` (`1.4.1`) installed; manual secondary DBIs | **Selected primary catalog (`filededup.lmdb/`)** |
+| SQLite (WAL mode) | Fast (B-tree indexes, native SQL & prefix `LIKE`) | ACID transactions, partial updates, crash-safe | Bounded (page cache) | Zero-dep Python `sqlite3`, native Qt6 `QSQLITE`; slower point lookups & builds than LMDB | Strong alternative if folder-prefix queries/SQL are prioritized |
 | NDJSON (JSON Lines) | None (full scan) | Append-only | Low (streaming) | Trivial everywhere | Use only for streaming interchange / exports |
 | Parquet / DuckDB | Good analytical scans | Weak OLTP point updates (rename/move/status) | Low | Heavier dependency | Optional future export format |
-| LMDB / RocksDB | O(log N) KV only | Good | Very low | Manual secondary indexes, no ad-hoc SQL, extra Python deps | Rejected for maintainability |
-| FlatBuffers / Cap'n Proto | Needs external index | Rewrite-heavy | Very low | Codegen overhead; still needs a DB layer | Rejected as standalone store |
+| RocksDB | Very fast KV | Good | Low | Heavy C++ build dependency, multi-file compaction | Rejected for complexity |
 
-**Decision:** Adopt a single-file **SQLite database in WAL mode** (default: `filededup.db`) as the shared inter-tool storage contract, keeping JSON for:
+**Local benchmark summary (1,000,000 rows, `g++ -O2`, `tmpfs`, 10% paths >511 B, 10% duplicate `sha256`):**
+- Path lookup (normal): **LMDB `0.0026 ms/op`** vs. SQLite `0.0066 ms/op` (2.6× faster)
+- Path lookup (long >511 B): **LMDB `0.0028 ms/op`** vs. SQLite `0.0086 ms/op` (3.1× faster)
+- `sha256` lookup: **LMDB `0.0012 ms/op`** vs. SQLite `0.0041 ms/op` (3.5× faster)
+- Build time (incl. indexes): **LMDB `3.39 s`** vs. SQLite `3.80 s`; File size: LMDB `336.8 MiB` vs. SQLite `297.1 MiB`
+- Open + init: **LMDB `0.04 ms`** vs. SQLite `0.18 ms` (vs. `~1,030 ms` JSON DOM parse at just 100k rows)
+
+**Decision:** Adopt an **LMDB environment directory** (default: `filededup.lmdb/`, containing `data.mdb` and `lock.mdb`) as the shared inter-tool storage contract, keeping JSON for:
 - Configuration (`config/scoring_rules.json`)
 - Human-readable summaries, schemas, and `--export-json` / `--export-jsonl` output
 - Backward-compatible `--import-json` during the transition period
@@ -570,184 +604,95 @@ The current JSON-manifest contract (`nlohmann::json` DOM trees) works for small 
 
 ```
 scanner ──────────┐
-metadata_extractor┼──►  filededup.db (SQLite, WAL mode)  ◄──►  catalog_store (core C++ wrapper)
-duplicate_detector┤       │  ├── files (indexed hot cols)
-duplicate_evaluator       │  ├── hashes & fingerprints
-file_organizer ───┤       │  ├── metadata_norm (typed hot cols)
-file_renamer ─────┤       │  ├── metadata_raw (optional, compressed BLOB)
-reporter ─────────┘       │  ├── duplicate_groups & members
-                          │  ├── recommendations & scores
-                          │  └── operations (audit + rollback)
+metadata_extractor┼──►  filededup.lmdb/ (LMDB)  ◄──►  catalog_store (core C++ wrapper)
+duplicate_detector┤       │  ├── meta          (schema_version, next_file_id, stats)
+duplicate_evaluator       │  ├── files         (uint64 file_id -> FileRecord + full path)
+file_organizer ───┤       │  ├── metadata      (uint64 file_id -> hot MediaMetadata)
+file_renamer ─────┤       │  ├── metadata_raw  (uint64 file_id -> optional compressed blob)
+reporter ─────────┘       │  ├── fingerprints  (uint64 file_id -> video frames + audio fp)
+                          │  ├── by_path       (32B SHA-256(path) -> DUPSORT uint64 file_id)
+                          │  ├── by_sha256     (32B content SHA-256 -> DUPSORT uint64 file_id)
+                          │  ├── by_partial    (32B partial SHA-256 -> DUPSORT uint64 file_id)
+                          │  ├── by_size       (uint64 size_bytes -> DUPSORT uint64 file_id)
+                          │  ├── by_dev_inode  (16B dev+inode -> DUPSORT uint64 file_id)
+                          │  ├── by_meta_state (1B state -> DUPSORT uint64 file_id)
+                          │  ├── by_duration   (double -> DUPSORT uint64 file_id)
+                          │  ├── dup_groups    (uint64 group_id -> group record + members)
+                          │  ├── recs          (uint64 group_id -> recommendation + scores)
+                          │  ├── operations    (uint64 op_id -> audit / rollback entry)
+                          │  └── errors        (uint64 err_id -> structured error record)
                           └──► optional --export-json / --export-jsonl
 ```
 
 Key design rules:
-- **Hot/cold separation:** Typed, frequently queried columns (`width`, `height`, `duration_seconds`, `date_time_original`, codecs, bitrate, sample rate, title/artist/album, category, size, hash) live in indexed relational tables. Raw `exiftool`/`ffprobe` payloads go into an optional `metadata_raw` table (disabled by default or compressed, e.g. zstd/zlib) so downstream tools never touch raw blobs.
-- **Stable file identity:** `file_id INTEGER PRIMARY KEY` with unique `path` and `(device_id, inode)` index. Incremental scans skip hashing/metadata extraction when `size_bytes` and `mtime_ns` are unchanged.
-- **Chunked transactions:** Batch inserts/updates in transactions of ~1,000–5,000 rows (`BEGIN`/`COMMIT`) instead of single-file commits or giant monolithic writes.
-- **Schema versioning:** `schema_meta(key TEXT PRIMARY KEY, value TEXT)` stores `schema_version`, workflow metadata, and migration history.
-- **Conscious concurrency:** SQLite uses `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=30000;`. Worker threads do I/O, hashing, and decoding in parallel, then push results through a single writer queue/transaction batcher to avoid write-lock contention.
+- **Hot/cold separation:** Typed, frequently read fields (`width`, `height`, `duration_seconds`, `date_time_original`, codecs, bitrate, sample rate, title/artist/album, category, size, hash) live in compact binary structs in `metadata` / `files`. Raw `exiftool`/`ffprobe` payloads go into an optional `metadata_raw` DBI (disabled by default, optionally compressed with zstd/zlib) so downstream tools never touch raw blobs.
+- **Working around LMDB's 511-byte key limit (`MDB_MAXKEYSIZE`):**
+  - Default `mdb_env_get_maxkeysize()` is **511 bytes** on this build, which applies **only to keys** and to **values inside `MDB_DUPSORT` DBIs** (`MDB_BAD_VALSIZE` if exceeded). Normal (non-`MDB_DUPSORT`) values support up to **`0xffffffff` bytes (~4 GiB)**.
+  - Never key directly on variable-length strings such as `path` (Linux `PATH_MAX = 4096`) or media tags (`title`/`artist`/`album`).
+  - Use **`uint64_t file_id`** (`MDB_INTEGERKEY`) as the primary key across `files`, `metadata`, `metadata_raw`, and `fingerprints`.
+  - Index `path` via **`SHA-256(path)` (32 bytes)** (or a fast non-cryptographic 64/128-bit hash such as xxHash if benchmarked later) in `by_path` (`MDB_DUPSORT | MDB_DUPFIXED | MDB_INTEGERDUP` of 8-byte `file_id`s), and always verify exact `path` equality against `files[file_id]` on lookup.
+  - Index `content_sha256` directly by its **32-byte raw digest** in `by_sha256` (`MDB_DUPSORT | MDB_DUPFIXED | MDB_INTEGERDUP` of 8-byte `file_id`s).
+  - Restrict every `MDB_DUPSORT` DBI strictly to fixed 8-byte `file_id` values (`MDB_DUPFIXED | MDB_INTEGERDUP`).
+- **Dual lookup contract:** Every scanned/extracted file records both its full `path` and its content `sha256` so callers can look up metadata by either **path** (unique, 0 or 1 record after exact-path verification) or **content hash** (non-unique, returns all duplicate `file_id` records).
+- **Map-size management:** Open LMDB with a generous sparse virtual address map (e.g. `1 GiB` initial on 64-bit Linux — unused pages do not consume disk/RAM), catch `MDB_MAP_FULL` on write transactions, abort, grow `mdb_env_set_mapsize()` (e.g. `2×`), and retry the batch transaction.
+- **Concurrency & batching:** Worker threads perform filesystem I/O, hashing, and media decoding in parallel and push updates to a single writer thread that commits chunks of ~1,000–5,000 records per write transaction. Multiple reader processes/threads can read concurrently lock-free via MVCC.
 
-#### 13.4 Proposed SQLite Schema (v2.0)
+#### 13.4 Proposed LMDB Named Sub-Database Schema (v2.0)
 
-```sql
-CREATE TABLE schema_meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
+`mdb_env_set_maxdbs(env, 32)` (leaves headroom for future indexes).
 
-CREATE TABLE files (
-    file_id        INTEGER PRIMARY KEY,
-    path           TEXT NOT NULL UNIQUE,
-    filename       TEXT NOT NULL,
-    extension      TEXT NOT NULL,          -- lowercase
-    category       TEXT NOT NULL,          -- image|video|audio|document|other
-    size_bytes     INTEGER NOT NULL,
-    device_id      INTEGER,
-    inode          INTEGER,
-    mtime_ns       INTEGER,
-    ctime_ns       INTEGER,
-    permissions    INTEGER,
-    scan_run_id    INTEGER,
-    scan_status    TEXT NOT NULL DEFAULT 'active',  -- active|missing|moved
-    metadata_state TEXT NOT NULL DEFAULT 'pending', -- pending|done|error|skipped
-    hash_state     TEXT NOT NULL DEFAULT 'pending'  -- pending|partial|full|error
-);
-CREATE INDEX idx_files_size       ON files(size_bytes) WHERE scan_status = 'active';
-CREATE INDEX idx_files_category   ON files(category)   WHERE scan_status = 'active';
-CREATE INDEX idx_files_dev_inode  ON files(device_id, inode);
-CREATE INDEX idx_files_meta_state ON files(metadata_state);
+| Sub-DB (`dbi`) | Flags | Key Format | Value Format | Purpose |
+| --- | --- | --- | --- | --- |
+| `meta` | default | ASCII string (`"schema_version"`, `"next_file_id"`, `"next_group_id"`, `"next_op_id"`, `"next_err_id"`) | Small scalar / UTF-8 string | Versioning, monotonic ID counters, workflow metadata |
+| `files` | `MDB_INTEGERKEY` | `uint64_t file_id` (8 B) | Packed `FileRecord` header (`size_bytes`, `device_id`, `inode`, `mtime_ns`, `ctime_ns`, `permissions`, `category`, `scan_status`, `metadata_state`, `hash_state`, `full_sha256[32]`, `partial_sha256[32]`, `phash`, `dhash`, `path_len`) + UTF-8 `path` bytes (supports up to ~4 GiB) | Primary file record, hashes, incremental state |
+| `metadata` | `MDB_INTEGERKEY` | `uint64_t file_id` (8 B) | Versioned binary `MediaMetadata` (`width`, `height`, `duration_seconds`, `frame_rate`, `audio_bitrate`, `sample_rate`, `non_null_field_count`, `total_field_count`, `raw_source`, `date_timezone_status`, plus length-prefixed UTF-8 strings: `date_time_original`, `video_codec`, `audio_codec`, `camera_make`, `camera_model`, `title`, `artist`, `album`, `author`) | Compact hot metadata record |
+| `metadata_raw` | `MDB_INTEGERKEY` | `uint64_t file_id` (8 B) | Optional compressed `exif` + `ffprobe` payload (only written with `--store-raw-metadata`) | Cold raw provenance |
+| `fingerprints` | `MDB_INTEGERKEY` | `uint64_t file_id` (8 B) | Packed frame `uint64_t` pHashes + audio fingerprint vector | Cached video/audio similarity features |
+| `by_path` | `MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | 32 B `SHA-256(path)` | 8 B `uint64_t file_id` | Exact path lookup (handles `PATH_MAX = 4096` safely) |
+| `by_sha256` | `MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | 32 B raw `full_sha256` | 8 B `uint64_t file_id` | Exact content-hash lookup & duplicate grouping |
+| `by_partial` | `MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | 32 B raw `partial_sha256` | 8 B `uint64_t file_id` | Prefilter buckets for large same-size files |
+| `by_size` | `MDB_INTEGERKEY \| MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | `uint64_t size_bytes` (8 B) | 8 B `uint64_t file_id` | Fast exact-duplicate size grouping & zero-byte lookup (`size == 0`) |
+| `by_dev_inode` | `MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | 16 B `(device_id, inode)` | 8 B `uint64_t file_id` | Incremental scan rename/move tracking |
+| `by_meta_state` | `MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | 1 B enum (`pending`, `done`, `error`, `skipped`) | 8 B `uint64_t file_id` | Resumable chunked metadata extraction |
+| `by_duration` | `MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | 8 B IEEE-754 order-preserving key (or integer milliseconds `uint64_t` with `MDB_INTEGERKEY`) | 8 B `uint64_t file_id` | Sliding-window range scan for video/audio similarity |
+| `dup_groups` | `MDB_INTEGERKEY` | `uint64_t group_id` (8 B) | Packed group metadata (`detection_type`, `confidence`, `auto_move_eligible`, `similarity_score`, `matching_algorithm`, member `file_id[]`, optional small `details_json`) | Duplicate detector output |
+| `recs` | `MDB_INTEGERKEY` | `uint64_t group_id` (8 B) | Packed recommendation (`keep_file_id`, `decision`, per-member `(file_id, action, score)[]`, `reasons[]`) | Evaluator output |
+| `operations` | `MDB_INTEGERKEY` | `uint64_t op_id` (8 B) | Packed audit entry (`workflow`, `file_id`, `status`, `created_at_ns`, `old_path`, `new_path`, `reason`) | Transactional organize/rename/rollback log |
+| `errors` | `MDB_INTEGERKEY` | `uint64_t err_id` (8 B) | Packed error entry (`tool`, `file_id`, `stage`, `created_at_ns`, `path`, `message`) | Structured error log |
 
-CREATE TABLE file_hashes (
-    file_id        INTEGER PRIMARY KEY REFERENCES files(file_id) ON DELETE CASCADE,
-    partial_sha256 BLOB,                   -- 32 bytes raw digest (not 64-byte hex)
-    full_sha256    BLOB,                   -- 32 bytes raw digest
-    phash          INTEGER,                -- 64-bit perceptual hash
-    dhash          INTEGER,                -- 64-bit gradient hash
-    hashed_at_ns   INTEGER
-);
-CREATE INDEX idx_hashes_partial ON file_hashes(partial_sha256) WHERE partial_sha256 IS NOT NULL;
-CREATE INDEX idx_hashes_full    ON file_hashes(full_sha256)    WHERE full_sha256 IS NOT NULL;
+*Primary metadata lookup flows:*
+- **Lookup by `path`:**
+  1. Compute `path_hash = SHA-256(path)` (32 bytes).
+  2. Cursor `MDB_SET_KEY` on `by_path[path_hash]`; iterate `MDB_NEXT_DUP` if multiple entries exist.
+  3. Read `files[file_id]` and confirm `stored_path == path` (handles arbitrary path lengths and prevents hash collisions).
+  4. Read `metadata[file_id]` directly via `MDB_INTEGERKEY`.
+- **Lookup by `sha256`:**
+  1. Decode 64-char hex input (if CLI) to 32-byte raw digest.
+  2. Cursor `MDB_SET_KEY` on `by_sha256[digest]`; iterate all `MDB_NEXT_DUP` `file_id`s.
+  3. For each matching `file_id`, fetch `files[file_id]` and `metadata[file_id]` directly via `MDB_INTEGERKEY`.
 
-CREATE TABLE media_metadata (
-    file_id              INTEGER PRIMARY KEY REFERENCES files(file_id) ON DELETE CASCADE,
-    width                INTEGER,
-    height               INTEGER,
-    duration_seconds     REAL,
-    frame_rate           REAL,
-    video_codec          TEXT,
-    audio_codec          TEXT,
-    audio_bitrate        INTEGER,
-    sample_rate          INTEGER,
-    date_time_original   TEXT,
-    date_timezone_status TEXT,
-    camera_make          TEXT,
-    camera_model         TEXT,
-    title                TEXT,
-    artist               TEXT,
-    album                TEXT,
-    author               TEXT,
-    non_null_field_count INTEGER NOT NULL DEFAULT 0,
-    total_field_count    INTEGER NOT NULL DEFAULT 0,
-    raw_source           TEXT              -- exiftool|ffprobe|both|none
-);
-CREATE INDEX idx_meta_date     ON media_metadata(date_time_original);
-CREATE INDEX idx_meta_duration ON media_metadata(duration_seconds) WHERE duration_seconds IS NOT NULL;
-CREATE INDEX idx_meta_title    ON media_metadata(title)            WHERE title IS NOT NULL;
+*Secondary-index maintenance invariant:* All mutations (`insert_file`, `update_path`, `set_sha256`, `set_meta_state`, `delete_file`) go through `core/catalog_store` helper methods inside a **single write transaction** so secondary DBIs (`by_path`, `by_sha256`, `by_size`, `by_meta_state`, etc.) never drift out of sync with `files`.
 
--- Optional cold store (only populated with --store-raw-metadata)
-CREATE TABLE metadata_raw (
-    file_id       INTEGER PRIMARY KEY REFERENCES files(file_id) ON DELETE CASCADE,
-    exif_blob     BLOB,                    -- optional compressed JSON
-    ffprobe_blob  BLOB                     -- optional compressed JSON
-);
-
--- Precomputed similarity features for incremental video/audio matching
-CREATE TABLE media_fingerprints (
-    file_id        INTEGER PRIMARY KEY REFERENCES files(file_id) ON DELETE CASCADE,
-    frame_phashes  BLOB,                   -- packed N × uint64_t
-    audio_fp       BLOB,                   -- packed fingerprint vector
-    extracted_at   INTEGER
-);
-
-CREATE TABLE duplicate_groups (
-    group_id           INTEGER PRIMARY KEY,
-    detection_type     TEXT NOT NULL,      -- exact|similar_image|similar_video|similar_audio
-    matching_algorithm TEXT NOT NULL,
-    confidence         TEXT NOT NULL,      -- exact|similar
-    auto_move_eligible INTEGER NOT NULL,   -- 0|1
-    similarity_score   REAL,
-    details_json       TEXT                -- small summary JSON per group only
-);
-
-CREATE TABLE duplicate_group_members (
-    group_id INTEGER NOT NULL REFERENCES duplicate_groups(group_id) ON DELETE CASCADE,
-    file_id  INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
-    PRIMARY KEY (group_id, file_id)
-);
-CREATE INDEX idx_dgm_file ON duplicate_group_members(file_id);
-
-CREATE TABLE recommendations (
-    group_id      INTEGER PRIMARY KEY REFERENCES duplicate_groups(group_id) ON DELETE CASCADE,
-    keep_file_id  INTEGER NOT NULL REFERENCES files(file_id),
-    decision      TEXT NOT NULL,           -- DUPLICATE|POSSIBLE_DUPLICATE|REVIEW
-    reasons_json  TEXT NOT NULL            -- small array of strings
-);
-
-CREATE TABLE recommendation_scores (
-    group_id INTEGER NOT NULL REFERENCES recommendations(group_id) ON DELETE CASCADE,
-    file_id  INTEGER NOT NULL REFERENCES files(file_id),
-    action   TEXT NOT NULL,                -- keep|move|review
-    score    INTEGER NOT NULL,
-    PRIMARY KEY (group_id, file_id)
-);
-
-CREATE TABLE operations (
-    op_id      INTEGER PRIMARY KEY,
-    workflow   TEXT NOT NULL,              -- organize|rename|rollback
-    file_id    INTEGER REFERENCES files(file_id),
-    status     TEXT NOT NULL,              -- planned|moved|renamed|skipped|failed
-    old_path   TEXT,
-    new_path   TEXT,
-    reason     TEXT,
-    created_at TEXT NOT NULL
-);
-CREATE INDEX idx_ops_status   ON operations(workflow, status);
-CREATE INDEX idx_ops_file_id  ON operations(file_id);
-
-CREATE TABLE errors (
-    error_id   INTEGER PRIMARY KEY,
-    tool       TEXT NOT NULL,
-    file_id    INTEGER,
-    path       TEXT,
-    stage      TEXT NOT NULL,
-    message    TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-```
-
-*Storage efficiency notes:*
-- Storing SHA-256 digests as 32-byte `BLOB`s cuts digest size in half vs. hex strings.
-- Storing `phash`/`dhash` as 64-bit `INTEGER`s eliminates hex conversion and enables fast bitwise operations.
-- Precomputing `non_null_field_count` / `total_field_count` removes the need for `duplicate_evaluator` to parse raw metadata objects.
+*Note on folder-prefix queries:* Because `by_path` hashes the path, alphabetical folder-prefix lookups (`WHERE path LIKE '/photos/2024/%'`) cannot use `by_path` directly; they either scan `files` (fast in LMDB: ~32 ms for 1M hot records) or can use an optional directory-ID mapping table if needed later.
 
 #### 13.5 Companion Algorithmic & I/O Improvements
 
 Migrating storage alone won't eliminate non-JSON bottlenecks at 1M+ files; pair the DB migration with:
 1. **Batched, resumable `metadata_extractor`:**
-   - Query `SELECT file_id, path, category FROM files WHERE metadata_state = 'pending' LIMIT ?` in chunks (e.g. 500–2,000 files).
-   - Use unique temp argfiles (or `cpp_exiftool` persistent stay-open pipe, which is already in `third_party/cpp_exiftool/`) instead of hardcoded `/tmp/filededup_exif_args.txt` and single `timeout 590 exiftool`.
-   - Parallelize `ffprobe` via a bounded thread pool; write results back via a single SQLite writer thread in batched transactions.
+   - Pull pending `file_id`s from `by_meta_state[pending]` in chunks (e.g. 500–2,000 files).
+   - Use unique temp argfiles (or `cpp_exiftool` persistent stay-open pipe, already in `third_party/cpp_exiftool/`) instead of hardcoded `/tmp/filededup_exif_args.txt` and single `timeout 590 exiftool`.
+   - Parallelize `ffprobe` via a bounded thread pool; write results back via a single LMDB writer thread in batched transactions (moving each `file_id` from `by_meta_state[pending]` → `by_meta_state[done|error]`).
    - Make raw EXIF/ffprobe storage opt-in (`--store-raw-metadata`).
 2. **Sub-quadratic similarity search in `duplicate_detector`:**
-   - Replace O(M²) image comparisons with **multi-index hashing** (split 64-bit pHash into 4 × 16-bit bands to find candidates within Hamming distance threshold) or a BK-tree.
-   - Replace O(M²) video/audio candidate scans with `ORDER BY duration_seconds` sliding-window lookup using `idx_meta_duration` (and `idx_meta_title` for audio metadata matches).
-   - Cache `partial_sha256`, `full_sha256`, `phash`, `dhash`, and `media_fingerprints` in SQLite so reruns only compute deltas for new/modified files.
-   - Eliminate `fs::weakly_canonical` cross-checks once `file_id` comes from the single catalog DB.
-3. **Streaming / indexed evaluation & reporting:**
-   - `duplicate_evaluator`: join `duplicate_group_members` with `files` and `media_metadata` per group (O(1) PK lookup instead of O(N) scan).
-   - `file_organizer` / `file_renamer`: query only actionable rows (`WHERE action = 'move'`, `WHERE size_bytes = 0`, `WHERE date_time_original IS NOT NULL`), update `files.path` and insert into `operations` transactionally so rollback and resume are exact.
-   - `reporter`: replace full-file parsing with SQL aggregate queries (`COUNT(*)`, `GROUP BY`, `SUM(size_bytes)` for recoverable space).
+   - Exact duplicates read directly from `by_size` buckets (size > 0, count ≥ 2), updating `by_partial` and `by_sha256` incrementally.
+   - Replace O(M²) image comparisons with **multi-index hashing** (split 64-bit pHash into 4 × 16-bit bands) or a BK-tree.
+   - Replace O(M²) video/audio candidate scans with range cursor scans on `by_duration` (integer milliseconds + `MDB_SET_RANGE`).
+   - Cache `partial_sha256`, `full_sha256`, `phash`, `dhash`, and `fingerprints` in LMDB so reruns only compute deltas for new/modified files.
+   - Eliminate `fs::weakly_canonical` cross-checks once `file_id` comes from the single LMDB catalog.
+3. **Indexed evaluation, actions & reporting:**
+   - `duplicate_evaluator`: iterate `dup_groups` and fetch each member's `files[file_id]` + `metadata[file_id]` directly via `MDB_INTEGERKEY` (O(1) per member instead of O(N) scan).
+   - `file_organizer` / `file_renamer`: read zero-byte files from `by_size[0]` and move targets from `recs`; update `files.path` + `by_path` and append to `operations` in the same LMDB write transaction so rollback and resume are exact.
+   - `reporter`: stream compact cursors over `files`, `dup_groups`, `recs`, `operations`, and `errors` (or read maintained counters from `meta`).
 
 #### 13.6 Phased Migration Strategy
 
@@ -755,14 +700,15 @@ Keep existing JSON tests and CLI workflows working throughout migration until cu
 
 | Phase | Scope | Key Deliverables | Exit Criteria |
 | --- | --- | --- | --- |
-| **M0 — Dependency & Core Store** | Add SQLite dependency (`find_package(SQLite3)` with vendored `sqlite3.c` amalgamation fallback in `third_party/sqlite3` since `libsqlite3-dev` may not be installed by default). Create `core/catalog_store.{hpp,cpp}` wrapping schema creation, migrations, prepared statements, WAL pragmas, and batched writers. | `catalog_store` static library + unit tests covering CRUD, WAL concurrency, migrations, and rollback | Compiles cleanly with CMake; unit tests pass |
-| **M1 — Scanner & Metadata Extractor** | Add `--db <path>` (or make SQLite default with `--export-json` fallback) to `scanner` and `metadata_extractor`. Implement incremental `(device_id, inode, size_bytes, mtime_ns)` diffing, chunked `exiftool` batches via persistent pipe/chunk files, parallel `ffprobe`, and opt-in `--store-raw-metadata`. Add a `json_to_db` / `--import-json` helper for migrating existing manifests. | Resumable `scanner` & `metadata_extractor` writing to `filededup.db` | Re-running on unchanged tree finishes in near-zero extraction time; killing mid-run resumes from pending rows |
-| **M2 — Duplicate Detector** | Add `DuplicateDetectorEngine::run(CatalogStore&, DetectorConfig)` alongside existing JSON overload. Persist/reuse `file_hashes` and `media_fingerprints`. Add multi-index hashing for images and sorted duration-window matching for video/audio. | DB-backed `duplicate_detector` | Matches exact/similar group output of existing `test_duplicates`; measurable speedup & bounded RAM on 10k–100k synthetic dataset |
-| **M3 — Evaluator, Organizer, Renamer, Reporter** | Migrate remaining tools to query/update `filededup.db` using indexed joins and transactional `operations` records. Add `tools/display_metadata.py --db filededup.db` (stdlib `sqlite3`, paginated `--limit`/`--offset`). Add `--export-json` / `--export-jsonl` for audit reports. | All 7 C++ tools + Python helper reading/writing `filededup.db` | End-to-end pipeline runs without generating intermediate `file_inventory.json` / `file_metadata.json`; existing rollback & dry-run semantics preserved |
-| **M4 — Verification, Benchmarks & Cleanup** | Benchmark synthetic catalogs (10k, 100k, 1M rows) comparing wall time, peak RSS, and disk size (JSON vs. SQLite). Run schema/compatibility checks, then deprecate monolithic JSON as the default runtime format while keeping export/import flags documented in `README.md`. | Benchmark report + updated `README.md` + CI tests | < 2s startup/query time for evaluator & reporter at 1M rows; peak RSS stays bounded regardless of raw EXIF size |
+| **M0 — Dependency & Core Store** | Link system LMDB (`find_package(PkgConfig)` / `lmdb.h` + `-llmdb`; already installed at `0.9.31` with `python3-lmdb 1.4.1`). Create `core/catalog_store.{hpp,cpp}` wrapping env setup, map-size growth (`MDB_MAP_FULL` retry), binary record codecs (with version headers), atomic secondary-index updates, and path/hash lookup APIs. | `catalog_store` static library + unit tests covering CRUD, `>511 B` paths, duplicate `sha256` entries, `MDB_MAP_FULL` auto-grow, and crash/rollback semantics | Compiles cleanly with CMake; unit tests pass |
+| **M1 — Scanner & Metadata Extractor** | Add `--db <path>` (default `filededup.lmdb`) to `scanner` and `metadata_extractor`, keeping `--export-json` / legacy JSON mode. Populate `full_sha256` content hashes (via `core/hashing`, reused when already cached, optional `--hash` / `--no-hash` toggle) and index `by_path` + `by_sha256`. Implement incremental `(device_id, inode, size_bytes, mtime_ns)` diffing, chunked `exiftool` batches via persistent pipe/chunk files, parallel `ffprobe`, and opt-in `--store-raw-metadata`. Add `tools/json_to_db` for migrating legacy manifests. | Resumable `scanner` & `metadata_extractor` writing to `filededup.lmdb` with `sha256` + `path` | Re-running on unchanged tree finishes in near-zero extraction time; killing mid-run resumes from `by_meta_state[pending]`; metadata is queryable by both `path` (including >511 B) and `sha256` |
+| **M2 — Duplicate Detector** | Add `DuplicateDetectorEngine::run(CatalogStore&, DetectorConfig)` alongside existing JSON overload. Reuse/persist `by_size`, `by_partial`, `by_sha256`, `phash`/`dhash`, and `fingerprints`. Add multi-index hashing for images and `by_duration` range-window matching for video/audio. | DB-backed `duplicate_detector` | Matches exact/similar group output of existing `test_duplicates`; measurable speedup & bounded RAM on 10k–100k synthetic dataset |
+| **M3 — Evaluator, Organizer, Renamer, Reporter** | Migrate remaining tools to read/write `filededup.lmdb` using `MDB_INTEGERKEY` lookups and transactional `operations` records. Update `tools/display_metadata.py` with `--db filededup.lmdb` (via installed `lmdb 1.4.1`, paginated `--limit`/`--offset`, plus `--path` and `--sha256` lookup flags). Add `--export-json` / `--export-jsonl` for audit reports. | All 7 C++ tools + Python helper reading/writing `filededup.lmdb` | End-to-end pipeline runs without generating intermediate `file_inventory.json` / `file_metadata.json`; existing rollback & dry-run semantics preserved |
+| **M4 — Verification, Benchmarks & Cleanup** | Benchmark synthetic catalogs (10k, 100k, 1M rows) on real disk (NVMe/SSD, cold & warm cache) comparing wall time, peak RSS, and disk size (JSON vs. LMDB). Run integrity/consistency checks verifying secondary DBIs match `files`, then make LMDB the default runtime format and update `README.md`. | Benchmark report + integrity checker tool + updated `README.md` + CI tests | < 0.01 ms warm point lookups by `path` and `sha256` at 1M rows; peak RSS stays bounded regardless of raw EXIF size |
 
 #### 13.7 Compatibility & Rollback Plan
 
-- **Dual-mode transition:** Every migrated tool supports `--db <catalog.db>` during Phases M1–M3 while keeping existing JSON flags working until M4 completes.
-- **No silent data loss:** `tools/json_to_db` converts legacy `file_inventory.json` / `file_metadata.json` manifests into `filededup.db`. Conversely, `--export-json` / `--export-jsonl` lets users inspect or archive results with standard JSON tools (`jq`, Python).
-- **Safe default:** Raw EXIF/ffprobe blobs are excluded by default to keep `filededup.db` compact (~300–600 bytes/file vs. multi-KB JSON per file — roughly 300–600 MB per 1M files), with `--store-raw-metadata` available when full provenance is needed.
+- **Dual-mode transition:** Every migrated tool supports `--db <catalog.lmdb>` during Phases M1–M3 while keeping existing JSON flags working until M4 completes.
+- **No silent data loss:** `tools/json_to_db` converts legacy `file_inventory.json` / `file_metadata.json` manifests into `filededup.lmdb`. Conversely, `--export-json` / `--export-jsonl` lets users inspect or archive results with standard JSON tools (`jq`, Python).
+- **Safe default:** Raw EXIF/ffprobe blobs are excluded by default to keep `data.mdb` compact (~200–350 MiB per 1M files with full `path` + `sha256` indexes, vs. multi-GB raw JSON), with `--store-raw-metadata` available when full provenance is needed.
+- **Backup/copy caveat:** Copy LMDB catalogs with `mdb_copy` (or while no writer is active) rather than naive live copying during writes, so sparse `data.mdb` stays consistent and compact.

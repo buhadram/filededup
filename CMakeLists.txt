@@ -6,12 +6,54 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(CTest)
 find_package(Threads REQUIRED)
 find_package(OpenSSL QUIET)
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(LMDB QUIET lmdb)
+endif()
+if(NOT LMDB_FOUND)
+    find_path(LMDB_INCLUDE_DIR NAMES lmdb.h)
+    find_library(LMDB_LIBRARY NAMES lmdb)
+    if(LMDB_INCLUDE_DIR AND LMDB_LIBRARY)
+        set(LMDB_FOUND TRUE)
+        set(LMDB_INCLUDE_DIRS ${LMDB_INCLUDE_DIR})
+        set(LMDB_LIBRARIES ${LMDB_LIBRARY})
+    endif()
+endif()
 
 add_executable(filededup tools/scanner.cpp)
 target_include_directories(filededup PRIVATE ${CMAKE_SOURCE_DIR}/include)
 
-add_library(duplicate_detector_core STATIC
+add_library(filededup_hashing STATIC
     core/hashing.cpp
+)
+target_include_directories(filededup_hashing PUBLIC
+    ${CMAKE_SOURCE_DIR}/core
+)
+target_link_libraries(filededup_hashing PUBLIC Threads::Threads)
+if(OpenSSL_FOUND)
+    target_link_libraries(filededup_hashing PRIVATE OpenSSL::Crypto)
+    target_compile_definitions(filededup_hashing PRIVATE FILEDEDUP_HAVE_OPENSSL=1)
+endif()
+
+if(LMDB_FOUND)
+    add_library(catalog_store STATIC
+        core/catalog_store.cpp
+    )
+    target_include_directories(catalog_store PUBLIC
+        ${CMAKE_SOURCE_DIR}/core
+        ${LMDB_INCLUDE_DIRS}
+    )
+    target_link_libraries(catalog_store PUBLIC
+        filededup_hashing
+        ${LMDB_LIBRARIES}
+    )
+    set(HAVE_CATALOG_STORE TRUE)
+else()
+    message(STATUS "LMDB not found; install liblmdb-dev to build catalog_store")
+    set(HAVE_CATALOG_STORE FALSE)
+endif()
+
+add_library(duplicate_detector_core STATIC
     core/media_similarity.cpp
     core/duplicate_detector_engine.cpp
 )
@@ -19,11 +61,10 @@ target_include_directories(duplicate_detector_core PUBLIC
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/core
 )
-target_link_libraries(duplicate_detector_core PUBLIC Threads::Threads)
-if(OpenSSL_FOUND)
-    target_link_libraries(duplicate_detector_core PRIVATE OpenSSL::Crypto)
-    target_compile_definitions(duplicate_detector_core PRIVATE FILEDEDUP_HAVE_OPENSSL=1)
-endif()
+target_link_libraries(duplicate_detector_core PUBLIC
+    filededup_hashing
+    Threads::Threads
+)
 
 add_executable(duplicate_detector tools/duplicate_detector.cpp)
 target_link_libraries(duplicate_detector PRIVATE duplicate_detector_core)
@@ -90,4 +131,10 @@ if(BUILD_TESTING)
     include(GoogleTest)
     gtest_discover_tests(filededup_tests)
     gtest_discover_tests(test_duplicates)
+
+    if(HAVE_CATALOG_STORE)
+        add_executable(test_catalog_store tests/test_catalog_store.cpp)
+        target_link_libraries(test_catalog_store PRIVATE catalog_store GTest::gtest_main)
+        gtest_discover_tests(test_catalog_store)
+    endif()
 endif()
