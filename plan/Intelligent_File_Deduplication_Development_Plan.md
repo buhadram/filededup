@@ -32,7 +32,7 @@ The system consists of independent tools connected through standardized JSON int
 | Tool 6 — File Renamer | Rename files using embedded creation dates; optionally lowercase names via an argument. |
 | Tool 7 — Audit / Reporter | Generate reports and operation history. |
 
-JSON is the contract between tools. Each tool reads an input manifest and writes an output manifest; modules should not depend on one another's internal C++ classes.
+JSON is the current v1.0 contract between tools. Each tool reads an input manifest and writes an output manifest; modules should not depend on one another's internal C++ classes. **Note:** For large archives (tens of thousands to millions of files), see **Section 13 — High-Scale Storage Migration Plan** for the planned migration to a shared **SQLite (WAL mode)** catalog (`filededup.db`) while keeping JSON/NDJSON for config, exports, and audit reports.
 
 Creation date: for media files, first try to extract dates from embedded metadata (for example EXIF, XMP, and MP4/MKV container atoms). Filesystem timestamps may be recorded separately for reporting or scoring, but must not be treated as embedded dates or used by the renamer. Use suitable libraries where practical; otherwise invoke tools such as ExifTool or FFprobe as subprocesses (popen). Do not require compiling or linking these standalone tools into the application.
 
@@ -535,4 +535,234 @@ Settle these choices before implementation, or use the suggested defaults:
 
 Linux, C++ with a future Qt6 interface, JSON-based module communication, and conservative file relocation. This provides a robust foundation while keeping the system extensible.
 
-### Future Design Goals
+### 13. High-Scale Storage Migration Plan (JSON Manifests → SQLite Catalog)
+
+> **Status:** Planned migration (supersedes monolithic JSON manifests as the primary runtime store between tools while retaining JSON/NDJSON for config, export, reports, and interoperability).
+
+#### 13.1 Problem Statement & Current Bottlenecks
+
+The current JSON-manifest contract (`nlohmann::json` DOM trees) works for small test runs but breaks down at tens of thousands to millions of files:
+
+| Component | Current Bottleneck | Impact at 100k–1M+ Files |
+| --- | --- | --- |
+| All C++ tools | Full-file `nlohmann::json` DOM parse/serialize on every invocation | Multi-GB RAM spikes; minutes spent parsing/writing JSON before doing real work |
+| `tools/metadata_extractor.cpp` | Embeds full raw `exiftool` and `ffprobe` JSON objects inside every record in `file_metadata.json`; single `timeout 590 exiftool` batch using hardcoded `/tmp/filededup_exif_args.txt`; sequential `ffprobe` calls | 5–20× manifest bloat, timeout failures on large batches, slow single-threaded media probing, no incremental resume |
+| `core/duplicate_detector_engine.cpp` | Copies every metadata entry into `unordered_map<string, json>` and again into `FileRecord::meta_record`; calls `fs::exists` + `fs::weakly_canonical` per file to validate ephemeral `file_id`; O(M²) pairwise comparisons for image/video/audio | Double DOM memory usage, heavy syscall overhead, quadratic scaling on large media sets |
+| `tools/duplicate_evaluator.cpp` | `getmeta()` linearly scans `mj["files"]` for every member of every group (twice) | O(N × G) runtime even when only duplicate groups need scoring |
+| `tools/scanner.cpp`, `file_organizer.cpp`, `file_renamer.cpp`, `reporter.cpp` | Ephemeral sequential `file_id` (`file_000001`), no persistent index, no incremental/resumable state, full manifest reload to act on subsets | Cannot skip unchanged files, resume after interruption, or run fast indexed rollback/summary queries |
+
+#### 13.2 Format Evaluation & Decision
+
+| Option | Random Lookup | Updates / Resume | Memory Footprint | Tooling / Ecosystem | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| **SQLite (WAL mode)** | O(log N) via B-tree indexes | ACID transactions, partial updates, crash-safe | Bounded (page cache, streaming row iteration) | Single C library (`libsqlite3` / amalgamation), stdlib `sqlite3` in Python, native Qt6 SQL | **Selected primary catalog (`catalog.db`)** |
+| NDJSON (JSON Lines) | None (full scan) | Append-only | Low (streaming) | Trivial everywhere | Use only for streaming interchange / exports |
+| Parquet / DuckDB | Good analytical scans | Weak OLTP point updates (rename/move/status) | Low | Heavier dependency | Optional future export format |
+| LMDB / RocksDB | O(log N) KV only | Good | Very low | Manual secondary indexes, no ad-hoc SQL, extra Python deps | Rejected for maintainability |
+| FlatBuffers / Cap'n Proto | Needs external index | Rewrite-heavy | Very low | Codegen overhead; still needs a DB layer | Rejected as standalone store |
+
+**Decision:** Adopt a single-file **SQLite database in WAL mode** (default: `filededup.db`) as the shared inter-tool storage contract, keeping JSON for:
+- Configuration (`config/scoring_rules.json`)
+- Human-readable summaries, schemas, and `--export-json` / `--export-jsonl` output
+- Backward-compatible `--import-json` during the transition period
+
+#### 13.3 Target Architecture & Data Flow
+
+```
+scanner ──────────┐
+metadata_extractor┼──►  filededup.db (SQLite, WAL mode)  ◄──►  catalog_store (core C++ wrapper)
+duplicate_detector┤       │  ├── files (indexed hot cols)
+duplicate_evaluator       │  ├── hashes & fingerprints
+file_organizer ───┤       │  ├── metadata_norm (typed hot cols)
+file_renamer ─────┤       │  ├── metadata_raw (optional, compressed BLOB)
+reporter ─────────┘       │  ├── duplicate_groups & members
+                          │  ├── recommendations & scores
+                          │  └── operations (audit + rollback)
+                          └──► optional --export-json / --export-jsonl
+```
+
+Key design rules:
+- **Hot/cold separation:** Typed, frequently queried columns (`width`, `height`, `duration_seconds`, `date_time_original`, codecs, bitrate, sample rate, title/artist/album, category, size, hash) live in indexed relational tables. Raw `exiftool`/`ffprobe` payloads go into an optional `metadata_raw` table (disabled by default or compressed, e.g. zstd/zlib) so downstream tools never touch raw blobs.
+- **Stable file identity:** `file_id INTEGER PRIMARY KEY` with unique `path` and `(device_id, inode)` index. Incremental scans skip hashing/metadata extraction when `size_bytes` and `mtime_ns` are unchanged.
+- **Chunked transactions:** Batch inserts/updates in transactions of ~1,000–5,000 rows (`BEGIN`/`COMMIT`) instead of single-file commits or giant monolithic writes.
+- **Schema versioning:** `schema_meta(key TEXT PRIMARY KEY, value TEXT)` stores `schema_version`, workflow metadata, and migration history.
+- **Conscious concurrency:** SQLite uses `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=30000;`. Worker threads do I/O, hashing, and decoding in parallel, then push results through a single writer queue/transaction batcher to avoid write-lock contention.
+
+#### 13.4 Proposed SQLite Schema (v2.0)
+
+```sql
+CREATE TABLE schema_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE files (
+    file_id        INTEGER PRIMARY KEY,
+    path           TEXT NOT NULL UNIQUE,
+    filename       TEXT NOT NULL,
+    extension      TEXT NOT NULL,          -- lowercase
+    category       TEXT NOT NULL,          -- image|video|audio|document|other
+    size_bytes     INTEGER NOT NULL,
+    device_id      INTEGER,
+    inode          INTEGER,
+    mtime_ns       INTEGER,
+    ctime_ns       INTEGER,
+    permissions    INTEGER,
+    scan_run_id    INTEGER,
+    scan_status    TEXT NOT NULL DEFAULT 'active',  -- active|missing|moved
+    metadata_state TEXT NOT NULL DEFAULT 'pending', -- pending|done|error|skipped
+    hash_state     TEXT NOT NULL DEFAULT 'pending'  -- pending|partial|full|error
+);
+CREATE INDEX idx_files_size       ON files(size_bytes) WHERE scan_status = 'active';
+CREATE INDEX idx_files_category   ON files(category)   WHERE scan_status = 'active';
+CREATE INDEX idx_files_dev_inode  ON files(device_id, inode);
+CREATE INDEX idx_files_meta_state ON files(metadata_state);
+
+CREATE TABLE file_hashes (
+    file_id        INTEGER PRIMARY KEY REFERENCES files(file_id) ON DELETE CASCADE,
+    partial_sha256 BLOB,                   -- 32 bytes raw digest (not 64-byte hex)
+    full_sha256    BLOB,                   -- 32 bytes raw digest
+    phash          INTEGER,                -- 64-bit perceptual hash
+    dhash          INTEGER,                -- 64-bit gradient hash
+    hashed_at_ns   INTEGER
+);
+CREATE INDEX idx_hashes_partial ON file_hashes(partial_sha256) WHERE partial_sha256 IS NOT NULL;
+CREATE INDEX idx_hashes_full    ON file_hashes(full_sha256)    WHERE full_sha256 IS NOT NULL;
+
+CREATE TABLE media_metadata (
+    file_id              INTEGER PRIMARY KEY REFERENCES files(file_id) ON DELETE CASCADE,
+    width                INTEGER,
+    height               INTEGER,
+    duration_seconds     REAL,
+    frame_rate           REAL,
+    video_codec          TEXT,
+    audio_codec          TEXT,
+    audio_bitrate        INTEGER,
+    sample_rate          INTEGER,
+    date_time_original   TEXT,
+    date_timezone_status TEXT,
+    camera_make          TEXT,
+    camera_model         TEXT,
+    title                TEXT,
+    artist               TEXT,
+    album                TEXT,
+    author               TEXT,
+    non_null_field_count INTEGER NOT NULL DEFAULT 0,
+    total_field_count    INTEGER NOT NULL DEFAULT 0,
+    raw_source           TEXT              -- exiftool|ffprobe|both|none
+);
+CREATE INDEX idx_meta_date     ON media_metadata(date_time_original);
+CREATE INDEX idx_meta_duration ON media_metadata(duration_seconds) WHERE duration_seconds IS NOT NULL;
+CREATE INDEX idx_meta_title    ON media_metadata(title)            WHERE title IS NOT NULL;
+
+-- Optional cold store (only populated with --store-raw-metadata)
+CREATE TABLE metadata_raw (
+    file_id       INTEGER PRIMARY KEY REFERENCES files(file_id) ON DELETE CASCADE,
+    exif_blob     BLOB,                    -- optional compressed JSON
+    ffprobe_blob  BLOB                     -- optional compressed JSON
+);
+
+-- Precomputed similarity features for incremental video/audio matching
+CREATE TABLE media_fingerprints (
+    file_id        INTEGER PRIMARY KEY REFERENCES files(file_id) ON DELETE CASCADE,
+    frame_phashes  BLOB,                   -- packed N × uint64_t
+    audio_fp       BLOB,                   -- packed fingerprint vector
+    extracted_at   INTEGER
+);
+
+CREATE TABLE duplicate_groups (
+    group_id           INTEGER PRIMARY KEY,
+    detection_type     TEXT NOT NULL,      -- exact|similar_image|similar_video|similar_audio
+    matching_algorithm TEXT NOT NULL,
+    confidence         TEXT NOT NULL,      -- exact|similar
+    auto_move_eligible INTEGER NOT NULL,   -- 0|1
+    similarity_score   REAL,
+    details_json       TEXT                -- small summary JSON per group only
+);
+
+CREATE TABLE duplicate_group_members (
+    group_id INTEGER NOT NULL REFERENCES duplicate_groups(group_id) ON DELETE CASCADE,
+    file_id  INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    PRIMARY KEY (group_id, file_id)
+);
+CREATE INDEX idx_dgm_file ON duplicate_group_members(file_id);
+
+CREATE TABLE recommendations (
+    group_id      INTEGER PRIMARY KEY REFERENCES duplicate_groups(group_id) ON DELETE CASCADE,
+    keep_file_id  INTEGER NOT NULL REFERENCES files(file_id),
+    decision      TEXT NOT NULL,           -- DUPLICATE|POSSIBLE_DUPLICATE|REVIEW
+    reasons_json  TEXT NOT NULL            -- small array of strings
+);
+
+CREATE TABLE recommendation_scores (
+    group_id INTEGER NOT NULL REFERENCES recommendations(group_id) ON DELETE CASCADE,
+    file_id  INTEGER NOT NULL REFERENCES files(file_id),
+    action   TEXT NOT NULL,                -- keep|move|review
+    score    INTEGER NOT NULL,
+    PRIMARY KEY (group_id, file_id)
+);
+
+CREATE TABLE operations (
+    op_id      INTEGER PRIMARY KEY,
+    workflow   TEXT NOT NULL,              -- organize|rename|rollback
+    file_id    INTEGER REFERENCES files(file_id),
+    status     TEXT NOT NULL,              -- planned|moved|renamed|skipped|failed
+    old_path   TEXT,
+    new_path   TEXT,
+    reason     TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_ops_status   ON operations(workflow, status);
+CREATE INDEX idx_ops_file_id  ON operations(file_id);
+
+CREATE TABLE errors (
+    error_id   INTEGER PRIMARY KEY,
+    tool       TEXT NOT NULL,
+    file_id    INTEGER,
+    path       TEXT,
+    stage      TEXT NOT NULL,
+    message    TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+```
+
+*Storage efficiency notes:*
+- Storing SHA-256 digests as 32-byte `BLOB`s cuts digest size in half vs. hex strings.
+- Storing `phash`/`dhash` as 64-bit `INTEGER`s eliminates hex conversion and enables fast bitwise operations.
+- Precomputing `non_null_field_count` / `total_field_count` removes the need for `duplicate_evaluator` to parse raw metadata objects.
+
+#### 13.5 Companion Algorithmic & I/O Improvements
+
+Migrating storage alone won't eliminate non-JSON bottlenecks at 1M+ files; pair the DB migration with:
+1. **Batched, resumable `metadata_extractor`:**
+   - Query `SELECT file_id, path, category FROM files WHERE metadata_state = 'pending' LIMIT ?` in chunks (e.g. 500–2,000 files).
+   - Use unique temp argfiles (or `cpp_exiftool` persistent stay-open pipe, which is already in `third_party/cpp_exiftool/`) instead of hardcoded `/tmp/filededup_exif_args.txt` and single `timeout 590 exiftool`.
+   - Parallelize `ffprobe` via a bounded thread pool; write results back via a single SQLite writer thread in batched transactions.
+   - Make raw EXIF/ffprobe storage opt-in (`--store-raw-metadata`).
+2. **Sub-quadratic similarity search in `duplicate_detector`:**
+   - Replace O(M²) image comparisons with **multi-index hashing** (split 64-bit pHash into 4 × 16-bit bands to find candidates within Hamming distance threshold) or a BK-tree.
+   - Replace O(M²) video/audio candidate scans with `ORDER BY duration_seconds` sliding-window lookup using `idx_meta_duration` (and `idx_meta_title` for audio metadata matches).
+   - Cache `partial_sha256`, `full_sha256`, `phash`, `dhash`, and `media_fingerprints` in SQLite so reruns only compute deltas for new/modified files.
+   - Eliminate `fs::weakly_canonical` cross-checks once `file_id` comes from the single catalog DB.
+3. **Streaming / indexed evaluation & reporting:**
+   - `duplicate_evaluator`: join `duplicate_group_members` with `files` and `media_metadata` per group (O(1) PK lookup instead of O(N) scan).
+   - `file_organizer` / `file_renamer`: query only actionable rows (`WHERE action = 'move'`, `WHERE size_bytes = 0`, `WHERE date_time_original IS NOT NULL`), update `files.path` and insert into `operations` transactionally so rollback and resume are exact.
+   - `reporter`: replace full-file parsing with SQL aggregate queries (`COUNT(*)`, `GROUP BY`, `SUM(size_bytes)` for recoverable space).
+
+#### 13.6 Phased Migration Strategy
+
+Keep existing JSON tests and CLI workflows working throughout migration until cutover is verified.
+
+| Phase | Scope | Key Deliverables | Exit Criteria |
+| --- | --- | --- | --- |
+| **M0 — Dependency & Core Store** | Add SQLite dependency (`find_package(SQLite3)` with vendored `sqlite3.c` amalgamation fallback in `third_party/sqlite3` since `libsqlite3-dev` may not be installed by default). Create `core/catalog_store.{hpp,cpp}` wrapping schema creation, migrations, prepared statements, WAL pragmas, and batched writers. | `catalog_store` static library + unit tests covering CRUD, WAL concurrency, migrations, and rollback | Compiles cleanly with CMake; unit tests pass |
+| **M1 — Scanner & Metadata Extractor** | Add `--db <path>` (or make SQLite default with `--export-json` fallback) to `scanner` and `metadata_extractor`. Implement incremental `(device_id, inode, size_bytes, mtime_ns)` diffing, chunked `exiftool` batches via persistent pipe/chunk files, parallel `ffprobe`, and opt-in `--store-raw-metadata`. Add a `json_to_db` / `--import-json` helper for migrating existing manifests. | Resumable `scanner` & `metadata_extractor` writing to `filededup.db` | Re-running on unchanged tree finishes in near-zero extraction time; killing mid-run resumes from pending rows |
+| **M2 — Duplicate Detector** | Add `DuplicateDetectorEngine::run(CatalogStore&, DetectorConfig)` alongside existing JSON overload. Persist/reuse `file_hashes` and `media_fingerprints`. Add multi-index hashing for images and sorted duration-window matching for video/audio. | DB-backed `duplicate_detector` | Matches exact/similar group output of existing `test_duplicates`; measurable speedup & bounded RAM on 10k–100k synthetic dataset |
+| **M3 — Evaluator, Organizer, Renamer, Reporter** | Migrate remaining tools to query/update `filededup.db` using indexed joins and transactional `operations` records. Add `tools/display_metadata.py --db filededup.db` (stdlib `sqlite3`, paginated `--limit`/`--offset`). Add `--export-json` / `--export-jsonl` for audit reports. | All 7 C++ tools + Python helper reading/writing `filededup.db` | End-to-end pipeline runs without generating intermediate `file_inventory.json` / `file_metadata.json`; existing rollback & dry-run semantics preserved |
+| **M4 — Verification, Benchmarks & Cleanup** | Benchmark synthetic catalogs (10k, 100k, 1M rows) comparing wall time, peak RSS, and disk size (JSON vs. SQLite). Run schema/compatibility checks, then deprecate monolithic JSON as the default runtime format while keeping export/import flags documented in `README.md`. | Benchmark report + updated `README.md` + CI tests | < 2s startup/query time for evaluator & reporter at 1M rows; peak RSS stays bounded regardless of raw EXIF size |
+
+#### 13.7 Compatibility & Rollback Plan
+
+- **Dual-mode transition:** Every migrated tool supports `--db <catalog.db>` during Phases M1–M3 while keeping existing JSON flags working until M4 completes.
+- **No silent data loss:** `tools/json_to_db` converts legacy `file_inventory.json` / `file_metadata.json` manifests into `filededup.db`. Conversely, `--export-json` / `--export-jsonl` lets users inspect or archive results with standard JSON tools (`jq`, Python).
+- **Safe default:** Raw EXIF/ffprobe blobs are excluded by default to keep `filededup.db` compact (~300–600 bytes/file vs. multi-KB JSON per file — roughly 300–600 MB per 1M files), with `--store-raw-metadata` available when full provenance is needed.
