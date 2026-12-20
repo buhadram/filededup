@@ -1,6 +1,6 @@
 # Intelligent File Deduplication & Metadata-Based File Management
 
-Software Development Plan | Modular tools with JSON interfaces
+Software Development Plan | LMDB default catalog with selectable JSON interfaces
 
 ## 1. Project Overview
 
@@ -13,14 +13,13 @@ Develop a modular set of file-management tools designed to scan, analyze, identi
 - Use any optimized and efficient disk I/O
 - Use multithreading if possible
 - Identify zero-byte files and move them to a separate directory.
-- Rename files using dates extracted from embedded metadata.
+- Rename files using embedded capture/creation dates by default; allow an explicit alternate date source.
 - Optionally convert renamed filenames to lowercase, controlled by a command-line argument (default: preserve original case).
-- Files without usable embedded dates are never renamed, regardless of the lowercase option.
-- Leave files without usable embedded dates unchanged.
+- Files without a usable date from the selected source are not renamed automatically; write a rename suggestion for review.
 - Maintain a complete audit trail and support rollback where practical.
 ## 2. Proposed Architecture
 
-The system consists of independent tools connected through standardized JSON intermediate files. Each tool can be developed, tested, and executed independently while maintaining a consistent workflow.
+The system consists of independent tools connected through a shared LMDB catalog by default. Each tool can be developed, tested, and executed independently while maintaining a consistent workflow. Every tool defaults to LMDB and must open the existing catalog without creating it. If the catalog is missing or invalid, the tool exits with a clear error; users initialize it explicitly before running tools. JSON remains a supported alternative selected with `--storage json`; existing JSON implementations remain available and maintained, but are not invoked by default.
 
 | Tool | Responsibility |
 | --- | --- |
@@ -32,7 +31,9 @@ The system consists of independent tools connected through standardized JSON int
 | Tool 6 — File Renamer | Rename files using embedded creation dates; optionally lowercase names via an argument. |
 | Tool 7 — Audit / Reporter | Generate reports and operation history. |
 
-JSON is the current v1.0 contract between tools. Each tool reads an input manifest and writes an output manifest; modules should not depend on one another's internal C++ classes. **Note:** For large archives (tens of thousands to millions of files), see **Section 13 — High-Scale Storage Migration Plan** for the planned migration to a shared **LMDB** memory-mapped catalog (`filededup.lmdb/`) while keeping JSON/NDJSON for config, exports, and audit reports.
+LMDB is the default inter-tool contract, accessed through the shared catalog API. Select `--storage json` to use the retained JSON manifest workflow. Modules should not depend on one another's internal C++ classes. JSON/NDJSON remain available for configuration, imports, exports, reports, and standalone interchange.
+
+All scanner, metadata, duplicate, evaluator, organizer, renamer, reporter, and metadata-display tools default to `--storage lmdb` and `--db filededup.lmdb`. In LMDB mode, tools check that the catalog directory and required LMDB files exist and can be opened; they must not silently create an empty catalog. A missing catalog produces a clear error naming its path, explaining that explicit initialization is required, and exits nonzero. Catalog creation is reserved for the explicit `filededup catalog init --db <path>` command and import/migration commands whose purpose is to create a catalog. `--storage json` invokes the retained JSON implementation and its existing manifest arguments.
 
 Creation date: for media files, first try to extract dates from embedded metadata (for example EXIF, XMP, and MP4/MKV container atoms). Filesystem timestamps may be recorded separately for reporting or scoring, but must not be treated as embedded dates or used by the renamer. Use suitable libraries where practical; otherwise invoke tools such as ExifTool or FFprobe as subprocesses (popen). Do not require compiling or linking these standalone tools into the application.
 
@@ -68,7 +69,7 @@ Output: file_inventory.json
 
 Purpose: extract embedded metadata to characterize files and help prioritize keep recommendations. Extraction should be read-only.
 
-Every metadata record must include both `path` and the file's content hash (`sha256`, lowercase 64-char hex in JSON or 32-byte raw `BLOB` in the catalog DB) so callers can look up metadata by either **path** or **file hash**. Reuse `sha256` from the upstream inventory/DB when already present and valid; otherwise compute it (using buffered reads via `core/hashing`) when `--hash` / `--compute-hash` is enabled (or leave `null` only when hashing is explicitly skipped, e.g. `--no-hash` or read error). For duplicate files sharing identical content, a hash lookup returns all matching `file_id` / `path` records.
+Every metadata record must include both `path` and the file's full content hash (`sha256`, lowercase 64-char hex in JSON or 32-byte raw value in the catalog DB) so callers can look up metadata by either **path** or **file hash**. Reuse a valid upstream hash; otherwise compute SHA-256 during extraction using buffered reads via `core/hashing`. Hashing is mandatory: there is no `--no-hash` mode. If hashing fails, record an explicit error and do not mark the metadata record complete. For duplicate files sharing identical content, a hash lookup returns all matching `file_id` / `path` records.
 
 | Category | Metadata examples |
 | --- | --- |
@@ -91,7 +92,7 @@ Purpose: identify files that are identical or likely represent the same content.
 1. Only compare candidates with identical sizes.
 1. Calculate SHA-256 hashes.
 1. Group files with identical hashes.
-SHA-256 equality is strong evidence that files are byte-identical.
+SHA-256 equality with equal file sizes qualifies as an exact duplicate and yields a 100% duplicate score. As a collision sanity check, compare the first 1024 bytes; if they differ, report a hash-collision/error condition and do not classify the files as exact duplicates. When the first 1024 bytes match, compare remaining bytes before any destructive-eligible classification so the exact-duplicate claim is byte-verified.
 
 #### B. Image similarity
 
@@ -115,7 +116,7 @@ Output: duplicate_groups.json
 
 ### 3.4 Tool 4 — Duplicate Evaluator / Keep Recommendation Engine
 
-Purpose: evaluate each duplicate group and recommend which file to retain. The engine should explain its decisions.
+Purpose: evaluate multimedia similarity groups and recommend which file to retain based on metadata and media quality. Files with equal size and SHA-256 receive a 100% duplicate score. Among byte-identical files, prefer the file with the older filesystem creation/birth time as the likely original; this is filesystem time, not the photo/audio/video capture or recording date. If filesystem creation time is unavailable or tied, use the existing review policy. If the SHA-256 and sizes match, compare the first 1024 bytes as a collision sanity check; if those differ, flag a hash-collision/error and do not move either file. If they match, verify the remaining bytes before confirming exact identity.
 
 | Evaluation factor | Initial weight |
 | --- | --- |
@@ -124,11 +125,11 @@ Purpose: evaluate each duplicate group and recommend which file to retain. The e
 | Media quality/resolution | 20% |
 | File format quality | 10% |
 | Information richness / file size considerations | 10% |
-| Filesystem timestamp reliability | 5% |
+| Filesystem creation-time provenance | 5% |
 | Filename quality | 5% |
 | Total | 100% |
 
-Overall score: S = sum(w_i × s_i), where S is the overall score, w_i is the factor weight, and s_i is the factor score (0–100). Weights and rules should be configurable, and media types may use different scoring profiles.
+For multimedia similarity groups, overall score: S = sum(w_i × s_i), where S is the overall score, w_i is the factor weight, and s_i is the factor score (0–100). Weights and rules should be configurable, and media types may use different scoring profiles. Filesystem creation/birth time is a provenance signal: when two near-identical files are otherwise equivalent in content, embedded metadata, and quality, prefer the older filesystem creation time. It must not be confused with embedded media capture/recording dates or filesystem modification time. For byte-identical files, the older filesystem creation time is the explicit keep-file tie-breaker, independent of quality scoring. If the required filesystem timestamp is unavailable or cannot be compared reliably, retain the normal score-gap/manual-review behavior.
 
 #### Illustrative duplicate-photo evaluation
 
@@ -139,7 +140,7 @@ Overall score: S = sum(w_i × s_i), where S is the overall score, w_i is the fac
 | Resolution | 20% | 100 | 70 | 100 |
 | Format | 10% | 100 | 80 | 80 |
 | Information richness | 10% | 100 | 60 | 90 |
-| Filesystem timestamp reliability | 5% | 100 | 50 | 80 |
+| Filesystem creation-time provenance | 5% | 100 | 50 | 80 |
 | Filename quality | 5% | 100 | 50 | 90 |
 
 Using the weighted-sum formula above, the rounded scores are File A 100, File B 36, and File C 80. These scores illustrate calculation only; a separate configurable confidence/score-gap policy determines whether a group is marked REVIEW or eligible for relocation.
@@ -151,7 +152,9 @@ Using the weighted-sum formula above, the rounded scores are File A 100, File B 
 - Prefer higher resolution when the content is otherwise equivalent.
 - For audio, consider bitrate and codec, but do not assume larger files are automatically better.
 - Prefer originals over transcoded derivatives when provenance is credible.
-- Prefer trustworthy embedded dates over filesystem modification dates.
+- For near-identical files with otherwise equivalent metadata and media quality, prefer the older filesystem creation/birth time as the likely original.
+- Do not use the embedded capture/recording date or filesystem modification time as a substitute for filesystem creation time in this keep-file tie-breaker.
+- If filesystem creation time is missing or ambiguous, do not infer which copy is original; use score-gap/manual review rules.
 - Missing metadata is a disadvantage, not an automatic disqualification.
 - If scores are close, mark the group for manual review.
 | Classification | Meaning |
@@ -201,13 +204,13 @@ Files with size_bytes == 0 should be moved into File_Review/zero_size/. Empty di
 - Configurable exclusions.
 Output: file_operations.json
 
-### 3.6 Tool 6 — Metadata-Based File Renamer
+### 3.6 Tool 6 — File Renamer
 
+Purpose: rename files using a selectable naming mode. The default mode uses the best available embedded capture/creation date (for example, EXIF `DateTimeOriginal` for photos). The tool runs independently from duplicate detection. Users explicitly enable it by running the renamer; once run, date-based naming is the default behavior.
 
-Purpose: Renamer is optional. If is set, rename files using embedded creation/capture dates, if any. Do not rename file based on the filesystem's creation date as it might be bogus/not accurate.
- This tool should run independently from duplicate detection. It's optional depending on the control set by user. The default is not to rename (leave file as is)
+Default naming format: `YYYY-MM-DD_hh-mm-ss_original-name.extension`.
 
-Recommended naming format: YYYY-MM-DD_hh-mm-ss_original-name.extension
+**Selectable date source:** `--date-source embedded|filesystem-created|filesystem-modified` defaults to `embedded`. The filesystem timestamp options are explicit alternatives and must be labeled as filesystem-derived in the operation record. `--lowercase` remains an independent option that lowercases the resulting full filename, including extension.
 
 | Example | Value |
 | --- | --- |
@@ -218,15 +221,11 @@ Recommended naming format: YYYY-MM-DD_hh-mm-ss_original-name.extension
 
 #### Renaming rules
 
-1. Extract the best available embedded creation date.
-1. Prefer the original capture/recording date. Do not use digitization dates or filesystem modification/creation dates for renaming.
-1. Do not rename files without valid embedded creation-date metadata.
-1. Convert the entire filename to lowercase, including extension, if a flag is to do so is set by user.
-1. Preserve extension, changing only letter case.
-1. Avoid collisions by appending a deterministic suffix.
-1. Never overwrite existing files.
-1. Preserve embedded metadata.
-1. Record every rename.
+1. Use the selected date source; with the default `embedded` source, prefer the original capture/recording date and never substitute digitization dates.
+1. If the selected source has no valid date, leave the file unchanged and add a suggestion entry to `rename_suggestions.json` (or the equivalent selected-storage report). Include the original path, reason, proposed name, proposed source, and confidence/status. A filesystem-created date may be offered as a suggestion when available, but must not be applied unless the user selects `--date-source filesystem-created`.
+1. Convert the full resulting filename to lowercase only when `--lowercase` is set; preserve extension apart from this case conversion.
+1. Avoid collisions with a deterministic suffix and never overwrite existing files.
+1. Preserve embedded metadata and record every rename and suggestion.
 | File type | Date priority |
 | --- | --- |
 | Images | EXIF DateTimeOriginal; no fallback to DateTimeDigitized |
@@ -234,14 +233,13 @@ Recommended naming format: YYYY-MM-DD_hh-mm-ss_original-name.extension
 | Audio | Recording date, with configurable policy |
 | Documents | Embedded creation date |
 
-Do not substitute filesystem timestamps for missing embedded dates.
-
-
 **Optional lowercase behavior (command-line argument):**
 - Default: preserve the original filename's letter case.
 - `--lowercase`: convert the resulting filename, including its extension, to lowercase.
-- This option is independent of date-based renaming; files with no valid embedded date remain unchanged, regardless of this option.
+- This option is independent of date-source selection; files with no usable selected date remain unchanged and receive a suggestion entry, regardless of this option.
 - Record whether lowercase conversion was enabled in the operation manifest.
+
+**Missing-date suggestion log:** Generate a machine-readable `rename_suggestions.json` by default (or store suggestions in the selected LMDB catalog). Each entry records `file_id`, current path, reason no selected date was available, candidate name, candidate date source (such as filesystem creation time), and that the candidate is a suggestion only. The reporter summarizes the suggestion count. Suggestions do not mutate files or catalog paths.
 
 
 Example usage:
@@ -251,10 +249,13 @@ filededup file_renamer.cpp --input file_inventory.json --metadata file_metadata.
 
 # Rename using embedded dates and lowercase the full filename
 filededup file_renamer.cpp --input file_inventory.json --metadata file_metadata.json --lowercase
+
+# Explicitly use filesystem creation time instead of embedded capture dates
+filededup file_renamer.cpp --date-source filesystem-created
 ```
 
 
-Output: rename_operations.json
+Output: rename operations and `rename_suggestions.json` (suggestions only for files without a usable date from the selected source).
 
 ### 3.7 Tool 7 — Audit and Reporting
 
@@ -387,7 +388,8 @@ JSON is the system's communication contract. Every tool should use versioned man
   }, {
     "file_id": "file_000002",
     "status": "skipped",
-    "reason": "No valid embedded creation date"
+    "reason": "No valid embedded creation date",
+    "suggestion_file": "rename_suggestions.json"
   }]
 }
 ```
@@ -395,12 +397,12 @@ JSON is the system's communication contract. Every tool should use versioned man
 ## 5. Overall Execution Workflow
 
 1. Configuration: roots, exclusions, review destinations, policies.
-1. File Scanner → file_inventory.json.
-1. Metadata Extractor → file_metadata.json.
-1. Duplicate Detector → duplicate_groups.json.
-1. Duplicate Evaluator → duplicate_recommendations.json.
-1. File Organizer → file_operations.json.
-1. File Renamer → rename_operations.json (independent workflow).
+1. File Scanner → shared LMDB catalog (or JSON manifests with `--storage json`).
+1. Metadata Extractor → shared catalog with full SHA-256 hashes (or JSON metadata manifest with `--storage json`).
+1. Duplicate Detector → duplicate groups in selected storage.
+1. Duplicate Evaluator → recommendations in selected storage.
+1. File Organizer → journaled operations in selected storage.
+1. File Renamer → journaled rename operations plus missing-date suggestions in selected storage (independent workflow).
 1. Audit Reporter → summary and operation history.
 The renamer should be independently executable and may reuse scanner and metadata outputs without requiring duplicate detection.
 
@@ -494,9 +496,11 @@ file_manager/
 
 Potentially unwanted files should be moved to review directories. Permanent deletion should be a separate, explicitly approved operation.
 
-### B. Use transactional file operations
+### B. Use recoverable, journaled file operations
 
-Every move or rename should have a corresponding JSON record. If an operation fails partway through, the system must identify completed and incomplete operations.
+Filesystem moves/renames and catalog writes cannot be committed atomically as one transaction. Record a durable `intent` with operation ID, source, destination, file ID, expected size and SHA-256 before changing the filesystem. Refuse an occupied destination unless it is the same file as the intended source. Perform the move/rename, verify the destination against the expected identity, update catalog path/indexes, and mark the operation `completed`. Failed operations become `failed`; ambiguous recovery cases become `needs_review`. Never overwrite a conflicting destination. Rollback uses the same journal sequence and verifies file identity before acting.
+
+On startup, reconcile every nonterminal operation before retrying work. If the source exists with the expected identity and the destination is absent, retry the operation. If the source is absent and the destination matches the expected identity, update catalog indexes and mark it completed. If both paths exist and both match, treat this as an interrupted cross-filesystem copy: verify the destination, remove the source, then complete the catalog update. If neither path exists, either path has changed, or the destination contains a different file, mark the operation `needs_review` and append a structured error; never guess or overwrite. For dry runs, record a `planned` operation and do not mutate files or catalog paths.
 
 ### C. Preserve original metadata
 
@@ -536,19 +540,19 @@ Embedded dates may not contain timezone information. Preserve the original date 
 - Video frame similarity.
 - Audio fingerprinting.
 - More advanced scoring.
-- Stretch goal: metadata-based date renaming.
-- Optional and not essential: `--lowercase` option for the metadata renamer.
+- Metadata-based date renaming by default, with explicit alternate date sources and a missing-date suggestion log.
+- Optional `--lowercase` filename option.
 - Qt6 review interface.
 ## 11. Architectural Recommendations
 
-1. JSON is the public interface between tools. Modules should be independently executable and avoid coupling through internal C++ objects.
+1. LMDB is the default public interface between tools; JSON remains a selectable alternative. Modules should be independently executable and avoid coupling through internal C++ objects.
 1. A shared file-identity and transaction system is essential to avoid inconsistent references when files are moved or renamed.
 1. The recommendation engine must be explainable: every keep/move decision should include a score, confidence, and human-readable reasons.
 This architecture should scale to large archives and remain extensible as new file formats and detection techniques are added.
 
 ## 12. Decisions Before Implementation
 
-Settle these choices before implementation, or use the suggested defaults:
+Settled implementation choices:
 
 | Decision | Recommended default |
 | --- | --- |
@@ -557,14 +561,18 @@ Settle these choices before implementation, or use the suggested defaults:
 | Media support | Images, videos, audio, documents |
 | Duplicate handling | Always move candidates to review; never auto-delete |
 | Implementation | C++ plus future Qt6 interface |
+| Inter-tool storage | LMDB by default; retained JSON workflow selectable with `--storage json` |
+| Missing LMDB catalog | Fail with a clear message; explicit initialization is required; normal tools never create it implicitly |
+| Metadata hash | Mandatory full SHA-256 for every successfully completed metadata record |
+| Concurrent writers | Multiple tools/processes may write the catalog; LMDB serializes write transactions while readers remain concurrent |
 
 ### Recommended starting configuration
 
-Linux, C++ with a future Qt6 interface, JSON-based module communication, and conservative file relocation. This provides a robust foundation while keeping the system extensible.
+Linux, C++ with a future Qt6 interface, LMDB-based module communication by default, selectable JSON mode, mandatory metadata hashing, and conservative file relocation.
 
 ### 13. High-Scale Storage Migration Plan (JSON Manifests → LMDB Catalog)
 
-> **Status:** Planned migration (supersedes monolithic JSON manifests as the primary runtime store between tools while retaining JSON/NDJSON for config, export, reports, and interoperability).
+> **Status:** In progress. The catalog store is under development. LMDB is the target and default inter-tool contract; the existing JSON workflow remains maintained and selectable with `--storage json`.
 
 #### 13.1 Problem Statement & Current Bottlenecks
 
@@ -595,7 +603,7 @@ The current JSON-manifest contract (`nlohmann::json` DOM trees) works for small 
 - Build time (incl. indexes): **LMDB `3.39 s`** vs. SQLite `3.80 s`; File size: LMDB `336.8 MiB` vs. SQLite `297.1 MiB`
 - Open + init: **LMDB `0.04 ms`** vs. SQLite `0.18 ms` (vs. `~1,030 ms` JSON DOM parse at just 100k rows)
 
-**Decision:** Adopt an **LMDB environment directory** (default: `filededup.lmdb/`, containing `data.mdb` and `lock.mdb`) as the shared inter-tool storage contract, keeping JSON for:
+**Decision:** Adopt an **LMDB environment directory** (default: `filededup.lmdb/`, containing `data.mdb` and `lock.mdb`) as the default shared inter-tool storage contract, keeping JSON as an explicit alternative and for:
 - Configuration (`config/scoring_rules.json`)
 - Human-readable summaries, schemas, and `--export-json` / `--export-jsonl` output
 - Backward-compatible `--import-json` during the transition period
@@ -634,8 +642,9 @@ Key design rules:
   - Index `content_sha256` directly by its **32-byte raw digest** in `by_sha256` (`MDB_DUPSORT | MDB_DUPFIXED | MDB_INTEGERDUP` of 8-byte `file_id`s).
   - Restrict every `MDB_DUPSORT` DBI strictly to fixed 8-byte `file_id` values (`MDB_DUPFIXED | MDB_INTEGERDUP`).
 - **Dual lookup contract:** Every scanned/extracted file records both its full `path` and its content `sha256` so callers can look up metadata by either **path** (unique, 0 or 1 record after exact-path verification) or **content hash** (non-unique, returns all duplicate `file_id` records).
+- **Open-existing default:** All normal tools open an existing LMDB catalog in non-creating mode. If the catalog path or required environment files are missing, or the environment cannot be opened/validated, fail before processing with a clear diagnostic and nonzero status. Never create a new catalog as a side effect of running a scanner or downstream tool. Provide an explicit `filededup catalog init --db <path>` command for first-time setup; JSON mode bypasses this LMDB check.
 - **Map-size management:** Open LMDB with a generous sparse virtual address map (e.g. `1 GiB` initial on 64-bit Linux — unused pages do not consume disk/RAM), catch `MDB_MAP_FULL` on write transactions, abort, grow `mdb_env_set_mapsize()` (e.g. `2×`), and retry the batch transaction.
-- **Concurrency & batching:** Worker threads perform filesystem I/O, hashing, and media decoding in parallel and push updates to a single writer thread that commits chunks of ~1,000–5,000 records per write transaction. Multiple reader processes/threads can read concurrently lock-free via MVCC.
+- **Concurrency & batching:** Multiple tools/processes may write concurrently. LMDB serializes their write transactions; readers can continue concurrently via MVCC. Within a process, worker threads perform filesystem I/O, hashing, and media decoding in parallel, with bounded batches (typically ~1,000–5,000 records) to limit transaction duration and memory. Handle `MDB_MAP_FULL` by aborting, growing the map, and retrying the batch.
 
 #### 13.4 Proposed LMDB Named Sub-Database Schema (v2.0)
 
@@ -657,7 +666,7 @@ Key design rules:
 | `by_duration` | `MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | 8 B IEEE-754 order-preserving key (or integer milliseconds `uint64_t` with `MDB_INTEGERKEY`) | 8 B `uint64_t file_id` | Sliding-window range scan for video/audio similarity |
 | `dup_groups` | `MDB_INTEGERKEY` | `uint64_t group_id` (8 B) | Packed group metadata (`detection_type`, `confidence`, `auto_move_eligible`, `similarity_score`, `matching_algorithm`, member `file_id[]`, optional small `details_json`) | Duplicate detector output |
 | `recs` | `MDB_INTEGERKEY` | `uint64_t group_id` (8 B) | Packed recommendation (`keep_file_id`, `decision`, per-member `(file_id, action, score)[]`, `reasons[]`) | Evaluator output |
-| `operations` | `MDB_INTEGERKEY` | `uint64_t op_id` (8 B) | Packed audit entry (`workflow`, `file_id`, `status`, `created_at_ns`, `old_path`, `new_path`, `reason`) | Transactional organize/rename/rollback log |
+| `operations` | `MDB_INTEGERKEY` | `uint64_t op_id` (8 B) | Packed journal entry (`workflow`, `file_id`, `status`, `created_at_ns`, `old_path`, `new_path`, expected size/hash, `reason`) | Durable intent/completion/recovery log for organize/rename/rollback; statuses are `planned`, `intent`, `completed`, `failed`, or `needs_review` |
 | `errors` | `MDB_INTEGERKEY` | `uint64_t err_id` (8 B) | Packed error entry (`tool`, `file_id`, `stage`, `created_at_ns`, `path`, `message`) | Structured error log |
 
 *Primary metadata lookup flows:*
@@ -691,7 +700,7 @@ Migrating storage alone won't eliminate non-JSON bottlenecks at 1M+ files; pair 
    - Eliminate `fs::weakly_canonical` cross-checks once `file_id` comes from the single LMDB catalog.
 3. **Indexed evaluation, actions & reporting:**
    - `duplicate_evaluator`: iterate `dup_groups` and fetch each member's `files[file_id]` + `metadata[file_id]` directly via `MDB_INTEGERKEY` (O(1) per member instead of O(N) scan).
-   - `file_organizer` / `file_renamer`: read zero-byte files from `by_size[0]` and move targets from `recs`; update `files.path` + `by_path` and append to `operations` in the same LMDB write transaction so rollback and resume are exact.
+   - `file_organizer` / `file_renamer`: read zero-byte files from `by_size[0]` and move targets from `recs`. Journal intent before filesystem changes, verify the resulting file, then update `files.path` + `by_path` and mark the operation complete. Reconcile pending journal entries after interruption; report missing or conflicting catalog/filesystem entries for review.
    - `reporter`: stream compact cursors over `files`, `dup_groups`, `recs`, `operations`, and `errors` (or read maintained counters from `meta`).
 
 #### 13.6 Phased Migration Strategy
@@ -700,15 +709,15 @@ Keep existing JSON tests and CLI workflows working throughout migration until cu
 
 | Phase | Scope | Key Deliverables | Exit Criteria |
 | --- | --- | --- | --- |
-| **M0 — Dependency & Core Store** | Link system LMDB (`find_package(PkgConfig)` / `lmdb.h` + `-llmdb`; already installed at `0.9.31` with `python3-lmdb 1.4.1`). Create `core/catalog_store.{hpp,cpp}` wrapping env setup, map-size growth (`MDB_MAP_FULL` retry), binary record codecs (with version headers), atomic secondary-index updates, and path/hash lookup APIs. | `catalog_store` static library + unit tests covering CRUD, `>511 B` paths, duplicate `sha256` entries, `MDB_MAP_FULL` auto-grow, and crash/rollback semantics | Compiles cleanly with CMake; unit tests pass |
-| **M1 — Scanner & Metadata Extractor** | Add `--db <path>` (default `filededup.lmdb`) to `scanner` and `metadata_extractor`, keeping `--export-json` / legacy JSON mode. Populate `full_sha256` content hashes (via `core/hashing`, reused when already cached, optional `--hash` / `--no-hash` toggle) and index `by_path` + `by_sha256`. Implement incremental `(device_id, inode, size_bytes, mtime_ns)` diffing, chunked `exiftool` batches via persistent pipe/chunk files, parallel `ffprobe`, and opt-in `--store-raw-metadata`. Add `tools/json_to_db` for migrating legacy manifests. | Resumable `scanner` & `metadata_extractor` writing to `filededup.lmdb` with `sha256` + `path` | Re-running on unchanged tree finishes in near-zero extraction time; killing mid-run resumes from `by_meta_state[pending]`; metadata is queryable by both `path` (including >511 B) and `sha256` |
+| **M0 — Dependency & Core Store (in progress)** | Finish and harden the existing `core/catalog_store.{hpp,cpp}` and tests: map growth, codecs, secondary-index updates, path/hash lookups, concurrent process writers, recovery journal support, and separate create-new versus open-existing behavior. Add explicit `catalog init`; normal tool opens must not create a catalog. | Catalog store library + tests for CRUD, `>511 B` paths, duplicate hashes, map growth, writer contention, recovery, and missing/invalid catalog errors | Builds cleanly; all catalog tests pass; writer contention and recovery behavior verified; tools fail clearly when the catalog is missing |
+| **M1 — Scanner & Metadata Extractor** | Make LMDB the default for both tools and `--storage json` the selectable legacy mode. LMDB mode opens the existing catalog only (default `filededup.lmdb`); a separate explicit init command creates it. Compute/reuse full SHA-256 for every successfully completed metadata record (mandatory, no skip flag); index `by_path` + `by_sha256`. Implement incremental `(device_id, inode, size_bytes, mtime_ns)` diffing, chunked `exiftool` batches, parallel `ffprobe`, and opt-in `--store-raw-metadata`. Add JSON-to-LMDB migration tooling where needed. | Resumable scanner and metadata extractor in both storage modes, with hashes always present for completed metadata records | Unchanged files are skipped efficiently; missing catalogs fail without being created; interrupted extraction resumes; successful metadata records are queryable by path and hash; hash failures are explicit errors |
 | **M2 — Duplicate Detector** | Add `DuplicateDetectorEngine::run(CatalogStore&, DetectorConfig)` alongside existing JSON overload. Reuse/persist `by_size`, `by_partial`, `by_sha256`, `phash`/`dhash`, and `fingerprints`. Add multi-index hashing for images and `by_duration` range-window matching for video/audio. | DB-backed `duplicate_detector` | Matches exact/similar group output of existing `test_duplicates`; measurable speedup & bounded RAM on 10k–100k synthetic dataset |
-| **M3 — Evaluator, Organizer, Renamer, Reporter** | Migrate remaining tools to read/write `filededup.lmdb` using `MDB_INTEGERKEY` lookups and transactional `operations` records. Update `tools/display_metadata.py` with `--db filededup.lmdb` (via installed `lmdb 1.4.1`, paginated `--limit`/`--offset`, plus `--path` and `--sha256` lookup flags). Add `--export-json` / `--export-jsonl` for audit reports. | All 7 C++ tools + Python helper reading/writing `filededup.lmdb` | End-to-end pipeline runs without generating intermediate `file_inventory.json` / `file_metadata.json`; existing rollback & dry-run semantics preserved |
-| **M4 — Verification, Benchmarks & Cleanup** | Benchmark synthetic catalogs (10k, 100k, 1M rows) on real disk (NVMe/SSD, cold & warm cache) comparing wall time, peak RSS, and disk size (JSON vs. LMDB). Run integrity/consistency checks verifying secondary DBIs match `files`, then make LMDB the default runtime format and update `README.md`. | Benchmark report + integrity checker tool + updated `README.md` + CI tests | < 0.01 ms warm point lookups by `path` and `sha256` at 1M rows; peak RSS stays bounded regardless of raw EXIF size |
+| **M3 — Evaluator, Organizer, Renamer, Reporter** | Make LMDB the default for all remaining tools and preserve JSON execution via `--storage json`. Every LMDB tool opens existing catalogs only, using indexed lookups and recoverable operation journaling. Update `tools/display_metadata.py` with the same default, missing-catalog failure behavior, pagination, and JSON compatibility. | All 7 C++ tools + Python helper support both modes | End-to-end default LMDB workflow and selectable JSON workflow; missing catalogs fail clearly without creation; interrupted operations reconcile and missing/conflicting entries are logged |
+| **M4 — Verification & Benchmarks** | Benchmark synthetic catalogs (10k, 100k, 1M rows) on documented hardware/storage, cold and warm cache, comparing wall time, peak RSS, and disk size. Verify index integrity and both storage modes. | Benchmark report + integrity checker + updated docs and CI coverage | Correct output parity on shared fixtures; no unbounded application heap growth; publish measured performance rather than enforce a universal sub-0.01 ms lookup threshold |
 
 #### 13.7 Compatibility & Rollback Plan
 
-- **Dual-mode transition:** Every migrated tool supports `--db <catalog.lmdb>` during Phases M1–M3 while keeping existing JSON flags working until M4 completes.
+- **Dual-mode operation:** Every tool defaults to `--storage lmdb` with `--db <catalog.lmdb>` (default `filededup.lmdb`), opens only an existing catalog, and fails clearly if it is missing or invalid. Use the explicit `filededup catalog init --db <path>` command to create one. Every tool supports `--storage json` with the existing JSON flags; JSON code remains supported after LMDB becomes the default.
 - **No silent data loss:** `tools/json_to_db` converts legacy `file_inventory.json` / `file_metadata.json` manifests into `filededup.lmdb`. Conversely, `--export-json` / `--export-jsonl` lets users inspect or archive results with standard JSON tools (`jq`, Python).
 - **Safe default:** Raw EXIF/ffprobe blobs are excluded by default to keep `data.mdb` compact (~200–350 MiB per 1M files with full `path` + `sha256` indexes, vs. multi-GB raw JSON), with `--store-raw-metadata` available when full provenance is needed.
 - **Backup/copy caveat:** Copy LMDB catalogs with `mdb_copy` (or while no writer is active) rather than naive live copying during writes, so sparse `data.mdb` stays consistent and compact.
