@@ -2,7 +2,7 @@
 
 Modular C++20 CLI tools for scanning, extracting metadata, detecting exact/similar duplicates, scoring, organizing, renaming, and reporting.
 
-> **Storage migration status:** **Phases M0–M2 are complete.** `filededup` (scanner), `metadata_extractor`, and `duplicate_detector` now default to `--storage lmdb` (`--db filededup.lmdb`, opening existing catalogs only) with `--storage json` retained for legacy manifests, plus `json_to_db` for migrating existing JSON files into LMDB. **M3** migrates the remaining tools (`duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, and `display_metadata.py`; see `plan/Intelligent_File_Deduplication_Development_Plan.md`, Section 13).
+> **Storage migration status:** **Phases M0–M3 are complete.** All 7 C++ tools (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`) and `tools/display_metadata.py` now default to `--storage lmdb` (`--db filededup.lmdb`, opening existing catalogs only) with `--storage json` retained for legacy manifests, plus `json_to_db` for migrating existing JSON files into LMDB. **M4** covers benchmarks and verification (see `plan/Intelligent_File_Deduplication_Development_Plan.md`, Section 13).
 
 ## Prerequisites & Setup
 
@@ -146,29 +146,31 @@ In LMDB mode, duplicate detection uses `by_size` buckets, cached partial/full SH
 ### 4. Duplicate Evaluator (`build/duplicate_evaluator`)
 
 ```bash
-./build/duplicate_evaluator --groups duplicate_groups.json --inventory file_inventory.json --metadata file_metadata.json [--config config/scoring_rules.json] [--output duplicate_recommendations.json]
+./build/duplicate_evaluator [--storage lmdb|json] [--db filededup.lmdb] [--config config/scoring_rules.json] [--groups duplicate_groups.json] [--inventory file_inventory.json] [--metadata file_metadata.json] [--output duplicate_recommendations.json]
 ```
 
 ### 5. File Organizer (`build/file_organizer`)
 
 ```bash
-./build/file_organizer --inventory file_inventory.json --recommendations duplicate_recommendations.json --review-root File_Review --output file_operations.json [--dry-run]
+./build/file_organizer [--storage lmdb|json] [--db filededup.lmdb] [--review-root File_Review] [--dry-run] [--inventory file_inventory.json] [--recommendations duplicate_recommendations.json] [--output file_operations.json]
 ```
+
+In LMDB mode, `file_organizer` reconciles pending durable `intent` operations on startup, verifies source/destination identity, refuses occupied conflicting destinations, and atomically updates catalog paths and operation status.
 
 ### 6. File Renamer (`build/file_renamer`)
 
 ```bash
-./build/file_renamer --input file_inventory.json --metadata file_metadata.json [--output rename_operations.json] [--lowercase]
+./build/file_renamer [--storage lmdb|json] [--db filededup.lmdb] [--date-source embedded|filesystem-created|filesystem-modified] [--lowercase] [--dry-run] [--suggestions rename_suggestions.json] [--input file_inventory.json] [--metadata file_metadata.json] [--output rename_operations.json]
 ```
 
 ### 7. Reporter (`build/reporter`)
 
 ```bash
-./build/reporter --inventory file_inventory.json --metadata file_metadata.json --groups duplicate_groups.json --recommendations duplicate_recommendations.json --operations file_operations.json --renames rename_operations.json
+./build/reporter [--storage lmdb|json] [--db filededup.lmdb] [--inventory ...] [--metadata ...] [--groups ...] [--recommendations ...] [--operations ...] [--renames ...]
 ```
 
 ## Metadata Display
 
 ```bash
-python3 tools/display_metadata.py --input file_metadata.json [--limit N]
+python3 tools/display_metadata.py [--storage lmdb|json] [--db filededup.lmdb] [--input file_metadata.json] [--offset N] [--limit N] [--path PATH] [--sha256 HEX]
 ```

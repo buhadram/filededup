@@ -93,10 +93,32 @@ add_executable(duplicate_evaluator tools/duplicate_evaluator.cpp)
 target_include_directories(duplicate_evaluator PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_executable(file_organizer tools/file_organizer.cpp)
 target_include_directories(file_organizer PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(file_organizer PRIVATE filededup_foundation)
 add_executable(file_renamer tools/file_renamer.cpp)
 target_include_directories(file_renamer PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(file_renamer PRIVATE filededup_foundation)
 add_executable(reporter tools/reporter.cpp)
 target_include_directories(reporter PRIVATE ${CMAKE_SOURCE_DIR}/include)
+
+if(HAVE_CATALOG_STORE)
+    add_library(operation_journal STATIC
+        core/operation_journal.cpp
+    )
+    target_include_directories(operation_journal PUBLIC ${CMAKE_SOURCE_DIR}/core)
+    target_link_libraries(operation_journal PUBLIC catalog_store filededup_hashing)
+
+    target_link_libraries(duplicate_evaluator PRIVATE catalog_store filededup_foundation)
+    target_compile_definitions(duplicate_evaluator PRIVATE FILEDEDUP_HAVE_CATALOG_STORE=1)
+
+    target_link_libraries(file_organizer PRIVATE catalog_store operation_journal)
+    target_compile_definitions(file_organizer PRIVATE FILEDEDUP_HAVE_CATALOG_STORE=1)
+
+    target_link_libraries(file_renamer PRIVATE catalog_store operation_journal)
+    target_compile_definitions(file_renamer PRIVATE FILEDEDUP_HAVE_CATALOG_STORE=1)
+
+    target_link_libraries(reporter PRIVATE catalog_store filededup_foundation)
+    target_compile_definitions(reporter PRIVATE FILEDEDUP_HAVE_CATALOG_STORE=1)
+endif()
 
 add_executable(metadata_extractor tools/metadata_extractor.cpp)
 target_link_libraries(metadata_extractor PRIVATE filededup_foundation filededup_hashing)
@@ -147,12 +169,24 @@ if(BUILD_TESTING)
     gtest_discover_tests(test_duplicates)
 
     if(HAVE_CATALOG_STORE)
-        target_link_libraries(filededup_tests PRIVATE catalog_store)
+        target_link_libraries(filededup_tests PRIVATE catalog_store operation_journal)
         target_compile_definitions(filededup_tests PRIVATE
             FILEDEDUP_HAVE_CATALOG_STORE=1
             JSON_TO_DB_EXECUTABLE="$<TARGET_FILE:json_to_db>"
+            DUPLICATE_DETECTOR_EXECUTABLE="$<TARGET_FILE:duplicate_detector>"
+            DUPLICATE_EVALUATOR_EXECUTABLE="$<TARGET_FILE:duplicate_evaluator>"
+            FILE_ORGANIZER_EXECUTABLE="$<TARGET_FILE:file_organizer>"
+            FILE_RENAMER_EXECUTABLE="$<TARGET_FILE:file_renamer>"
+            REPORTER_EXECUTABLE="$<TARGET_FILE:reporter>"
         )
-        add_dependencies(filededup_tests json_to_db)
+        add_dependencies(filededup_tests
+            json_to_db
+            duplicate_detector
+            duplicate_evaluator
+            file_organizer
+            file_renamer
+            reporter
+        )
         add_executable(test_catalog_store tests/test_catalog_store.cpp)
         target_link_libraries(test_catalog_store PRIVATE catalog_store GTest::gtest_main)
         gtest_discover_tests(test_catalog_store)

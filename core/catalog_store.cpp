@@ -1402,6 +1402,20 @@ bool CatalogStore::WriteBatch::put_recommendation(const CatalogRecommendation& r
     return true;
 }
 
+bool CatalogStore::WriteBatch::clear_recommendations(std::string* error_out) {
+    if (!active_ || !txn_) {
+        set_err(error_out, "WriteBatch is not active");
+        return false;
+    }
+    int rc = mdb_drop(txn_, store_->dbis_.recs, 0);
+    if (rc != MDB_SUCCESS) {
+        last_rc_ = rc;
+        set_lmdb_err(error_out, "clear recs", rc);
+        return false;
+    }
+    return true;
+}
+
 uint64_t CatalogStore::WriteBatch::append_operation(const CatalogOperation& input, std::string* error_out) {
     if (!active_ || !txn_) {
         set_err(error_out, "WriteBatch is not active");
@@ -1933,6 +1947,25 @@ std::optional<CatalogRecommendation> CatalogStore::get_recommendation(uint64_t g
     return res;
 }
 
+void CatalogStore::for_each_recommendation(
+    const std::function<bool(const CatalogRecommendation&)>& fn) const {
+    if (!env_ || !fn) return;
+    MDB_txn* txn = nullptr;
+    if (mdb_txn_begin(env_, nullptr, MDB_RDONLY, &txn) != MDB_SUCCESS) return;
+    MDB_cursor* cur = nullptr;
+    if (mdb_cursor_open(txn, dbis_.recs, &cur) == MDB_SUCCESS) {
+        MDB_val k{}, v{};
+        int rc = mdb_cursor_get(cur, &k, &v, MDB_FIRST);
+        while (rc == MDB_SUCCESS) {
+            auto r = decode_rec(v);
+            if (r && !fn(*r)) break;
+            rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT);
+        }
+        mdb_cursor_close(cur);
+    }
+    mdb_txn_abort(txn);
+}
+
 std::optional<CatalogOperation> CatalogStore::get_operation(uint64_t op_id) const {
     if (!env_) return std::nullopt;
     MDB_txn* txn = nullptr;
@@ -1945,6 +1978,25 @@ std::optional<CatalogOperation> CatalogStore::get_operation(uint64_t op_id) cons
     }
     mdb_txn_abort(txn);
     return res;
+}
+
+void CatalogStore::for_each_operation(
+    const std::function<bool(const CatalogOperation&)>& fn) const {
+    if (!env_ || !fn) return;
+    MDB_txn* txn = nullptr;
+    if (mdb_txn_begin(env_, nullptr, MDB_RDONLY, &txn) != MDB_SUCCESS) return;
+    MDB_cursor* cur = nullptr;
+    if (mdb_cursor_open(txn, dbis_.operations, &cur) == MDB_SUCCESS) {
+        MDB_val k{}, v{};
+        int rc = mdb_cursor_get(cur, &k, &v, MDB_FIRST);
+        while (rc == MDB_SUCCESS) {
+            auto op = decode_operation(v);
+            if (op && !fn(*op)) break;
+            rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT);
+        }
+        mdb_cursor_close(cur);
+    }
+    mdb_txn_abort(txn);
 }
 
 std::vector<CatalogOperation> CatalogStore::get_operations_requiring_recovery() const {
@@ -1979,6 +2031,25 @@ std::optional<CatalogErrorRecord> CatalogStore::get_error(uint64_t err_id) const
     }
     mdb_txn_abort(txn);
     return res;
+}
+
+void CatalogStore::for_each_error(
+    const std::function<bool(const CatalogErrorRecord&)>& fn) const {
+    if (!env_ || !fn) return;
+    MDB_txn* txn = nullptr;
+    if (mdb_txn_begin(env_, nullptr, MDB_RDONLY, &txn) != MDB_SUCCESS) return;
+    MDB_cursor* cur = nullptr;
+    if (mdb_cursor_open(txn, dbis_.errors, &cur) == MDB_SUCCESS) {
+        MDB_val k{}, v{};
+        int rc = mdb_cursor_get(cur, &k, &v, MDB_FIRST);
+        while (rc == MDB_SUCCESS) {
+            auto er = decode_error(v);
+            if (er && !fn(*er)) break;
+            rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT);
+        }
+        mdb_cursor_close(cur);
+    }
+    mdb_txn_abort(txn);
 }
 
 uint64_t CatalogStore::count_files() const {

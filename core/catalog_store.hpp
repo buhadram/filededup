@@ -269,6 +269,7 @@ public:
         uint64_t put_duplicate_group(const CatalogDuplicateGroup& group, std::string* error_out = nullptr);
         bool clear_duplicate_groups(std::string* error_out = nullptr);
         bool put_recommendation(const CatalogRecommendation& rec, std::string* error_out = nullptr);
+        bool clear_recommendations(std::string* error_out = nullptr);
         uint64_t append_operation(const CatalogOperation& op, std::string* error_out = nullptr);
         bool update_operation_status(uint64_t op_id, CatalogOperationStatus status,
                                      std::string_view reason = {}, std::string* error_out = nullptr);
@@ -342,11 +343,14 @@ public:
         const std::function<bool(uint64_t size_bytes, const std::vector<uint64_t>& file_ids)>& fn) const;
     void for_each_duplicate_group(const std::function<bool(const CatalogDuplicateGroup&)>& fn) const;
     std::optional<CatalogRecommendation> get_recommendation(uint64_t group_id) const;
+    void for_each_recommendation(const std::function<bool(const CatalogRecommendation&)>& fn) const;
     std::optional<CatalogOperation> get_operation(uint64_t op_id) const;
+    void for_each_operation(const std::function<bool(const CatalogOperation&)>& fn) const;
     // Durable intents are the only operations automatically reconciled on restart.
     // Planned dry-runs are audit records; failed/needs_review require explicit handling.
     std::vector<CatalogOperation> get_operations_requiring_recovery() const;
     std::optional<CatalogErrorRecord> get_error(uint64_t err_id) const;
+    void for_each_error(const std::function<bool(const CatalogErrorRecord&)>& fn) const;
 
     uint64_t count_files() const;
     IntegrityReport check_integrity() const;

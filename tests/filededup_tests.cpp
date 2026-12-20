@@ -5,6 +5,8 @@
 #include "logger.hpp"
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 #include "catalog_store.hpp"
+#include "hashing.hpp"
+#include "operation_journal.hpp"
 #endif
 
 #include <chrono>
@@ -667,6 +669,289 @@ TEST_F(FileDedupCliTest, JsonToDbImportsInventoryAndMetadataIntoLmdb) {
     ASSERT_TRUE(rawa.has_value());
     EXPECT_FALSE(rawa->exif_blob.empty());
     EXPECT_TRUE(store.check_integrity().ok);
+}
+
+TEST_F(FileDedupCliTest, M3ToolsFailClearlyWhenCatalogMissingWithoutCreatingIt) {
+    const fs::path missing_db = temp_dir / "missing_m3.lmdb";
+    const fs::path py_script = fs::path(FILEDEDUP_SOURCE_DIR) / "tools" / "display_metadata.py";
+
+    for (const char* exe : {
+             DUPLICATE_EVALUATOR_EXECUTABLE,
+             FILE_ORGANIZER_EXECUTABLE,
+             FILE_RENAMER_EXECUTABLE,
+             REPORTER_EXECUTABLE}) {
+        const std::string cmd = shell_quote(exe) + " --db " + shell_quote(missing_db.string()) +
+                                " >/dev/null 2>&1";
+        EXPECT_NE(std::system(cmd.c_str()), 0) << exe;
+        EXPECT_FALSE(fs::exists(missing_db)) << exe;
+    }
+
+    const std::string py_cmd = "python3 " + shell_quote(py_script.string()) +
+                               " --db " + shell_quote(missing_db.string()) +
+                               " >/dev/null 2>&1";
+    EXPECT_NE(std::system(py_cmd.c_str()), 0);
+    EXPECT_FALSE(fs::exists(missing_db));
+}
+
+TEST_F(FileDedupCliTest, M3EndToEndDefaultLmdbWorkflowAndDisplayMetadata) {
+    const fs::path root = temp_dir / "archive_m3";
+    const fs::path review_root = temp_dir / "File_Review";
+    const fs::path db = temp_dir / "workflow.lmdb";
+    const fs::path suggestions = temp_dir / "rename_suggestions.json";
+    const fs::path report_out = temp_dir / "report.txt";
+    const fs::path disp_out = temp_dir / "display.txt";
+    const fs::path py_script = fs::path(FILEDEDUP_SOURCE_DIR) / "tools" / "display_metadata.py";
+
+    fs::create_directories(root);
+    const fs::path f_dup1 = root / "IMG_0001.JPG";
+    const fs::path f_dup2 = root / "IMG_0002.JPG";
+    const fs::path f_zero = root / "empty.txt";
+    const fs::path f_nodate = root / "note.txt";
+    {
+        std::ofstream(f_dup1, std::ios::binary) << "identical-photo-bytes";
+        std::ofstream(f_dup2, std::ios::binary) << "identical-photo-bytes";
+        std::ofstream(f_zero, std::ios::binary) << "";
+        std::ofstream(f_nodate, std::ios::binary) << "some text";
+    }
+
+    // 1. Explicit init -> scanner -> metadata_extractor
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog init --db " +
+                           shell_quote(db.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
+                           shell_quote(root.string()) + " --db " +
+                           shell_quote(db.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(METADATA_EXTRACTOR_EXECUTABLE) + " --db " +
+                           shell_quote(db.string())).c_str()), 0);
+
+    // Seed an embedded capture date on IMG_0001 and IMG_0002 so renamer renames the kept photo
+    // while leaving note.txt as a missing-date suggestion.
+    {
+        filededup::CatalogStore store;
+        ASSERT_TRUE(store.open(db));
+        for (const auto& p : {f_dup1, f_dup2}) {
+            auto frec = store.find_file_by_path(p.string());
+            ASSERT_TRUE(frec.has_value());
+            filededup::CatalogMediaMetadata m;
+            m.file_id = frec->file_id;
+            m.width = 4000;
+            m.height = 3000;
+            m.date_time_original = "2024:05:17 14:32:45";
+            m.camera_make = "Canon";
+            m.non_null_field_count = 4;
+            m.total_field_count = 15;
+            ASSERT_TRUE(store.put_metadata(m));
+        }
+    }
+
+    // 2. duplicate_detector (exact-only for speed) -> duplicate_evaluator
+    ASSERT_EQ(std::system((shell_quote(DUPLICATE_DETECTOR_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " --exact-only").c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(DUPLICATE_EVALUATOR_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " --config " +
+                           shell_quote((fs::path(FILEDEDUP_SOURCE_DIR) / "config/scoring_rules.json").string())).c_str()), 0);
+
+    // 3. file_organizer dry-run (must not move files) -> live move
+    ASSERT_EQ(std::system((shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " --review-root " +
+                           shell_quote(review_root.string()) + " --dry-run").c_str()), 0);
+    EXPECT_TRUE(fs::exists(f_dup1));
+    EXPECT_TRUE(fs::exists(f_dup2));
+    EXPECT_TRUE(fs::exists(f_zero));
+
+    ASSERT_EQ(std::system((shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " --review-root " +
+                           shell_quote(review_root.string())).c_str()), 0);
+    EXPECT_FALSE(fs::exists(f_zero));
+    EXPECT_TRUE(fs::exists(review_root / "zero_size" / "empty.txt"));
+    const int remaining_dups = (fs::exists(f_dup1) ? 1 : 0) + (fs::exists(f_dup2) ? 1 : 0);
+    EXPECT_EQ(remaining_dups, 1);
+
+    // 4. file_renamer (default embedded date + missing-date suggestions)
+    ASSERT_EQ(std::system((shell_quote(FILE_RENAMER_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " --suggestions " +
+                           shell_quote(suggestions.string())).c_str()), 0);
+    ASSERT_TRUE(fs::exists(suggestions));
+    {
+        json sman;
+        ASSERT_TRUE(filededup::read_json_manifest(suggestions, sman));
+        ASSERT_GE(sman.at("suggestions").size(), 1u);
+    }
+
+    // 5. reporter
+    ASSERT_EQ(std::system((shell_quote(REPORTER_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " > " +
+                           shell_quote(report_out.string())).c_str()), 0);
+    {
+        std::ifstream rfs(report_out);
+        const std::string text((std::istreambuf_iterator<char>(rfs)), {});
+        EXPECT_NE(text.find("FILE MANAGEMENT SUMMARY"), std::string::npos);
+        EXPECT_NE(text.find("Total files scanned:          4"), std::string::npos);
+        EXPECT_NE(text.find("Exact duplicate groups:       1"), std::string::npos);
+        EXPECT_NE(text.find("Zero-byte files:              1"), std::string::npos);
+        EXPECT_NE(text.find("Files moved to review:        2"), std::string::npos);
+        EXPECT_NE(text.find("Files renamed:                2"), std::string::npos);
+    }
+
+    // 6. display_metadata.py (default LMDB mode with pagination)
+    ASSERT_EQ(std::system(("python3 " + shell_quote(py_script.string()) +
+                           " --db " + shell_quote(db.string()) +
+                           " --offset 1 --limit 2 > " +
+                           shell_quote(disp_out.string())).c_str()), 0);
+    {
+        std::ifstream dfs(disp_out);
+        const std::string text((std::istreambuf_iterator<char>(dfs)), {});
+        EXPECT_NE(text.find("file_id"), std::string::npos);
+        EXPECT_NE(text.find("meta_state"), std::string::npos);
+    }
+
+    filededup::CatalogStore store;
+    ASSERT_TRUE(store.open(db));
+    EXPECT_TRUE(store.check_integrity().ok);
+}
+
+TEST_F(FileDedupCliTest, M3OperationJournalReconcilesInterruptedMovesAndRefusesConflicts) {
+    const fs::path db = temp_dir / "journal.lmdb";
+    filededup::CatalogConfig cat_cfg;
+    cat_cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+    filededup::CatalogStore store;
+    ASSERT_TRUE(store.open(db, cat_cfg));
+
+    // Case A: Move succeeded before catalog update (src absent, dst matches identity).
+    const fs::path a_old = temp_dir / "a_old.txt";
+    const fs::path a_new = temp_dir / "a_new.txt";
+    std::ofstream(a_new, std::ios::binary) << "case-a-content";
+    const auto a_sha = filededup::sha256_hex_to_raw(*filededup::sha256_file_full(a_new));
+    ASSERT_TRUE(a_sha.has_value());
+    filededup::CatalogFileRecord rec_a;
+    rec_a.path = a_old.string();
+    rec_a.size_bytes = fs::file_size(a_new);
+    rec_a.has_full_sha256 = true;
+    rec_a.full_sha256 = *a_sha;
+    rec_a.hash_state = filededup::HashState::Full;
+    const auto id_a = store.upsert_file(rec_a);
+    ASSERT_TRUE(id_a.has_value());
+    filededup::CatalogOperation op_a;
+    op_a.file_id = *id_a;
+    op_a.workflow = "organize";
+    op_a.status = filededup::CatalogOperationStatus::Intent;
+    op_a.old_path = a_old.string();
+    op_a.new_path = a_new.string();
+    op_a.expected_size_bytes = rec_a.size_bytes;
+    op_a.has_expected_sha256 = true;
+    op_a.expected_sha256 = *a_sha;
+    const auto opid_a = store.append_operation(op_a);
+    ASSERT_TRUE(opid_a.has_value());
+
+    // Case B: Interrupted cross-fs copy (both src and dst exist and match identity).
+    const fs::path b_old = temp_dir / "b_old.txt";
+    const fs::path b_new = temp_dir / "b_new.txt";
+    std::ofstream(b_old, std::ios::binary) << "case-b-copy";
+    std::ofstream(b_new, std::ios::binary) << "case-b-copy";
+    const auto b_sha = filededup::sha256_hex_to_raw(*filededup::sha256_file_full(b_old));
+    ASSERT_TRUE(b_sha.has_value());
+    filededup::CatalogFileRecord rec_b;
+    rec_b.path = b_old.string();
+    rec_b.size_bytes = fs::file_size(b_old);
+    rec_b.has_full_sha256 = true;
+    rec_b.full_sha256 = *b_sha;
+    rec_b.hash_state = filededup::HashState::Full;
+    const auto id_b = store.upsert_file(rec_b);
+    ASSERT_TRUE(id_b.has_value());
+    filededup::CatalogOperation op_b;
+    op_b.file_id = *id_b;
+    op_b.workflow = "organize";
+    op_b.status = filededup::CatalogOperationStatus::Intent;
+    op_b.old_path = b_old.string();
+    op_b.new_path = b_new.string();
+    op_b.expected_size_bytes = rec_b.size_bytes;
+    op_b.has_expected_sha256 = true;
+    op_b.expected_sha256 = *b_sha;
+    const auto opid_b = store.append_operation(op_b);
+    ASSERT_TRUE(opid_b.has_value());
+
+    const auto sum = filededup::reconcile_pending_operations(store, "organize");
+    EXPECT_EQ(sum.completed, 2u);
+    EXPECT_EQ(sum.needs_review, 0u);
+    EXPECT_EQ(sum.failed, 0u);
+    EXPECT_EQ(store.get_file_by_id(*id_a)->path, a_new.string());
+    EXPECT_EQ(store.get_operation(*opid_a)->status, filededup::CatalogOperationStatus::Completed);
+    EXPECT_FALSE(fs::exists(b_old));
+    EXPECT_TRUE(fs::exists(b_new));
+    EXPECT_EQ(store.get_file_by_id(*id_b)->path, b_new.string());
+    EXPECT_EQ(store.get_operation(*opid_b)->status, filededup::CatalogOperationStatus::Completed);
+
+    // Case C: Conflicting occupied destination must NEVER be overwritten.
+    const fs::path c_src = temp_dir / "c_src.txt";
+    const fs::path c_dst = temp_dir / "c_dst.txt";
+    std::ofstream(c_src, std::ios::binary) << "source-data";
+    std::ofstream(c_dst, std::ios::binary) << "different-occupied-data";
+    const auto c_sha = filededup::sha256_hex_to_raw(*filededup::sha256_file_full(c_src));
+    ASSERT_TRUE(c_sha.has_value());
+    filededup::CatalogFileRecord rec_c;
+    rec_c.path = c_src.string();
+    rec_c.size_bytes = fs::file_size(c_src);
+    rec_c.has_full_sha256 = true;
+    rec_c.full_sha256 = *c_sha;
+    rec_c.hash_state = filededup::HashState::Full;
+    const auto id_c = store.upsert_file(rec_c);
+    ASSERT_TRUE(id_c.has_value());
+    rec_c.file_id = *id_c;
+
+    const auto outcome = filededup::execute_journaled_move(
+        store, rec_c, c_dst, "organize", "duplicate", false);
+    EXPECT_EQ(outcome, filededup::JournalMoveOutcome::NeedsReview);
+    EXPECT_TRUE(fs::exists(c_src));
+    std::ifstream check_dst(c_dst);
+    const std::string dst_content((std::istreambuf_iterator<char>(check_dst)), {});
+    EXPECT_EQ(dst_content, "different-occupied-data");
+    EXPECT_TRUE(store.check_integrity().ok);
+}
+
+TEST_F(FileDedupCliTest, M3SelectableJsonWorkflowRemainsFunctional) {
+    const fs::path root = temp_dir / "json_wf";
+    fs::create_directories(root);
+    const fs::path f1 = root / "IMG_1.JPG";
+    const fs::path f2 = root / "IMG_2.JPG";
+    std::ofstream(f1, std::ios::binary) << "same";
+    std::ofstream(f2, std::ios::binary) << "same";
+
+    const fs::path inv = temp_dir / "inv.json";
+    const fs::path meta = temp_dir / "meta.json";
+    const fs::path grps = temp_dir / "grps.json";
+    const fs::path recs = temp_dir / "recs.json";
+    const fs::path ops = temp_dir / "ops.json";
+    const fs::path ren = temp_dir / "ren.json";
+    const fs::path sugg = temp_dir / "sugg.json";
+    const fs::path review = temp_dir / "review_json";
+    const fs::path py_script = fs::path(FILEDEDUP_SOURCE_DIR) / "tools" / "display_metadata.py";
+
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " + shell_quote(root.string()) +
+                           " --storage json --output " + shell_quote(inv.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(METADATA_EXTRACTOR_EXECUTABLE) + " --storage json --input " +
+                           shell_quote(inv.string()) + " --output " + shell_quote(meta.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(DUPLICATE_DETECTOR_EXECUTABLE) + " --storage json --exact-only --inventory " +
+                           shell_quote(inv.string()) + " --metadata " + shell_quote(meta.string()) +
+                           " --output " + shell_quote(grps.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(DUPLICATE_EVALUATOR_EXECUTABLE) + " --storage json --groups " +
+                           shell_quote(grps.string()) + " --inventory " + shell_quote(inv.string()) +
+                           " --metadata " + shell_quote(meta.string()) + " --output " +
+                           shell_quote(recs.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --storage json --inventory " +
+                           shell_quote(inv.string()) + " --recommendations " + shell_quote(recs.string()) +
+                           " --review-root " + shell_quote(review.string()) + " --output " +
+                           shell_quote(ops.string()) + " --dry-run").c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILE_RENAMER_EXECUTABLE) + " --storage json --input " +
+                           shell_quote(inv.string()) + " --metadata " + shell_quote(meta.string()) +
+                           " --output " + shell_quote(ren.string()) + " --suggestions " +
+                           shell_quote(sugg.string()) + " --dry-run").c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(REPORTER_EXECUTABLE) + " --storage json --inventory " +
+                           shell_quote(inv.string()) + " --metadata " + shell_quote(meta.string()) +
+                           " --groups " + shell_quote(grps.string()) + " --recommendations " +
+                           shell_quote(recs.string()) + " --operations " + shell_quote(ops.string()) +
+                           " --renames " + shell_quote(ren.string()) + " >/dev/null").c_str()), 0);
+    ASSERT_EQ(std::system(("python3 " + shell_quote(py_script.string()) +
+                           " --storage json --input " + shell_quote(meta.string()) +
+                           " --limit 1 >/dev/null").c_str()), 0);
 }
 #endif
 
