@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://filededup.local/schemas/inventory.schema.json",
+  "title": "File Inventory Manifest",
+  "description": "Output manifest produced by Tool 1 (File Scanner) for downstream metadata extraction and duplicate detection.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "workflow_id",
+    "tool",
+    "created_at",
+    "status",
+    "files",
+    "errors"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "workflow_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "tool": {
+      "type": "string",
+      "const": "file_scanner"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["completed", "completed_with_errors", "failed"]
+    },
+    "roots": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "file_id",
+          "path",
+          "filename",
+          "extension",
+          "size_bytes",
+          "filesystem",
+          "permissions",
+          "inode",
+          "device_id",
+          "sha256",
+          "metadata_status"
+        ],
+        "properties": {
+          "file_id": {
+            "type": "string",
+            "pattern": "^file_[0-9]{6,}$"
+          },
+          "path": { "type": "string" },
+          "filename": { "type": "string" },
+          "extension": { "type": "string" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "filesystem": {
+            "type": "object",
+            "required": ["created_time", "modified_time"],
+            "properties": {
+              "created_time": {
+                "oneOf": [
+                  { "type": "null" },
+                  {
+                    "type": "object",
+                    "required": ["value", "timezone_status"],
+                    "properties": {
+                      "value": { "type": "string", "minLength": 1 },
+                      "timezone_status": {
+                        "type": "string",
+                        "enum": ["utc", "local", "offset", "unknown"]
+                      }
+                    }
+                  }
+                ]
+              },
+              "modified_time": {
+                "oneOf": [
+                  { "type": "null" },
+                  {
+                    "type": "object",
+                    "required": ["value", "timezone_status"],
+                    "properties": {
+                      "value": { "type": "string", "minLength": 1 },
+                      "timezone_status": {
+                        "type": "string",
+                        "enum": ["utc", "local", "offset", "unknown"]
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "permissions": { "type": "integer", "minimum": 0 },
+          "inode": { "type": ["integer", "null"], "minimum": 0 },
+          "device_id": { "type": ["integer", "null"], "minimum": 0 },
+          "sha256": {
+            "oneOf": [
+              { "type": "null" },
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            ]
+          },
+          "metadata_status": {
+            "type": "string",
+            "enum": ["pending", "done", "error", "skipped"]
+          }
+        }
+      }
+    },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["file_id", "path", "stage", "message"],
+        "properties": {
+          "file_id": { "type": "string" },
+          "path": { "type": "string" },
+          "stage": { "type": "string" },
+          "message": { "type": "string" }
+        }
+      }
+    }
+  }
+}

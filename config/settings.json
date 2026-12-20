@@ -1,0 +1,11 @@
+{
+  "roots": ["."],
+  "exclude_patterns": [".git", "build", "*.tmp"],
+  "include_patterns": [],
+  "follow_symlinks": false,
+  "compute_hash": false,
+  "threads": 1,
+  "log_level": "info",
+  "log_file": "",
+  "review_root": "File_Review"
+}

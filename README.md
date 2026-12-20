@@ -82,11 +82,20 @@ mdb_copy -c filededup.lmdb filededup_backup.lmdb
 ### 1. File Scanner (`build/filededup`)
 
 ```bash
-./build/filededup [roots...] [--output file_inventory.json]
+./build/filededup [roots...] [options]
 ```
 
-- `roots...` — directories to scan (default: current directory)
-- `--output` — output inventory path (default: `file_inventory.json`)
+- `roots...` — directories to scan (default: current directory, or `roots` from `--config`)
+- `--config <path>` — load scanner settings from JSON (e.g. `config/settings.json`)
+- `--output <path>` — output inventory path (default: `file_inventory.json`)
+- `--exclude <pattern>` — exclude files/directories matching glob (repeatable)
+- `--include <pattern>` — include only files matching glob (repeatable)
+- `--follow-symlinks` — follow symbolic links (default: skip)
+- `--hash` — compute SHA-256 content hashes during scan
+- `--threads <N>` — worker threads for hashing (default: `1`)
+- `--workflow-id <id>` — override generated workflow identifier
+- `--log-level <debug|info|warn|error>` — log verbosity (default: `info`)
+- `--log-file <path>` — append structured logs to file
 
 ### 2. Metadata Extractor (`build/metadata_extractor`)
 

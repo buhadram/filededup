@@ -20,9 +20,6 @@ if(NOT LMDB_FOUND)
     endif()
 endif()
 
-add_executable(filededup tools/scanner.cpp)
-target_include_directories(filededup PRIVATE ${CMAKE_SOURCE_DIR}/include)
-
 add_library(filededup_hashing STATIC
     core/hashing.cpp
 )
@@ -34,6 +31,23 @@ if(OpenSSL_FOUND)
     target_link_libraries(filededup_hashing PRIVATE OpenSSL::Crypto)
     target_compile_definitions(filededup_hashing PRIVATE FILEDEDUP_HAVE_OPENSSL=1)
 endif()
+
+add_library(filededup_foundation STATIC
+    core/logger.cpp
+    core/config.cpp
+    core/json_interface.cpp
+)
+target_include_directories(filededup_foundation PUBLIC
+    ${CMAKE_SOURCE_DIR}/core
+    ${CMAKE_SOURCE_DIR}/include
+)
+target_link_libraries(filededup_foundation PUBLIC
+    filededup_hashing
+    Threads::Threads
+)
+
+add_executable(filededup tools/scanner.cpp)
+target_link_libraries(filededup PRIVATE filededup_foundation filededup_hashing)
 
 if(LMDB_FOUND)
     add_library(catalog_store STATIC
@@ -111,10 +125,10 @@ if(BUILD_TESTING)
     endif()
 
     add_executable(filededup_tests tests/filededup_tests.cpp)
-    target_include_directories(filededup_tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
-    target_link_libraries(filededup_tests PRIVATE GTest::gtest_main)
+    target_link_libraries(filededup_tests PRIVATE filededup_foundation GTest::gtest_main)
     target_compile_definitions(filededup_tests PRIVATE
         FILEDEDUP_EXECUTABLE="$<TARGET_FILE:filededup>"
+        FILEDEDUP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     )
     if(HAVE_METADATA_EXTRACTOR)
         target_compile_definitions(filededup_tests PRIVATE
