@@ -441,6 +441,50 @@ The renamer should be independently executable and may reuse scanner and metadat
 
 Keep the core engine independent of the GUI so it can support CLI use, scheduled batch jobs, and a future Qt6 interface.
 
+### Standard Linux installation
+
+Follow the conventional CMake configure/build/install workflow rather than requiring users to copy executables manually. Use `GNUInstallDirs`; the default installation prefix is `/usr/local`, with executables in `/usr/local/bin` and application configuration in `/usr/local/etc/filededup`.
+
+| Artifact | Default installed location |
+| --- | --- |
+| User-facing C++ tools (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`) and the `json_to_db` migration utility | `/usr/local/bin/` |
+| Settings and rule files | `/usr/local/etc/filededup/settings.json`, `/usr/local/etc/filededup/scoring_rules.json`, and `/usr/local/etc/filededup/file_types.json` |
+| Read-only schemas and other shared application data | `/usr/local/share/filededup/` |
+| Metadata display helper | `/usr/local/bin/filededup-display-metadata` (installed from `tools/display_metadata.py`, executable with no `.py` suffix) |
+
+Do not install tests or `benchmark_catalog` in the default install; expose benchmarks only through an optional CMake install component if needed. Install LMDB, OpenSSL, ExifTool, FFmpeg/FFprobe, and Python dependencies through the distribution/package dependencies rather than copying third-party executables into `/usr/local/bin`.
+
+The default build and installation commands are:
+
+```bash
+cmake -S . -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=/usr/local
+cmake --build build --parallel
+sudo cmake --install build
+```
+
+Use CMake `install(TARGETS ... RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})` rules for executables and install configuration/data under the corresponding `GNUInstallDirs` locations. Set executable permissions to `0755`, configuration/data files to `0644`, and created directories to `0755`. Support non-root staged/package builds without changing the compiled runtime prefix:
+
+```bash
+DESTDIR=/tmp/filededup-stage cmake --install build
+# Installs beneath /tmp/filededup-stage/usr/local/{bin,etc,share}/...
+```
+
+A different prefix must be selected at configure time with `-DCMAKE_INSTALL_PREFIX=<prefix>` so both installed files and compiled default paths agree. `DESTDIR` is only a staging root and must not appear in runtime paths. Do not require running the build or tools as root except for the final write to a root-owned system prefix.
+
+The source-tree `config/*.json` files are distribution templates, not the installed runtime configuration location. On first install, copy them to `/usr/local/etc/filededup`; also install pristine reference copies with a `.dist` suffix. Upgrades must never overwrite an existing administrator-edited active configuration file. New defaults can be compared with or copied manually from the corresponding `.dist` file. The installer must not modify LMDB catalogs, reports, review directories, or media files.
+
+Installed tools must resolve configuration in this order:
+
+1. An explicit tool-specific path option such as `--config <path>`.
+2. The configured installation path, `/usr/local/etc/filededup/<name>.json` by default.
+3. Documented built-in safe defaults only for settings explicitly defined as optional.
+
+Do not silently fall back to `./config` in installed binaries; source-tree paths are limited to development/test builds or explicit command-line paths. Missing required configuration must produce a clear error naming the expected installed path. Runtime code must treat `/usr/local/etc/filededup` as read-only and must never write settings there.
+
+Add install tests that use `DESTDIR` to verify every expected executable, configuration template, permission mode, and custom-prefix path. Test that installed tools run from an unrelated working directory without the source tree, that explicit configuration overrides win, and that a simulated upgrade preserves modified active configuration. Keep the default LMDB catalog path independent of installation: it remains a user-selected working-directory path or explicit `--db` path, not a file under `/usr/local/etc`.
+
 ## 7. Proposed Project Directory Structure
 
 ```
@@ -502,6 +546,7 @@ file_manager/
 - [ ] **Phase 6 — Metadata renamer**
 - [ ] **Phase 7 — Integration / GUI**
 - [ ] **Phase 8 — Parallel execution and thread safety**
+- [ ] **Phase 9 — Standard Linux installation**
 
 | Phase | Scope | Deliverable |
 | --- | --- | --- |
@@ -513,6 +558,7 @@ file_manager/
 | 6 — Metadata renamer | Embedded dates, collision handling, audit | Metadata-based renaming |
 | 7 — Integration / GUI | End-to-end workflow, reports, optional Qt6 interface and manual review | Production-ready application |
 | 8 — Parallel execution and thread safety | Shared bounded worker pool; affinity-aware CPU-core detection and `--threads` override; parallel scanning, hashing, and similarity comparisons; deterministic result merging; unit tests and ThreadSanitizer CI coverage | Correct, race-free results across worker counts, with verified single-threaded parity and safe catalog updates |
+| 9 — Standard Linux installation | Add `GNUInstallDirs`-based install rules, `/usr/local/bin` executables, `/usr/local/etc/filededup` configuration defaults, non-overwriting config upgrades, runtime path resolution, `DESTDIR` support, and staged-install tests | `cmake --install` produces a working source-tree-independent installation; installed tools find their configuration, explicit overrides work, and upgrades preserve local settings |
 
 ## 9. Important Design Considerations
 
@@ -590,6 +636,8 @@ Settled implementation choices:
 | Metadata hash | Mandatory full SHA-256 for every successfully completed metadata record |
 | Concurrent writers | Multiple tools/processes may write the catalog; LMDB serializes write transactions while readers remain concurrent |
 | Parallel workers | Parallelize scanning, hashing, and similarity comparisons; default to the affinity-aware detected logical CPU-core count, with `--threads <N>` override and single-worker fallback |
+| Installation | Standard CMake install with prefix `/usr/local`; user-facing executables in `/usr/local/bin` and configuration in `/usr/local/etc/filededup` |
+| Configuration upgrades | Preserve existing active settings; install pristine `.dist` templates for comparison and never overwrite administrator edits |
 
 ### Recommended starting configuration
 
@@ -629,7 +677,7 @@ The current JSON-manifest contract (`nlohmann::json` DOM trees) works for small 
 - Open + init: **LMDB `0.04 ms`** vs. SQLite `0.18 ms` (vs. `~1,030 ms` JSON DOM parse at just 100k rows)
 
 **Decision:** Adopt an **LMDB environment directory** (default: `filededup.lmdb/`, containing `data.mdb` and `lock.mdb`) as the default shared inter-tool storage contract, keeping JSON as an explicit alternative and for:
-- Configuration (`config/scoring_rules.json`)
+- Configuration (source template `config/scoring_rules.json`; installed default `/usr/local/etc/filededup/scoring_rules.json`)
 - Human-readable summaries, schemas, and `--export-json` / `--export-jsonl` output
 - Backward-compatible `--import-json` during the transition period
 

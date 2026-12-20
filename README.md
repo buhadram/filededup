@@ -77,6 +77,201 @@ mdb_copy -c filededup.lmdb filededup_backup.lmdb
 ./build/filededup catalog init --db filededup_backup.lmdb
 ```
 
+## Running in Docker (including Synology NAS)
+
+The repository does not currently ship a prebuilt image. The example below builds a local Debian-based image containing all C++ tools, LMDB, ExifTool, FFmpeg/FFprobe, and the Python display/hash dependencies. The tools are one-shot CLIs, so use `docker run --rm` or `docker compose run --rm`; no ports, privileged mode, or host networking are required.
+
+### Create and build the image
+
+Save the following as `Dockerfile` in the repository root:
+
+```dockerfile
+FROM debian:bookworm-slim AS build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake pkg-config liblmdb-dev libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY CMakeLists.txt ./
+COPY core ./core
+COPY include ./include
+COPY tools ./tools
+COPY config ./config
+RUN cmake -S . -B build -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build build --parallel 2
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      liblmdb0 lmdb-utils libssl3 \
+      libimage-exiftool-perl ffmpeg \
+      python3 python3-lmdb python3-pil python3-tabulate \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /src/build/filededup \
+                  /src/build/metadata_extractor \
+                  /src/build/duplicate_detector \
+                  /src/build/duplicate_evaluator \
+                  /src/build/file_organizer \
+                  /src/build/file_renamer \
+                  /src/build/reporter \
+                  /src/build/json_to_db \
+                  /src/build/benchmark_catalog \
+                  /usr/local/bin/
+COPY --from=build /src/config /opt/filededup/config
+COPY --from=build /src/tools /opt/filededup/tools
+
+WORKDIR /work
+CMD ["filededup", "--help"]
+```
+
+Build the image on the machine that will run it:
+
+```bash
+docker build -t filededup:local .
+```
+
+Building locally also selects the correct architecture for an x86-64 or ARM64 NAS. The build uses two parallel compiler jobs to limit memory use; increase `--parallel` only on a machine with sufficient RAM.
+
+### Run the tools with Docker
+
+Use two persistent host directories: one for the LMDB catalog/reports and one for the media library. Both host paths must be absolute. Keep the container paths `/work` and `/media` unchanged between commands because paths stored in the catalog must remain valid for every later tool.
+
+```bash
+mkdir -p "$PWD/filededup-data"
+MEDIA_DIR=/absolute/path/to/media
+
+# Create the catalog on persistent storage.
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD/filededup-data:/work" \
+  -w /work \
+  filededup:local filededup catalog init --db /work/filededup.lmdb
+
+# Scan read-only media and compute hashes.
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD/filededup-data:/work" \
+  -v "$MEDIA_DIR:/media:ro" \
+  -w /work \
+  filededup:local filededup /media --db /work/filededup.lmdb --hash --threads 2
+
+# Extract metadata, detect duplicates, and score recommendations.
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD/filededup-data:/work" \
+  -v "$MEDIA_DIR:/media:ro" \
+  -w /work \
+  filededup:local metadata_extractor --db /work/filededup.lmdb --threads 2
+
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD/filededup-data:/work" \
+  -v "$MEDIA_DIR:/media:ro" \
+  -w /work \
+  filededup:local duplicate_detector --db /work/filededup.lmdb --threads 2
+
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD/filededup-data:/work" \
+  -w /work \
+  filededup:local duplicate_evaluator --db /work/filededup.lmdb \
+    --config /opt/filededup/config/scoring_rules.json
+```
+
+Run the remaining tools with the same mounts and replace the final command with `file_renamer`, `file_organizer`, or `reporter`. Use `--dry-run` before any organizing operation. To inspect metadata, run:
+
+```bash
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD/filededup-data:/work" \
+  -w /work \
+  filededup:local python3 /opt/filededup/tools/display_metadata.py \
+    --db /work/filededup.lmdb --limit 20
+```
+
+**Media mount safety:** use `/media:ro` for scanning, metadata extraction, duplicate detection, and dry runs. An actual (non-dry-run) `file_organizer` or `file_renamer` operation requires `/media:rw` and write permission for the selected UID/GID. Review recommendations and back up important files before enabling write access. Pass an explicit review destination such as `--review-root /work/File_Review` so relocated files remain on persistent storage.
+
+### Run on a Synology NAS with Container Manager
+
+These steps apply to DSM 7 systems with **Container Manager** installed from Package Center. Adjust the volume and shared-folder names for the NAS. A dedicated, non-admin DSM user is recommended.
+
+1. Create these directories using File Station or SSH:
+
+   ```text
+   /volume1/docker/filededup/
+   ├── src/       # repository source, including the Dockerfile above
+   ├── work/      # persistent LMDB catalog, reports, and review output
+   └── docker-compose.yml
+   ```
+
+   This example assumes media is in `/volume1/Media`; replace it with the actual shared-folder path. Do not place the only copy of a catalog or report inside the container's writable layer.
+
+2. Grant the selected DSM user read/write access to `docker/filededup/work`. Grant read-only access to the media share for analysis; grant write access only when intentionally running the organizer or renamer. Find the numeric IDs over SSH:
+
+   ```bash
+   id your_dsm_user
+   # Example result: uid=1027(...) gid=100(...)
+   ```
+
+   Use those numbers in Compose. Do not use `chmod -R 777` to work around permissions, and do not enable Synology's **high privilege** option.
+
+3. Save this as `/volume1/docker/filededup/docker-compose.yml`, replacing the UID/GID and NAS paths:
+
+   ```yaml
+   services:
+     cli:
+       build:
+         context: ./src
+       image: filededup:local
+       user: "1027:100"
+       working_dir: /work
+       volumes:
+         - /volume1/docker/filededup/work:/work
+         - /volume1/Media:/media:ro
+       command: ["filededup", "--help"]
+   ```
+
+4. In **Container Manager → Project → Create**, name the project `filededup`, select the `docker/filededup` project directory, and use the existing Compose file. Do not enable a Web Station portal. Choose **Action → Build** to build the image without starting a persistent service. Synology documents this Project workflow in its [Container Manager Project guide](https://kb.synology.com/en-us/DSM/help/ContainerManager/docker_project?version=7).
+
+5. Run individual jobs over SSH from the project directory:
+
+   ```bash
+   cd /volume1/docker/filededup
+
+   sudo docker compose run --rm cli \
+     filededup catalog init --db /work/filededup.lmdb
+
+   sudo docker compose run --rm cli \
+     filededup /media --db /work/filededup.lmdb --hash --threads 2
+
+   sudo docker compose run --rm cli \
+     metadata_extractor --db /work/filededup.lmdb --threads 2
+
+   sudo docker compose run --rm cli \
+     duplicate_detector --db /work/filededup.lmdb --threads 2
+
+   sudo docker compose run --rm cli \
+     duplicate_evaluator --db /work/filededup.lmdb \
+       --config /opt/filededup/config/scoring_rules.json
+
+   sudo docker compose run --rm cli reporter --db /work/filededup.lmdb
+   ```
+
+   If the NAS provides the legacy Compose plugin rather than `docker compose`, use `sudo docker-compose` with the same arguments.
+
+   To run one job entirely from Container Manager instead, replace the Compose `command` with the complete tool invocation, select **Action → Build**, then **Start**, and inspect the container logs. The container should exit when that CLI job finishes; it is not a web service.
+
+6. For an actual organizer or renamer run, first test with `--dry-run`. Then change the media mapping to `/volume1/Media:/media:rw` and run only the intended command. For example:
+
+   ```bash
+   sudo docker compose run --rm cli \
+     file_organizer --db /work/filededup.lmdb \
+       --review-root /work/File_Review --dry-run
+   ```
+
+Keep the `/work` bind mount on a local NAS volume and include it in DSM backups/snapshots. Do not store the LMDB catalog on an NFS/SMB network mount. Limit `--threads` and, where needed, apply Container Manager CPU/memory limits so hashing and media decoding do not starve other NAS services.
+
 ## Tools and Parameters
 
 ### 1. File Scanner (`build/filededup`)
