@@ -11,7 +11,7 @@ Develop a modular set of file-management tools designed to scan, analyze, identi
 - Recommend the best file to retain using configurable scoring criteria.
 - Move duplicate candidates to a designated review directory instead of deleting them.
 - Use any optimized and efficient disk I/O
-- Use multithreading if possible
+- Use bounded parallel tasks or worker threads for scanning, hashing, and similarity comparisons, with the worker count defaulting to the number of detected CPU cores.
 - Identify zero-byte files and move them to a separate directory.
 - Rename files using embedded capture/creation dates by default; allow an explicit alternate date source.
 - Optionally convert renamed filenames to lowercase, controlled by a command-line argument (default: preserve original case).
@@ -37,6 +37,16 @@ All scanner, metadata, duplicate, evaluator, organizer, renamer, reporter, and m
 
 Creation date: for media files, first try to extract dates from embedded metadata (for example EXIF, XMP, and MP4/MKV container atoms). Filesystem timestamps may be recorded separately for reporting or scoring, but must not be treated as embedded dates or used by the renamer. Use suitable libraries where practical; otherwise invoke tools such as ExifTool or FFprobe as subprocesses (popen). Do not require compiling or linking these standalone tools into the application.
 
+### Parallel execution and thread-safety policy
+
+Scanning, content hashing, and image/video/audio similarity comparisons must use bounded parallel tasks or a shared worker-thread pool whenever independent work is available. Directory traversal and per-file filesystem metadata collection may be divided into scan tasks; independent files may be hashed concurrently; and similarity work may be partitioned by candidate bucket or unique candidate pair. Each pair must be evaluated only once, and results must be merged deterministically so output does not depend on thread scheduling.
+
+All tools using parallel work must detect the number of available logical CPU cores at runtime in code. On Linux, use `std::thread::hardware_concurrency()` together with the process CPU affinity (for example `sched_getaffinity()`) so container and `taskset` restrictions are respected; use the platform equivalent on other supported systems. The default worker-thread count is the detected available core count. If detection fails or returns zero, fall back to one worker and emit a diagnostic. Provide a common `--threads <N>` override for positive integer values; `--threads 1` must provide a deterministic sequential execution path. Avoid nested thread pools and account for worker subprocesses such as ExifTool, FFprobe, and FFmpeg to prevent oversubscription.
+
+Worker threads must use bounded queues for backpressure. Shared state must be immutable after publication or protected by appropriate synchronization; per-file and per-comparison failures must be captured without leaving partially updated shared state. Workers must not perform concurrent LMDB write transactions: send completed results to a single writer thread that applies bounded batch transactions. Cancellation, exceptions, and subprocess failures must stop or drain workers cleanly and propagate a nonzero tool exit status when work cannot be completed safely.
+
+Unit tests must explicitly cover thread safety and parallel behavior. Googletest cases must compare single-threaded and multithreaded outputs for scanning, hashing, and similarity comparisons; verify CPU-count detection, affinity-aware selection, override validation, and the fallback path; and stress concurrent result collection, error handling, and catalog/index updates over repeated runs. Run these tests with multiple worker counts and deterministic output assertions. Add a ThreadSanitizer-enabled test configuration to CI and treat reported data races as failures.
+
 ## 3. Tool Specifications
 
 ### 3.1 Tool 1 — File Scanner
@@ -48,6 +58,7 @@ Purpose: recursively scan configured directories and create a file inventory.
 - Support configurable exclusions and include patterns.
 - Avoid following symbolic links by default.
 - Allow incremental scanning in a future version.
+- Parallelize directory traversal and independent per-file metadata collection with bounded tasks according to the shared parallel execution and thread-safety policy.
 | Property | Description |
 | --- | --- |
 | file_id | Stable identifier within the workflow. |
@@ -69,7 +80,7 @@ Output: file_inventory.json
 
 Purpose: extract embedded metadata to characterize files and help prioritize keep recommendations. Extraction should be read-only.
 
-Every metadata record must include both `path` and the file's full content hash (`sha256`, lowercase 64-char hex in JSON or 32-byte raw value in the catalog DB) so callers can look up metadata by either **path** or **file hash**. Reuse a valid upstream hash; otherwise compute SHA-256 during extraction using buffered reads via `core/hashing`. Hashing is mandatory: there is no `--no-hash` mode. If hashing fails, record an explicit error and do not mark the metadata record complete. For duplicate files sharing identical content, a hash lookup returns all matching `file_id` / `path` records.
+Every metadata record must include both `path` and the file's full content hash (`sha256`, lowercase 64-char hex in JSON or 32-byte raw value in the catalog DB) so callers can look up metadata by either **path** or **file hash**. Reuse a valid upstream hash; otherwise compute SHA-256 during extraction using buffered reads via `core/hashing`. Hashing is mandatory: there is no `--no-hash` mode. If hashing fails, record an explicit error and do not mark the metadata record complete. For duplicate files sharing identical content, a hash lookup returns all matching `file_id` / `path` records. Independent SHA-256 computations must run as bounded parallel hashing tasks under the shared thread-count and thread-safety policy.
 
 | Category | Metadata examples |
 | --- | --- |
@@ -111,6 +122,8 @@ SHA-256 equality with equal file sizes qualifies as an exact duplicate and yield
 - Duration and codec properties.
 - Artist/title/album metadata.
 Similarity is not proof of identity. Similarity-based matches must not trigger automatic movement without safeguards.
+
+Parallelize independent SHA-256 hashing and image, video, and audio similarity comparisons using bounded tasks. Partition similarity candidates by bucket or unique pair, collect results through synchronized or thread-local result queues, and sort/merge them deterministically before catalog writes. Worker count, affinity-aware CPU detection, `--threads` override, sequential fallback, and thread-safety tests follow the shared parallel execution and thread-safety policy.
 
 Output: duplicate_groups.json
 
@@ -420,7 +433,7 @@ The renamer should be independently executable and may reuse scanner and metadat
 | Video/audio analysis | FFmpeg / FFprobe |
 | Audio metadata | Mutagen |
 | PDF metadata | pypdf |
-| Parallel processing | concurrent.futures |
+| Parallel processing | C++ bounded worker pool / `std::thread`; Python `concurrent.futures` for Python helpers |
 | Logging | C++ logging |
 | Testing | Googletest |
 | Optional GUI | Qt6 / PySide6 |
@@ -465,6 +478,7 @@ file_manager/
 │   ├── test_scanner.cpp
 │   ├── test_metadata.cpp
 │   ├── test_duplicates.cpp
+│   ├── test_thread_safety.cpp
 │   ├── test_scoring.cpp
 │   ├── test_organizer.cpp
 │   └── test_renamer.cpp
@@ -487,6 +501,7 @@ file_manager/
 - [ ] **Phase 5 — File management**
 - [ ] **Phase 6 — Metadata renamer**
 - [ ] **Phase 7 — Integration / GUI**
+- [ ] **Phase 8 — Parallel execution and thread safety**
 
 | Phase | Scope | Deliverable |
 | --- | --- | --- |
@@ -497,6 +512,7 @@ file_manager/
 | 5 — File management | Duplicate and zero-byte relocation, collision handling, transactions, rollback | Safe organization |
 | 6 — Metadata renamer | Embedded dates, collision handling, audit | Metadata-based renaming |
 | 7 — Integration / GUI | End-to-end workflow, reports, optional Qt6 interface and manual review | Production-ready application |
+| 8 — Parallel execution and thread safety | Shared bounded worker pool; affinity-aware CPU-core detection and `--threads` override; parallel scanning, hashing, and similarity comparisons; deterministic result merging; unit tests and ThreadSanitizer CI coverage | Correct, race-free results across worker counts, with verified single-threaded parity and safe catalog updates |
 
 ## 9. Important Design Considerations
 
@@ -573,6 +589,7 @@ Settled implementation choices:
 | Missing LMDB catalog | Fail with a clear message; explicit initialization is required; normal tools never create it implicitly |
 | Metadata hash | Mandatory full SHA-256 for every successfully completed metadata record |
 | Concurrent writers | Multiple tools/processes may write the catalog; LMDB serializes write transactions while readers remain concurrent |
+| Parallel workers | Parallelize scanning, hashing, and similarity comparisons; default to the affinity-aware detected logical CPU-core count, with `--threads <N>` override and single-worker fallback |
 
 ### Recommended starting configuration
 
@@ -652,7 +669,7 @@ Key design rules:
 - **Dual lookup contract:** Every scanned/extracted file records both its full `path` and its content `sha256` so callers can look up metadata by either **path** (unique, 0 or 1 record after exact-path verification) or **content hash** (non-unique, returns all duplicate `file_id` records).
 - **Open-existing default:** All normal tools open an existing LMDB catalog in non-creating mode. If the catalog path or required environment files are missing, or the environment cannot be opened/validated, fail before processing with a clear diagnostic and nonzero status. Never create a new catalog as a side effect of running a scanner or downstream tool. Provide an explicit `filededup catalog init --db <path>` command for first-time setup; JSON mode bypasses this LMDB check.
 - **Map-size management:** Open LMDB with a generous sparse virtual address map (e.g. `1 GiB` initial on 64-bit Linux — unused pages do not consume disk/RAM), catch `MDB_MAP_FULL` on write transactions, abort, grow `mdb_env_set_mapsize()` (e.g. `2×`), and retry the batch transaction.
-- **Concurrency & batching:** Multiple tools/processes may write concurrently. LMDB serializes their write transactions; readers can continue concurrently via MVCC. Within a process, worker threads perform filesystem I/O, hashing, and media decoding in parallel, with bounded batches (typically ~1,000–5,000 records) to limit transaction duration and memory. Handle `MDB_MAP_FULL` by aborting, growing the map, and retrying the batch.
+- **Concurrency & batching:** Multiple tools/processes may write concurrently. LMDB serializes their write transactions; readers can continue concurrently via MVCC. Within a process, bounded worker threads perform scanning, filesystem I/O, hashing, media decoding, and similarity comparisons in parallel under the shared CPU-detection and `--threads` policy, with bounded result batches (typically ~1,000–5,000 records) to limit transaction duration and memory. Send results to a single LMDB writer thread and handle `MDB_MAP_FULL` by aborting, growing the map, and retrying the batch.
 
 #### 13.4 Proposed LMDB Named Sub-Database Schema (v2.0)
 
@@ -701,6 +718,7 @@ Migrating storage alone won't eliminate non-JSON bottlenecks at 1M+ files; pair 
    - Parallelize `ffprobe` via a bounded thread pool; write results back via a single LMDB writer thread in batched transactions (moving each `file_id` from `by_meta_state[pending]` → `by_meta_state[done|error]`).
    - Make raw EXIF/ffprobe storage opt-in (`--store-raw-metadata`).
 2. **Sub-quadratic similarity search in `duplicate_detector`:**
+   - Run independent full/partial hashing tasks and candidate similarity comparisons in parallel with bounded queues. Partition candidate pairs deterministically, merge duplicate/similarity results without duplicates or schedule-dependent ordering, and use the shared detected-core default and `--threads` override.
    - Exact duplicates read directly from `by_size` buckets (size > 0, count ≥ 2), updating `by_partial` and `by_sha256` incrementally.
    - Replace O(M²) image comparisons with **multi-index hashing** (split 64-bit pHash into 4 × 16-bit bands) or a BK-tree.
    - Replace O(M²) video/audio candidate scans with range cursor scans on `by_duration` (integer milliseconds + `MDB_SET_RANGE`).
