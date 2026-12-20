@@ -121,6 +121,27 @@ TEST_F(FileDedupCliTest, SkipsSymbolicLinks) {
     EXPECT_EQ(manifest.at("files").front().at("filename"), "target.txt");
 }
 
+TEST_F(FileDedupCliTest, CatalogInitExplicitlyCreatesReopenableCatalog) {
+#ifndef FILEDEDUP_HAVE_CATALOG_STORE
+    GTEST_SKIP() << "catalog support is disabled (LMDB not found)";
+#else
+    const fs::path db = temp_dir / "catalog files" / "archive.lmdb";
+    const std::string command = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " catalog init --db " + shell_quote(db.string());
+    ASSERT_EQ(std::system(command.c_str()), 0);
+    EXPECT_TRUE(fs::is_regular_file(db / "data.mdb"));
+    EXPECT_TRUE(fs::is_regular_file(db / "lock.mdb"));
+
+    // Explicit initialization is idempotent and does not clear an existing catalog.
+    ASSERT_EQ(std::system(command.c_str()), 0);
+    const std::string invalid = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " catalog init --db " + shell_quote((temp_dir / "invalid.lmdb").string()) +
+        " --unexpected >/dev/null 2>&1";
+    EXPECT_NE(std::system(invalid.c_str()), 0);
+    EXPECT_FALSE(fs::exists(temp_dir / "invalid.lmdb"));
+#endif
+}
+
 TEST_F(FileDedupCliTest, ExtractsImageAndVideoMetadata) {
 #ifndef METADATA_EXTRACTOR_EXECUTABLE
     GTEST_SKIP() << "metadata_extractor target is disabled (third_party/cpp_exiftool not present)";

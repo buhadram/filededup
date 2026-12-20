@@ -2,13 +2,13 @@
 
 Modular C++20 CLI tools for scanning, extracting metadata, detecting exact/similar duplicates, scoring, organizing, renaming, and reporting.
 
-> **Storage migration status:** The CLI tools currently communicate via JSON manifests (v1.0). **Phase M0** adds the LMDB-backed `catalog_store` static library (`core/catalog_store.{hpp,cpp}`) as the foundation for migrating all tools to `filededup.lmdb/` (see `plan/Intelligent_File_Deduplication_Development_Plan.md`, Section 13).
+> **Storage migration status:** **Phase M0 is complete.** The LMDB-backed `catalog_store` now provides explicit creation, safe open-existing behavior, indexed CRUD, map growth, multi-process writer support, integrity checks, snapshots, and durable recovery-journal primitives. The normal CLI tools still communicate via JSON manifests (v1.0); **M1** migrates the scanner and metadata extractor (see `plan/Intelligent_File_Deduplication_Development_Plan.md`, Section 13).
 
 ## Prerequisites & Setup
 
 ### Ubuntu / Debian / Linux Mint
 
-Install build tools, **LMDB** (required for `catalog_store` and upcoming M1–M3 tool migrations), and optional media/hashing dependencies:
+Install build tools, **LMDB** (required for `catalog_store`, `catalog init`, and the M1–M3 tool migrations), and optional media/hashing dependencies:
 
 ```bash
 sudo apt update
@@ -55,13 +55,26 @@ If LMDB is installed in a non-standard prefix, pass `-DCMAKE_PREFIX_PATH=/path/t
 
 ### LMDB Catalog Notes
 
+Create a catalog explicitly before using the LMDB-backed APIs or migrated tools:
+
+```bash
+./build/filededup catalog init --db filededup.lmdb
+```
+
+Initialization is idempotent and does not clear an existing valid catalog. `CatalogStore` defaults to `CatalogOpenMode::OpenExisting`: missing catalogs, missing required files, unsupported schema versions, and invalid environments fail without creating or repairing anything. Creation requires `CatalogOpenMode::CreateIfMissing` or the explicit command above.
+
+The operation journal stores planned operations and durable intents with expected size/SHA-256 identity. Committed `intent` records can be retrieved after restart with `get_operations_requiring_recovery()` and transitioned with `update_operation_status()`; filesystem reconciliation is introduced with the organizer/renamer migration in M3.
+
 - An LMDB catalog is a **directory** (e.g., `filededup.lmdb/`) containing `data.mdb` and `lock.mdb`.
 - LMDB enforces a 511-byte key limit; `catalog_store` uses `uint64_t file_id` (`MDB_INTEGERKEY`) as the primary key and indexes arbitrary-length paths via 32-byte `SHA-256(path)` with exact-path verification.
 - Inspect or safely back up a catalog using:
 
 ```bash
 mdb_stat -e filededup.lmdb
+mkdir -p filededup_backup.lmdb
 mdb_copy -c filededup.lmdb filededup_backup.lmdb
+# mdb_copy does not copy lock.mdb; initialize the snapshot's own lock file.
+./build/filededup catalog init --db filededup_backup.lmdb
 ```
 
 ## Tools and Parameters

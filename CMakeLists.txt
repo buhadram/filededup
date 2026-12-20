@@ -47,6 +47,8 @@ if(LMDB_FOUND)
         filededup_hashing
         ${LMDB_LIBRARIES}
     )
+    target_link_libraries(filededup PRIVATE catalog_store)
+    target_compile_definitions(filededup PRIVATE FILEDEDUP_HAVE_CATALOG_STORE=1)
     set(HAVE_CATALOG_STORE TRUE)
 else()
     message(STATUS "LMDB not found; install liblmdb-dev to build catalog_store")
@@ -133,6 +135,7 @@ if(BUILD_TESTING)
     gtest_discover_tests(test_duplicates)
 
     if(HAVE_CATALOG_STORE)
+        target_compile_definitions(filededup_tests PRIVATE FILEDEDUP_HAVE_CATALOG_STORE=1)
         add_executable(test_catalog_store tests/test_catalog_store.cpp)
         target_link_libraries(test_catalog_store PRIVATE catalog_store GTest::gtest_main)
         gtest_discover_tests(test_catalog_store)

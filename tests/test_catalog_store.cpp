@@ -5,8 +5,14 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
+#include <set>
 #include <string>
 #include <vector>
+
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 using namespace filededup;
@@ -36,6 +42,38 @@ Sha256Digest make_digest(const std::string& seed) {
     return sha256_path_raw(seed);
 }
 
+CatalogConfig create_config() {
+    CatalogConfig config;
+    config.open_mode = CatalogOpenMode::CreateIfMissing;
+    return config;
+}
+
+bool open_create(CatalogStore& store, const fs::path& path, std::string& error) {
+    return store.open(path, create_config(), &error);
+}
+
+CatalogOperation make_operation(CatalogOperationStatus status = CatalogOperationStatus::Intent) {
+    CatalogOperation op;
+    op.file_id = 1;
+    op.created_at_ns = 123456789;
+    op.workflow = "rename";
+    op.status = status;
+    op.old_path = "/media/clip1.mp4";
+    op.new_path = "/media/2024-05-17_14-32-45_clip1.mp4";
+    op.expected_size_bytes = 4096;
+    op.has_expected_sha256 = true;
+    op.expected_sha256 = make_digest("expected-content");
+    return op;
+}
+
+void expect_child_success(pid_t pid) {
+    ASSERT_GT(pid, 0);
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 0);
+}
+
 std::string make_long_path(std::size_t target_len, const std::string& suffix) {
     std::string p = "/archive";
     while (p.size() + suffix.size() < target_len) {
@@ -62,7 +100,7 @@ TEST(CatalogStoreTest, OpenReopenReadOnlyAndSchemaVersion) {
 
     {
         CatalogStore store;
-        ASSERT_TRUE(store.open(db_path, {}, &err)) << err;
+        ASSERT_TRUE(open_create(store, db_path, err)) << err;
         EXPECT_TRUE(store.is_open());
         EXPECT_FALSE(store.is_read_only());
         EXPECT_EQ(store.schema_version(), kCatalogSchemaVersion);
@@ -94,11 +132,77 @@ TEST(CatalogStoreTest, OpenReopenReadOnlyAndSchemaVersion) {
     EXPECT_FALSE(store_ro.upsert_file(extra, &err).has_value());
 }
 
+TEST(CatalogStoreTest, OpenExistingRejectsMissingAndInvalidCatalogsWithoutCreatingThem) {
+    TempDir tmp("open_existing");
+    const fs::path missing = tmp.path() / "missing.lmdb";
+    CatalogStore store;
+    std::string err;
+
+    ASSERT_FALSE(store.open(missing, {}, &err));
+    EXPECT_NE(err.find("does not exist"), std::string::npos);
+    EXPECT_NE(err.find("catalog init"), std::string::npos);
+    EXPECT_FALSE(fs::exists(missing));
+
+    const fs::path empty = tmp.path() / "empty.lmdb";
+    fs::create_directory(empty);
+    ASSERT_FALSE(store.open(empty, {}, &err));
+    EXPECT_NE(err.find("missing or unreadable data.mdb"), std::string::npos);
+    EXPECT_TRUE(fs::is_empty(empty));
+
+    const fs::path regular_file = tmp.path() / "not-a-directory";
+    std::ofstream(regular_file) << "not a catalog";
+    ASSERT_FALSE(store.open(regular_file, {}, &err));
+    EXPECT_NE(err.find("not a directory"), std::string::npos);
+
+    const fs::path corrupt = tmp.path() / "corrupt.lmdb";
+    fs::create_directory(corrupt);
+    std::ofstream(corrupt / "data.mdb", std::ios::binary) << "invalid LMDB data";
+    std::ofstream(corrupt / "lock.mdb", std::ios::binary) << "invalid LMDB lock";
+    ASSERT_FALSE(store.open(corrupt, {}, &err));
+    EXPECT_FALSE(store.is_open());
+
+    CatalogConfig invalid_create;
+    invalid_create.open_mode = CatalogOpenMode::CreateIfMissing;
+    invalid_create.read_only = true;
+    const fs::path invalid_create_path = tmp.path() / "read-only-create.lmdb";
+    ASSERT_FALSE(store.open(invalid_create_path, invalid_create, &err));
+    EXPECT_FALSE(fs::exists(invalid_create_path));
+}
+
+TEST(CatalogStoreTest, ExplicitCreateSupportsWritableAndReadOnlyReopen) {
+    TempDir tmp("explicit_create");
+    const fs::path db_path = tmp.path() / "catalog.lmdb";
+    std::string err;
+
+    {
+        CatalogStore store;
+        ASSERT_TRUE(open_create(store, db_path, err)) << err;
+        CatalogFileRecord rec;
+        rec.path = "/photos/explicit.jpg";
+        ASSERT_TRUE(store.upsert_file(rec, &err).has_value()) << err;
+    }
+
+    CatalogStore writable;
+    ASSERT_TRUE(writable.open(db_path, {}, &err)) << err;
+    EXPECT_EQ(writable.count_files(), 1u);
+    CatalogFileRecord rec;
+    rec.path = "/photos/existing-open.jpg";
+    EXPECT_TRUE(writable.upsert_file(rec, &err).has_value());
+    writable.close();
+
+    CatalogConfig ro;
+    ro.read_only = true;
+    CatalogStore read_only;
+    ASSERT_TRUE(read_only.open(db_path, ro, &err)) << err;
+    EXPECT_EQ(read_only.count_files(), 2u);
+    EXPECT_FALSE(read_only.upsert_file(rec, &err).has_value());
+}
+
 TEST(CatalogStoreTest, LongPathsExceeding511BytesAndExactLookup) {
     TempDir tmp("long_paths");
     CatalogStore store;
     std::string err;
-    ASSERT_TRUE(store.open(tmp.path() / "catalog.lmdb", {}, &err)) << err;
+    ASSERT_TRUE(open_create(store, tmp.path() / "catalog.lmdb", err)) << err;
 
     const std::string p700 = make_long_path(700, "photo_700.jpg");
     const std::string p3900 = make_long_path(3900, "photo_3900.jpg");
@@ -147,7 +251,7 @@ TEST(CatalogStoreTest, DuplicateSha256AndSecondaryIndexesStayConsistent) {
     TempDir tmp("secondary");
     CatalogStore store;
     std::string err;
-    ASSERT_TRUE(store.open(tmp.path() / "catalog.lmdb", {}, &err)) << err;
+    ASSERT_TRUE(open_create(store, tmp.path() / "catalog.lmdb", err)) << err;
 
     const Sha256Digest dup_hash = make_digest("same-bytes");
     const Sha256Digest partial_hash = make_digest("same-prefix");
@@ -247,7 +351,7 @@ TEST(CatalogStoreTest, FullRecordCrudForAllSubDbs) {
     TempDir tmp("crud");
     CatalogStore store;
     std::string err;
-    ASSERT_TRUE(store.open(tmp.path() / "catalog.lmdb", {}, &err)) << err;
+    ASSERT_TRUE(open_create(store, tmp.path() / "catalog.lmdb", err)) << err;
 
     CatalogFileRecord f1;
     f1.path = "/media/clip1.mp4";
@@ -340,18 +444,17 @@ TEST(CatalogStoreTest, FullRecordCrudForAllSubDbs) {
     EXPECT_EQ(rec_got->scores[1].action, MemberAction::Move);
     EXPECT_EQ(rec_got->reasons.size(), 2u);
 
-    CatalogOperation op;
+    CatalogOperation op = make_operation(CatalogOperationStatus::Completed);
     op.file_id = *id1;
-    op.created_at_ns = 123456789;
-    op.workflow = "rename";
-    op.status = "renamed";
-    op.old_path = "/media/clip1.mp4";
-    op.new_path = "/media/2024-05-17_14-32-45_clip1.mp4";
     auto oid = store.append_operation(op, &err);
     ASSERT_TRUE(oid.has_value()) << err;
     auto op_got = store.get_operation(*oid);
     ASSERT_TRUE(op_got.has_value());
     EXPECT_EQ(op_got->new_path, op.new_path);
+    EXPECT_EQ(op_got->status, CatalogOperationStatus::Completed);
+    EXPECT_EQ(op_got->expected_size_bytes, 4096u);
+    EXPECT_TRUE(op_got->has_expected_sha256);
+    EXPECT_EQ(op_got->expected_sha256, op.expected_sha256);
 
     CatalogErrorRecord er;
     er.file_id = *id1;
@@ -371,7 +474,7 @@ TEST(CatalogStoreTest, WriteBatchRollbackLeavesCatalogClean) {
     TempDir tmp("rollback");
     CatalogStore store;
     std::string err;
-    ASSERT_TRUE(store.open(tmp.path() / "catalog.lmdb", {}, &err)) << err;
+    ASSERT_TRUE(open_create(store, tmp.path() / "catalog.lmdb", err)) << err;
 
     {
         auto batch = store.begin_write(&err);
@@ -395,6 +498,7 @@ TEST(CatalogStoreTest, AutoGrowOnMapFullAndSnapshotCopy) {
     TempDir tmp("autogrow");
     CatalogConfig cfg;
     cfg.initial_map_size = 256ULL * 1024ULL;  // Intentionally tiny (256 KiB)
+    cfg.open_mode = CatalogOpenMode::CreateIfMissing;
     cfg.auto_grow = true;
     cfg.max_grow_retries = 8;
 
@@ -433,4 +537,163 @@ TEST(CatalogStoreTest, AutoGrowOnMapFullAndSnapshotCopy) {
     ASSERT_TRUE(backup.open(backup_dir, ro, &err)) << err;
     EXPECT_EQ(backup.count_files(), 20u);
     EXPECT_TRUE(backup.check_integrity().ok);
+}
+
+TEST(CatalogStoreTest, RecoveryJournalPersistsIdentityAndReturnsOnlyDurableIntents) {
+    TempDir tmp("recovery_journal");
+    const fs::path db_path = tmp.path() / "catalog.lmdb";
+    std::string err;
+    uint64_t intent_id = 0;
+
+    {
+        CatalogStore store;
+        ASSERT_TRUE(open_create(store, db_path, err)) << err;
+        auto planned = make_operation(CatalogOperationStatus::Planned);
+        ASSERT_TRUE(store.append_operation(planned, &err).has_value()) << err;
+        auto intent = store.append_operation(make_operation(), &err);
+        ASSERT_TRUE(intent.has_value()) << err;
+        intent_id = *intent;
+
+        CatalogOperation incomplete = make_operation();
+        incomplete.has_expected_sha256 = false;
+        EXPECT_FALSE(store.append_operation(incomplete, &err).has_value());
+        EXPECT_NE(err.find("expected SHA-256"), std::string::npos);
+        EXPECT_EQ(store.get_operations_requiring_recovery().size(), 1u);
+    }
+
+    CatalogStore reopened;
+    ASSERT_TRUE(reopened.open(db_path, {}, &err)) << err;
+    auto pending = reopened.get_operations_requiring_recovery();
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_EQ(pending[0].op_id, intent_id);
+    EXPECT_EQ(pending[0].status, CatalogOperationStatus::Intent);
+    EXPECT_EQ(pending[0].expected_size_bytes, 4096u);
+    EXPECT_EQ(pending[0].expected_sha256, make_digest("expected-content"));
+
+    ASSERT_TRUE(reopened.update_operation_status(intent_id, CatalogOperationStatus::Completed,
+                                                 "destination verified", &err)) << err;
+    EXPECT_TRUE(reopened.get_operations_requiring_recovery().empty());
+    auto completed = reopened.get_operation(intent_id);
+    ASSERT_TRUE(completed.has_value());
+    EXPECT_EQ(completed->status, CatalogOperationStatus::Completed);
+    EXPECT_EQ(completed->reason, "destination verified");
+
+    auto integrity = reopened.check_integrity();
+    EXPECT_TRUE(integrity.ok) << (integrity.issues.empty() ? "" : integrity.issues.front());
+    EXPECT_EQ(integrity.operation_count, 2u);
+}
+
+TEST(CatalogStoreTest, AbruptProcessExitRetainsCommittedIntentAndRollsBackUncommittedWork) {
+    TempDir tmp("crash_recovery");
+    const fs::path db_path = tmp.path() / "catalog.lmdb";
+    std::string err;
+    {
+        CatalogStore store;
+        ASSERT_TRUE(open_create(store, db_path, err)) << err;
+    }
+
+    pid_t committed_child = fork();
+    ASSERT_NE(committed_child, -1);
+    if (committed_child == 0) {
+        CatalogStore child_store;
+        std::string child_error;
+        if (!child_store.open(db_path, {}, &child_error)) _exit(10);
+        auto id = child_store.append_operation(make_operation(), &child_error);
+        _exit(id.has_value() ? 0 : 11);  // Deliberately skip close() after the commit.
+    }
+    expect_child_success(committed_child);
+
+    {
+        CatalogStore store;
+        ASSERT_TRUE(store.open(db_path, {}, &err)) << err;
+        auto pending = store.get_operations_requiring_recovery();
+        ASSERT_EQ(pending.size(), 1u);
+        EXPECT_EQ(pending[0].op_id, 1u);
+    }
+
+    pid_t aborted_child = fork();
+    ASSERT_NE(aborted_child, -1);
+    if (aborted_child == 0) {
+        CatalogStore child_store;
+        std::string child_error;
+        if (!child_store.open(db_path, {}, &child_error)) _exit(20);
+        auto batch = child_store.begin_write(&child_error);
+        if (!batch) _exit(21);
+        CatalogOperation op = make_operation();
+        op.old_path = "/media/uncommitted.jpg";
+        if (batch->append_operation(op, &child_error) == 0) _exit(22);
+        _exit(0);  // Simulates a crash before commit/abort.
+    }
+    expect_child_success(aborted_child);
+
+    CatalogStore recovered;
+    ASSERT_TRUE(recovered.open(db_path, {}, &err)) << err;
+    EXPECT_EQ(recovered.get_operations_requiring_recovery().size(), 1u);
+    EXPECT_FALSE(recovered.get_operation(2).has_value());
+    auto integrity = recovered.check_integrity();
+    EXPECT_TRUE(integrity.ok) << (integrity.issues.empty() ? "" : integrity.issues.front());
+    EXPECT_EQ(integrity.operation_count, 1u);
+
+    ASSERT_TRUE(recovered.update_operation_status(1, CatalogOperationStatus::Completed, {}, &err)) << err;
+    EXPECT_TRUE(recovered.get_operations_requiring_recovery().empty());
+    auto next = recovered.append_operation(make_operation(CatalogOperationStatus::Completed), &err);
+    ASSERT_TRUE(next.has_value()) << err;
+    EXPECT_EQ(*next, 2u) << "An aborted ID allocation must roll back with its transaction";
+}
+
+TEST(CatalogStoreTest, ConcurrentProcessWritersPreserveIdsAndSecondaryIndexes) {
+    TempDir tmp("process_writers");
+    const fs::path db_path = tmp.path() / "catalog.lmdb";
+    std::string err;
+    {
+        CatalogStore store;
+        ASSERT_TRUE(open_create(store, db_path, err)) << err;
+    }
+
+    constexpr int kWriters = 4;
+    constexpr int kRecordsPerWriter = 25;
+    std::vector<pid_t> children;
+    for (int writer = 0; writer < kWriters; ++writer) {
+        pid_t pid = fork();
+        ASSERT_NE(pid, -1);
+        if (pid == 0) {
+            CatalogStore child_store;
+            std::string child_error;
+            if (!child_store.open(db_path, {}, &child_error)) _exit(30);
+            for (int i = 0; i < kRecordsPerWriter; ++i) {
+                CatalogFileRecord rec;
+                rec.path = "/concurrent/writer_" + std::to_string(writer) +
+                           "/file_" + std::to_string(i) + ".jpg";
+                rec.size_bytes = static_cast<uint64_t>(1000 + writer * kRecordsPerWriter + i);
+                rec.has_full_sha256 = true;
+                rec.full_sha256 = make_digest(rec.path);
+                rec.has_dev_inode = true;
+                rec.device_id = static_cast<uint64_t>(writer + 1);
+                rec.inode = static_cast<uint64_t>(i + 1);
+                if (!child_store.upsert_file(rec, &child_error).has_value()) _exit(31);
+            }
+            _exit(0);
+        }
+        children.push_back(pid);
+    }
+    for (pid_t child : children) expect_child_success(child);
+
+    CatalogStore store;
+    ASSERT_TRUE(store.open(db_path, {}, &err)) << err;
+    EXPECT_EQ(store.count_files(), static_cast<uint64_t>(kWriters * kRecordsPerWriter));
+    std::set<uint64_t> ids;
+    for (int writer = 0; writer < kWriters; ++writer) {
+        for (int i = 0; i < kRecordsPerWriter; ++i) {
+            const std::string path = "/concurrent/writer_" + std::to_string(writer) +
+                                     "/file_" + std::to_string(i) + ".jpg";
+            auto rec = store.find_file_by_path(path);
+            ASSERT_TRUE(rec.has_value()) << path;
+            ids.insert(rec->file_id);
+            EXPECT_EQ(store.find_files_by_sha256(make_digest(path)),
+                      std::vector<uint64_t>{rec->file_id});
+        }
+    }
+    EXPECT_EQ(ids.size(), static_cast<std::size_t>(kWriters * kRecordsPerWriter));
+    auto integrity = store.check_integrity();
+    EXPECT_TRUE(integrity.ok) << (integrity.issues.empty() ? "" : integrity.issues.front());
 }

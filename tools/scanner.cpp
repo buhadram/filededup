@@ -1,4 +1,7 @@
 #include "json.hpp"
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+#include "catalog_store.hpp"
+#endif
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -29,12 +32,52 @@ static std::string ext_of(const std::string& name) {
 }
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "catalog") {
+#ifndef FILEDEDUP_HAVE_CATALOG_STORE
+        std::cerr << "Catalog support is unavailable: rebuild with LMDB installed.\n";
+        return 2;
+#else
+        if (argc < 3 || std::string(argv[2]) == "--help" || std::string(argv[2]) == "-h") {
+            std::cout << "Usage: filededup catalog init [--db filededup.lmdb]\n";
+            return argc < 3 ? 2 : 0;
+        }
+        if (std::string(argv[2]) != "init") {
+            std::cerr << "Unknown catalog command. Use 'filededup catalog init --db <path>'.\n";
+            return 2;
+        }
+        std::string db = "filededup.lmdb";
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--db" && i + 1 < argc) {
+                db = argv[++i];
+            } else if (arg == "--help" || arg == "-h") {
+                std::cout << "Usage: filededup catalog init [--db filededup.lmdb]\n";
+                return 0;
+            } else {
+                std::cerr << "Unknown or incomplete catalog init argument: " << arg << "\n";
+                return 2;
+            }
+        }
+        filededup::CatalogConfig config;
+        config.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+        filededup::CatalogStore store;
+        std::string error;
+        if (!store.open(db, config, &error)) {
+            std::cerr << "Failed to initialize catalog: " << error << "\n";
+            return 1;
+        }
+        std::cout << "Initialized LMDB catalog: " << db << "\n";
+        return 0;
+#endif
+    }
+
     std::vector<std::string> roots;
     std::string out = "file_inventory.json";
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") {
-            std::cout << "Usage: filededup [roots...] [--output file_inventory.json]\n";
+            std::cout << "Usage: filededup [roots...] [--output file_inventory.json]\n"
+                         "       filededup catalog init [--db filededup.lmdb]\n";
             return 0;
         }
         if (a == "--output" && i + 1 < argc) { out = argv[++i]; }

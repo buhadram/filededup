@@ -453,27 +453,38 @@ std::optional<CatalogRecommendation> decode_rec(const MDB_val& v) {
 
 std::vector<uint8_t> encode_operation(const CatalogOperation& op) {
     BinaryWriter w;
-    w.write_header();
+    const uint16_t flags = op.has_expected_sha256 ? (1u << 0) : 0;
+    w.write_header(kCodecMagicVersion, flags);
     w.write_u64(op.op_id);
     w.write_u64(op.file_id);
     w.write_i64(op.created_at_ns);
     w.write_str(op.workflow);
-    w.write_str(op.status);
+    w.write_str(std::string(catalog_operation_status_name(op.status)));
     w.write_str(op.old_path);
     w.write_str(op.new_path);
+    w.write_u64(op.expected_size_bytes);
+    w.write_bytes(op.expected_sha256.data(), op.expected_sha256.size());
     w.write_str(op.reason);
     return w.data();
 }
 
 std::optional<CatalogOperation> decode_operation(const MDB_val& v) {
     BinaryReader rd(v.mv_data, v.mv_size);
-    if (!rd.read_header()) return std::nullopt;
+    uint16_t ver = 0, flags = 0;
+    if (!rd.read_header(&ver, &flags)) return std::nullopt;
     CatalogOperation op;
+    op.has_expected_sha256 = (flags & (1u << 0)) != 0;
+    std::string status;
     if (!rd.read_u64(op.op_id) || !rd.read_u64(op.file_id) || !rd.read_i64(op.created_at_ns) ||
-        !rd.read_str(op.workflow) || !rd.read_str(op.status) || !rd.read_str(op.old_path) ||
-        !rd.read_str(op.new_path) || !rd.read_str(op.reason)) {
+        !rd.read_str(op.workflow) || !rd.read_str(status) || !rd.read_str(op.old_path) ||
+        !rd.read_str(op.new_path) || !rd.read_u64(op.expected_size_bytes) ||
+        !rd.read_bytes(op.expected_sha256.data(), op.expected_sha256.size()) ||
+        !rd.read_str(op.reason)) {
         return std::nullopt;
     }
+    auto parsed_status = catalog_operation_status_from_name(status);
+    if (!parsed_status) return std::nullopt;
+    op.status = *parsed_status;
     return op;
 }
 
@@ -619,7 +630,27 @@ std::size_t round_up_page(std::size_t n) {
 
 }  // namespace
 
-// --- Public digest helpers ---
+// --- Public helpers ---
+
+std::string_view catalog_operation_status_name(CatalogOperationStatus status) {
+    switch (status) {
+        case CatalogOperationStatus::Planned: return "planned";
+        case CatalogOperationStatus::Intent: return "intent";
+        case CatalogOperationStatus::Completed: return "completed";
+        case CatalogOperationStatus::Failed: return "failed";
+        case CatalogOperationStatus::NeedsReview: return "needs_review";
+    }
+    return "needs_review";
+}
+
+std::optional<CatalogOperationStatus> catalog_operation_status_from_name(std::string_view name) {
+    if (name == "planned") return CatalogOperationStatus::Planned;
+    if (name == "intent") return CatalogOperationStatus::Intent;
+    if (name == "completed") return CatalogOperationStatus::Completed;
+    if (name == "failed") return CatalogOperationStatus::Failed;
+    if (name == "needs_review") return CatalogOperationStatus::NeedsReview;
+    return std::nullopt;
+}
 
 std::optional<Sha256Digest> sha256_hex_to_raw(std::string_view hex) {
     if (hex.size() != 64) return std::nullopt;
@@ -710,8 +741,49 @@ bool CatalogStore::open(const fs::path& path, const CatalogConfig& config, std::
     config_ = config;
     read_only_ = config.read_only;
 
-    if (!config.read_only) {
-        std::error_code ec;
+    const bool create = config.open_mode == CatalogOpenMode::CreateIfMissing;
+    if (create && config.read_only) {
+        set_err(error_out, "A read-only catalog cannot be opened in create mode");
+        return false;
+    }
+    if (config.open_mode != CatalogOpenMode::OpenExisting && !create) {
+        set_err(error_out, "Invalid catalog open mode");
+        return false;
+    }
+
+    std::error_code ec;
+    const bool path_exists = fs::exists(path, ec);
+    if (ec) {
+        set_err(error_out, "Cannot inspect LMDB catalog " + path.string() + ": " + ec.message());
+        return false;
+    }
+
+    if (!create) {
+        if (!path_exists) {
+            set_err(error_out, "LMDB catalog does not exist: " + path.string() +
+                               "; initialize it explicitly with 'filededup catalog init --db " +
+                               path.string() + "'");
+            return false;
+        }
+        if (!fs::is_directory(path, ec) || ec) {
+            set_err(error_out, "LMDB catalog path is not a directory: " + path.string());
+            return false;
+        }
+        for (const char* required_file : {"data.mdb", "lock.mdb"}) {
+            const fs::path required_path = path / required_file;
+            const bool present = fs::is_regular_file(required_path, ec);
+            if (ec || !present) {
+                set_err(error_out, "Invalid LMDB catalog at " + path.string() +
+                                   ": missing or unreadable " + required_file +
+                                   "; normal opens never create or repair a catalog");
+                return false;
+            }
+        }
+    } else {
+        if (path_exists && (!fs::is_directory(path, ec) || ec)) {
+            set_err(error_out, "LMDB catalog path is not a directory: " + path.string());
+            return false;
+        }
         fs::create_directories(path, ec);
         if (ec) {
             set_err(error_out, "Failed to create LMDB directory " + path.string() + ": " + ec.message());
@@ -745,7 +817,7 @@ bool CatalogStore::open(const fs::path& path, const CatalogConfig& config, std::
     const unsigned int env_flags = config.read_only ? MDB_RDONLY : 0;
     rc = mdb_env_open(env_, path.c_str(), env_flags, 0644);
     if (rc != MDB_SUCCESS) {
-        set_lmdb_err(error_out, "mdb_env_open", rc);
+        set_lmdb_err(error_out, ("mdb_env_open " + path.string()).c_str(), rc);
         close();
         return false;
     }
@@ -758,42 +830,47 @@ bool CatalogStore::open(const fs::path& path, const CatalogConfig& config, std::
         return false;
     }
 
-    if (!open_dbis(txn, !config.read_only, error_out)) {
+    // Existing catalogs must already contain every required named DBI. Only explicit
+    // creation mode may create a new schema or add missing DBIs.
+    if (!open_dbis(txn, create, error_out)) {
+        if (error_out && !create) {
+            *error_out = "Invalid or incompatible LMDB catalog at " + path.string() + ": " + *error_out;
+        }
         mdb_txn_abort(txn);
         close();
         return false;
     }
 
-    if (!config.read_only) {
-        const uint64_t existing_ver = read_u64_meta(txn, dbis_.meta, kMetaSchemaVersion, 0);
-        if (existing_ver == 0) {
-            rc = write_u64_meta(txn, dbis_.meta, kMetaSchemaVersion, kCatalogSchemaVersion);
-            if (rc != MDB_SUCCESS) {
-                set_lmdb_err(error_out, "write schema_version", rc);
-                mdb_txn_abort(txn);
-                close();
-                return false;
-            }
-        } else if (existing_ver > kCatalogSchemaVersion) {
-            set_err(error_out, "Catalog schema version is newer than supported by this build");
+    const uint64_t existing_ver = read_u64_meta(txn, dbis_.meta, kMetaSchemaVersion, 0);
+    if (existing_ver == 0) {
+        if (!create) {
+            set_err(error_out, "Invalid LMDB catalog at " + path.string() + ": schema_version is missing");
             mdb_txn_abort(txn);
             close();
             return false;
         }
-        rc = mdb_txn_commit(txn);
+        rc = write_u64_meta(txn, dbis_.meta, kMetaSchemaVersion, kCatalogSchemaVersion);
         if (rc != MDB_SUCCESS) {
-            set_lmdb_err(error_out, "mdb_txn_commit (init)", rc);
+            set_lmdb_err(error_out, "write schema_version", rc);
+            mdb_txn_abort(txn);
             close();
             return false;
         }
-    } else {
-        // Must commit even for MDB_RDONLY so opened MDB_dbi handles remain valid in env_.
-        rc = mdb_txn_commit(txn);
-        if (rc != MDB_SUCCESS) {
-            set_lmdb_err(error_out, "mdb_txn_commit (read-only init)", rc);
-            close();
-            return false;
-        }
+    } else if (existing_ver != kCatalogSchemaVersion) {
+        set_err(error_out, "Unsupported LMDB catalog schema version " + std::to_string(existing_ver) +
+                           " at " + path.string() + "; supported version is " +
+                           std::to_string(kCatalogSchemaVersion));
+        mdb_txn_abort(txn);
+        close();
+        return false;
+    }
+
+    // Commit read-only transactions too so the opened MDB_dbi handles remain valid.
+    rc = mdb_txn_commit(txn);
+    if (rc != MDB_SUCCESS) {
+        set_lmdb_err(error_out, "mdb_txn_commit (catalog open)", rc);
+        close();
+        return false;
     }
 
     return true;
@@ -1309,6 +1386,15 @@ uint64_t CatalogStore::WriteBatch::append_operation(const CatalogOperation& inpu
         set_err(error_out, "WriteBatch is not active");
         return 0;
     }
+    if (input.file_id == 0 || input.workflow.empty()) {
+        set_err(error_out, "CatalogOperation requires a non-zero file_id and a workflow");
+        return 0;
+    }
+    if (input.status == CatalogOperationStatus::Intent &&
+        (input.old_path.empty() || input.new_path.empty() || !input.has_expected_sha256)) {
+        set_err(error_out, "An operation intent requires old/new paths and an expected SHA-256");
+        return 0;
+    }
     CatalogOperation op = input;
     if (op.op_id == 0) {
         int rc = next_id(txn_, store_->dbis_.meta, kMetaNextOpId, op.op_id);
@@ -1328,6 +1414,45 @@ uint64_t CatalogStore::WriteBatch::append_operation(const CatalogOperation& inpu
         return 0;
     }
     return op.op_id;
+}
+
+bool CatalogStore::WriteBatch::update_operation_status(uint64_t op_id,
+                                                       CatalogOperationStatus status,
+                                                       std::string_view reason,
+                                                       std::string* error_out) {
+    if (!active_ || !txn_) {
+        set_err(error_out, "WriteBatch is not active");
+        return false;
+    }
+    MDB_val k{sizeof(uint64_t), &op_id};
+    MDB_val v{};
+    int rc = mdb_get(txn_, store_->dbis_.operations, &k, &v);
+    if (rc != MDB_SUCCESS) {
+        last_rc_ = rc;
+        set_lmdb_err(error_out, "get operation for status update", rc);
+        return false;
+    }
+    auto op = decode_operation(v);
+    if (!op || op->op_id != op_id) {
+        set_err(error_out, "Cannot decode operation " + std::to_string(op_id));
+        return false;
+    }
+    op->status = status;
+    if (!reason.empty()) op->reason.assign(reason.data(), reason.size());
+    if (op->status == CatalogOperationStatus::Intent &&
+        (op->old_path.empty() || op->new_path.empty() || !op->has_expected_sha256)) {
+        set_err(error_out, "An operation intent requires old/new paths and an expected SHA-256");
+        return false;
+    }
+    auto encoded = encode_operation(*op);
+    v = MDB_val{encoded.size(), encoded.data()};
+    rc = mdb_put(txn_, store_->dbis_.operations, &k, &v, 0);
+    if (rc != MDB_SUCCESS) {
+        last_rc_ = rc;
+        set_lmdb_err(error_out, "update operation status", rc);
+        return false;
+    }
+    return true;
 }
 
 uint64_t CatalogStore::WriteBatch::append_error(const CatalogErrorRecord& input, std::string* error_out) {
@@ -1503,6 +1628,13 @@ std::optional<uint64_t> CatalogStore::append_operation(const CatalogOperation& o
         return assigned != 0;
     }, error_out);
     return ok ? std::optional<uint64_t>(assigned) : std::nullopt;
+}
+
+bool CatalogStore::update_operation_status(uint64_t op_id, CatalogOperationStatus status,
+                                           std::string_view reason, std::string* error_out) {
+    return with_write_txn([&](WriteBatch& b) {
+        return b.update_operation_status(op_id, status, reason, error_out);
+    }, error_out);
 }
 
 std::optional<uint64_t> CatalogStore::append_error(const CatalogErrorRecord& err, std::string* error_out) {
@@ -1715,6 +1847,26 @@ std::optional<CatalogOperation> CatalogStore::get_operation(uint64_t op_id) cons
     return res;
 }
 
+std::vector<CatalogOperation> CatalogStore::get_operations_requiring_recovery() const {
+    std::vector<CatalogOperation> out;
+    if (!env_) return out;
+    MDB_txn* txn = nullptr;
+    if (mdb_txn_begin(env_, nullptr, MDB_RDONLY, &txn) != MDB_SUCCESS) return out;
+    MDB_cursor* cur = nullptr;
+    if (mdb_cursor_open(txn, dbis_.operations, &cur) == MDB_SUCCESS) {
+        MDB_val k{}, v{};
+        int rc = mdb_cursor_get(cur, &k, &v, MDB_FIRST);
+        while (rc == MDB_SUCCESS) {
+            auto op = decode_operation(v);
+            if (op && op->status == CatalogOperationStatus::Intent) out.push_back(std::move(*op));
+            rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT);
+        }
+        mdb_cursor_close(cur);
+    }
+    mdb_txn_abort(txn);
+    return out;
+}
+
 std::optional<CatalogErrorRecord> CatalogStore::get_error(uint64_t err_id) const {
     if (!env_) return std::nullopt;
     MDB_txn* txn = nullptr;
@@ -1846,6 +1998,36 @@ IntegrityReport CatalogStore::check_integrity() const {
     check_count("by_meta_state", dbis_.by_meta_state, expected_meta_state);
     check_count("by_duration", dbis_.by_duration, expected_duration);
 
+    // Validate durable journal records so a corrupt operation cannot be mistaken for
+    // an empty recovery queue during restart.
+    if (mdb_cursor_open(txn, dbis_.operations, &cur) == MDB_SUCCESS) {
+        MDB_val k{}, v{};
+        for (rc = mdb_cursor_get(cur, &k, &v, MDB_FIRST); rc == MDB_SUCCESS;
+             rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT)) {
+            ++report.operation_count;
+            if (!decode_operation(v)) {
+                report.issues.push_back("Corrupt record in operations DBI");
+            }
+        }
+        mdb_cursor_close(cur);
+    } else {
+        report.issues.push_back("Cannot open cursor for operations DBI");
+    }
+
+    if (mdb_cursor_open(txn, dbis_.errors, &cur) == MDB_SUCCESS) {
+        MDB_val k{}, v{};
+        for (rc = mdb_cursor_get(cur, &k, &v, MDB_FIRST); rc == MDB_SUCCESS;
+             rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT)) {
+            ++report.error_count;
+            if (!decode_error(v)) {
+                report.issues.push_back("Corrupt record in errors DBI");
+            }
+        }
+        mdb_cursor_close(cur);
+    } else {
+        report.issues.push_back("Cannot open cursor for errors DBI");
+    }
+
     mdb_txn_abort(txn);
     report.ok = report.issues.empty();
     return report;
@@ -1866,6 +2048,19 @@ bool CatalogStore::copy_to(const fs::path& dest_dir, bool compact, std::string* 
     int rc = mdb_env_copy2(env_, dest_dir.c_str(), flags);
     if (rc != MDB_SUCCESS) {
         set_lmdb_err(error_out, "mdb_env_copy2", rc);
+        return false;
+    }
+
+    // mdb_env_copy2 copies data.mdb but deliberately not lock.mdb. Open the new
+    // snapshot once to initialize its own lock file; never reuse the source's lock.
+    MDB_env* snapshot_env = nullptr;
+    rc = mdb_env_create(&snapshot_env);
+    if (rc == MDB_SUCCESS) {
+        rc = mdb_env_open(snapshot_env, dest_dir.c_str(), 0, 0644);
+    }
+    if (snapshot_env) mdb_env_close(snapshot_env);
+    if (rc != MDB_SUCCESS) {
+        set_lmdb_err(error_out, "initialize snapshot lock.mdb", rc);
         return false;
     }
     return true;

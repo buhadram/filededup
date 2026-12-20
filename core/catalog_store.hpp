@@ -63,6 +63,22 @@ enum class RecommendationDecision : uint8_t {
     Review = 2,
 };
 
+enum class CatalogOpenMode : uint8_t {
+    OpenExisting = 0,
+    CreateIfMissing = 1,
+};
+
+enum class CatalogOperationStatus : uint8_t {
+    Planned = 0,
+    Intent = 1,
+    Completed = 2,
+    Failed = 3,
+    NeedsReview = 4,
+};
+
+std::string_view catalog_operation_status_name(CatalogOperationStatus status);
+std::optional<CatalogOperationStatus> catalog_operation_status_from_name(std::string_view name);
+
 enum class MemberAction : uint8_t {
     Keep = 0,
     Move = 1,
@@ -161,9 +177,12 @@ struct CatalogOperation {
     uint64_t file_id = 0;
     int64_t created_at_ns = 0;
     std::string workflow;  // "organize", "rename", "rollback"
-    std::string status;    // "planned", "moved", "renamed", "skipped", "failed"
+    CatalogOperationStatus status = CatalogOperationStatus::Planned;
     std::string old_path;
     std::string new_path;
+    uint64_t expected_size_bytes = 0;
+    bool has_expected_sha256 = false;
+    Sha256Digest expected_sha256{};
     std::string reason;
 };
 
@@ -180,6 +199,7 @@ struct CatalogErrorRecord {
 struct CatalogConfig {
     std::size_t initial_map_size = kCatalogDefaultMapSize;
     unsigned int max_dbs = kCatalogDefaultMaxDbs;
+    CatalogOpenMode open_mode = CatalogOpenMode::OpenExisting;
     bool read_only = false;
     bool auto_grow = true;
     unsigned int max_grow_retries = 8;
@@ -189,6 +209,8 @@ struct IntegrityReport {
     bool ok = true;
     uint64_t file_count = 0;
     uint64_t metadata_count = 0;
+    uint64_t operation_count = 0;
+    uint64_t error_count = 0;
     std::vector<std::string> issues;
 };
 
@@ -211,7 +233,8 @@ public:
     CatalogStore(CatalogStore&& other) noexcept;
     CatalogStore& operator=(CatalogStore&& other) noexcept;
 
-    // Opens or creates an LMDB environment directory at `path`.
+    // Opens an existing catalog by default. Catalog creation requires the explicit
+    // CatalogOpenMode::CreateIfMissing mode and is never implicit for normal tools.
     bool open(const std::filesystem::path& path,
               const CatalogConfig& config = CatalogConfig{},
               std::string* error_out = nullptr);
@@ -246,6 +269,8 @@ public:
         uint64_t put_duplicate_group(const CatalogDuplicateGroup& group, std::string* error_out = nullptr);
         bool put_recommendation(const CatalogRecommendation& rec, std::string* error_out = nullptr);
         uint64_t append_operation(const CatalogOperation& op, std::string* error_out = nullptr);
+        bool update_operation_status(uint64_t op_id, CatalogOperationStatus status,
+                                     std::string_view reason = {}, std::string* error_out = nullptr);
         uint64_t append_error(const CatalogErrorRecord& err, std::string* error_out = nullptr);
 
         bool set_meta_string(std::string_view key, std::string_view value, std::string* error_out = nullptr);
@@ -269,7 +294,9 @@ public:
     std::optional<WriteBatch> begin_write(std::string* error_out = nullptr);
 
     // Executes `fn(batch)` inside a write transaction, automatically growing the LMDB map
-    // and retrying if MDB_MAP_FULL occurs (when config.auto_grow is enabled).
+    // and retrying if MDB_MAP_FULL occurs (when config.auto_grow is enabled). Because `fn`
+    // may run again after an aborted transaction, it must be idempotent and must not perform
+    // irreversible external side effects such as filesystem mutations.
     bool with_write_txn(const std::function<bool(WriteBatch&)>& fn,
                         std::string* error_out = nullptr);
 
@@ -288,6 +315,8 @@ public:
     std::optional<uint64_t> put_duplicate_group(const CatalogDuplicateGroup& group, std::string* error_out = nullptr);
     bool put_recommendation(const CatalogRecommendation& rec, std::string* error_out = nullptr);
     std::optional<uint64_t> append_operation(const CatalogOperation& op, std::string* error_out = nullptr);
+    bool update_operation_status(uint64_t op_id, CatalogOperationStatus status,
+                                 std::string_view reason = {}, std::string* error_out = nullptr);
     std::optional<uint64_t> append_error(const CatalogErrorRecord& err, std::string* error_out = nullptr);
 
     // Primary and secondary lookups (lock-free MVCC read transactions).
@@ -308,6 +337,9 @@ public:
     std::optional<CatalogDuplicateGroup> get_duplicate_group(uint64_t group_id) const;
     std::optional<CatalogRecommendation> get_recommendation(uint64_t group_id) const;
     std::optional<CatalogOperation> get_operation(uint64_t op_id) const;
+    // Durable intents are the only operations automatically reconciled on restart.
+    // Planned dry-runs are audit records; failed/needs_review require explicit handling.
+    std::vector<CatalogOperation> get_operations_requiring_recovery() const;
     std::optional<CatalogErrorRecord> get_error(uint64_t err_id) const;
 
     uint64_t count_files() const;
