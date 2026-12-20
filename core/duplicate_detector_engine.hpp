@@ -7,6 +7,10 @@
 
 namespace filededup {
 
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+class CatalogStore;
+#endif
+
 struct DetectorConfig {
     std::size_t threads = 0;  // 0 = auto (hardware_concurrency)
 
@@ -47,6 +51,15 @@ public:
     static nlohmann::json run(const nlohmann::json& inventory_manifest,
                               const nlohmann::json& metadata_manifest,
                               const DetectorConfig& config = DetectorConfig{});
+
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+    // LMDB-backed duplicate detection: reads from by_size/files/metadata/fingerprints,
+    // persists newly computed hashes/pHashes/dHashes/fingerprints, replaces dup_groups,
+    // logs errors, and returns a summary JSON manifest matching the JSON overload shape.
+    static nlohmann::json run(CatalogStore& store,
+                              const DetectorConfig& config = DetectorConfig{},
+                              std::string* error_out = nullptr);
+#endif
 };
 
 }  // namespace filededup

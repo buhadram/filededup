@@ -2,7 +2,7 @@
 
 Modular C++20 CLI tools for scanning, extracting metadata, detecting exact/similar duplicates, scoring, organizing, renaming, and reporting.
 
-> **Storage migration status:** **Phases M0 and M1 are complete.** `filededup` (scanner) and `metadata_extractor` now default to `--storage lmdb` (`--db filededup.lmdb`, opening existing catalogs only) with `--storage json` retained for legacy manifests, plus `json_to_db` for migrating existing JSON files into LMDB. **M2** migrates `duplicate_detector` (see `plan/Intelligent_File_Deduplication_Development_Plan.md`, Section 13).
+> **Storage migration status:** **Phases M0–M2 are complete.** `filededup` (scanner), `metadata_extractor`, and `duplicate_detector` now default to `--storage lmdb` (`--db filededup.lmdb`, opening existing catalogs only) with `--storage json` retained for legacy manifests, plus `json_to_db` for migrating existing JSON files into LMDB. **M3** migrates the remaining tools (`duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, and `display_metadata.py`; see `plan/Intelligent_File_Deduplication_Development_Plan.md`, Section 13).
 
 ## Prerequisites & Setup
 
@@ -130,14 +130,18 @@ Full SHA-256 hashing is mandatory for every completed metadata record (there is 
 ### 3. Duplicate Detector (`build/duplicate_detector`)
 
 ```bash
-./build/duplicate_detector [--inventory file_inventory.json] [--metadata file_metadata.json] [--output duplicate_groups.json] [options]
+./build/duplicate_detector [options]
 ```
 
-- `--inventory, --input` — input inventory (default: `file_inventory.json`)
-- `--metadata` — metadata manifest (default: `file_metadata.json`)
-- `--output` — output groups path (default: `duplicate_groups.json`)
+- `--storage <lmdb|json>` — storage backend (default: `lmdb`; opens existing catalog only)
+- `--db <path>` — existing LMDB catalog path (default: `filededup.lmdb`)
+- `--inventory, --input` — input inventory for `--storage json` (default: `file_inventory.json`)
+- `--metadata` — metadata manifest for `--storage json` (default: `file_metadata.json`)
+- `--output` — output groups path for `--storage json` (default: `duplicate_groups.json`)
 - `--threads N`, `--exact-only`, `--no-exact`, `--no-images`, `--no-videos`, `--no-audio`
 - Run `./build/duplicate_detector --help` for perceptual/audio threshold flags.
+
+In LMDB mode, duplicate detection uses `by_size` buckets, cached partial/full SHA-256 digests, 4×16-bit Multi-Index Hashing for images, `by_duration` range-window matching for video/audio, and persisted `fingerprints`, replacing `dup_groups` atomically on each run.
 
 ### 4. Duplicate Evaluator (`build/duplicate_evaluator`)
 

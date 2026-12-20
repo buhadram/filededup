@@ -4,6 +4,9 @@
 #include "hashing.hpp"
 #include "json.hpp"
 #include "media_similarity.hpp"
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+#include "catalog_store.hpp"
+#endif
 
 #include <chrono>
 #include <cmath>
@@ -12,6 +15,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -722,6 +727,7 @@ TEST_F(DuplicateDetectorTest, CliEndToEndHelpExactOnlyAndFullRun) {
 
     // Full run
     const std::string cmd_full = shell_quote(DUPLICATE_DETECTOR_EXECUTABLE) +
+        " --storage json" +
         " --inventory " + shell_quote(inv_path.string()) +
         " --output " + shell_quote(out_full.string()) +
         " --threads 2";
@@ -738,6 +744,7 @@ TEST_F(DuplicateDetectorTest, CliEndToEndHelpExactOnlyAndFullRun) {
 
     // Exact-only run
     const std::string cmd_exact = shell_quote(DUPLICATE_DETECTOR_EXECUTABLE) +
+        " --storage json" +
         " --inventory " + shell_quote(inv_path.string()) +
         " --output " + shell_quote(out_exact.string()) +
         " --exact-only";
@@ -750,5 +757,328 @@ TEST_F(DuplicateDetectorTest, CliEndToEndHelpExactOnlyAndFullRun) {
         EXPECT_EQ(manifest.at("summary").at("similar_image_groups"), 0);
     }
 }
+
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+TEST_F(DuplicateDetectorTest, LmdbDefaultModeFailsClearlyWhenCatalogMissingWithoutCreatingIt) {
+    const fs::path missing_db = temp_dir / "missing_dup.lmdb";
+    const std::string cmd = shell_quote(DUPLICATE_DETECTOR_EXECUTABLE) +
+        " --db " + shell_quote(missing_db.string()) + " >/dev/null 2>&1";
+    EXPECT_NE(std::system(cmd.c_str()), 0);
+    EXPECT_FALSE(fs::exists(missing_db));
+}
+
+TEST_F(DuplicateDetectorTest, LmdbParityWithJsonForExactImageVideoAndAudio) {
+    const fs::path img1 = temp_dir / "p1.bmp";
+    const fs::path img2 = temp_dir / "p2.bmp";
+    const fs::path img3 = temp_dir / "p3_small.bmp";
+    const fs::path vid1 = temp_dir / "v1.mp4";
+    const fs::path vid2 = temp_dir / "v2.mp4";
+    const fs::path aud1 = temp_dir / "a1.mp3";
+    const fs::path aud2 = temp_dir / "a2.mp3";
+
+    write_bmp_24(img1, 128, 96, scene_landscape);
+    fs::copy_file(img1, img2);
+    write_bmp_24(img3, 64, 48, scene_landscape);
+    // Metadata-only placeholder media files (no real streams to decode).
+    std::ofstream(vid1, std::ios::binary) << "v1-data";
+    std::ofstream(vid2, std::ios::binary) << "v2-diff";
+    std::ofstream(aud1, std::ios::binary) << "a1-data";
+    std::ofstream(aud2, std::ios::binary) << "a2-diff";
+
+    const json inv = make_inventory({
+        {"file_000001", img1},
+        {"file_000002", img2},
+        {"file_000003", img3},
+        {"file_000004", vid1},
+        {"file_000005", vid2},
+        {"file_000006", aud1},
+        {"file_000007", aud2},
+    });
+    const json meta = {
+        {"schema_version", "1.0"},
+        {"tool", "metadata_extractor"},
+        {"files", json::array({
+            {{"file_id", "file_000004"}, {"path", vid1.string()}, {"category", "video"},
+             {"metadata", {{"duration_seconds", 45.0}, {"width", 1920}, {"height", 1080},
+                           {"frame_rate", 30.0}, {"video_codec", "h264"}}}},
+            {{"file_id", "file_000005"}, {"path", vid2.string()}, {"category", "video"},
+             {"metadata", {{"duration_seconds", 45.5}, {"width", 1920}, {"height", 1080},
+                           {"frame_rate", 30.0}, {"video_codec", "h264"}}}},
+            {{"file_id", "file_000006"}, {"path", aud1.string()}, {"category", "audio"},
+             {"metadata", {{"duration_seconds", 180.0}, {"title", "Midnight Song"},
+                           {"artist", "The Testers"}, {"audio_codec", "mp3"}}}},
+            {{"file_id", "file_000007"}, {"path", aud2.string()}, {"category", "audio"},
+             {"metadata", {{"duration_seconds", 180.5}, {"title", "midnight song"},
+                           {"artist", "The Testers"}, {"audio_codec", "flac"}}}},
+        })}
+    };
+
+    const fs::path db = temp_dir / "parity.lmdb";
+    filededup::CatalogConfig cat_cfg;
+    cat_cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+    filededup::CatalogStore store;
+    ASSERT_TRUE(store.open(db, cat_cfg));
+
+    auto add_file = [&](const fs::path& p, filededup::FileCategory cat) {
+        filededup::CatalogFileRecord r;
+        r.path = p.string();
+        r.size_bytes = fs::file_size(p);
+        r.category = cat;
+        auto id = store.upsert_file(r);
+        EXPECT_TRUE(id.has_value());
+        return id.value_or(0);
+    };
+    const uint64_t id_img1 = add_file(img1, filededup::FileCategory::Image);
+    const uint64_t id_img2 = add_file(img2, filededup::FileCategory::Image);
+    const uint64_t id_img3 = add_file(img3, filededup::FileCategory::Image);
+    const uint64_t id_vid1 = add_file(vid1, filededup::FileCategory::Video);
+    const uint64_t id_vid2 = add_file(vid2, filededup::FileCategory::Video);
+    const uint64_t id_aud1 = add_file(aud1, filededup::FileCategory::Audio);
+    const uint64_t id_aud2 = add_file(aud2, filededup::FileCategory::Audio);
+
+    auto add_vid_meta = [&](uint64_t fid, double dur) {
+        filededup::CatalogMediaMetadata m;
+        m.file_id = fid;
+        m.has_duration = true;
+        m.duration_seconds = dur;
+        m.width = 1920;
+        m.height = 1080;
+        m.has_frame_rate = true;
+        m.frame_rate = 30.0;
+        m.video_codec = "h264";
+        ASSERT_TRUE(store.put_metadata(m));
+    };
+    add_vid_meta(id_vid1, 45.0);
+    add_vid_meta(id_vid2, 45.5);
+
+    auto add_aud_meta = [&](uint64_t fid, double dur, const std::string& title, const std::string& codec) {
+        filededup::CatalogMediaMetadata m;
+        m.file_id = fid;
+        m.has_duration = true;
+        m.duration_seconds = dur;
+        m.title = title;
+        m.artist = "The Testers";
+        m.audio_codec = codec;
+        ASSERT_TRUE(store.put_metadata(m));
+    };
+    add_aud_meta(id_aud1, 180.0, "Midnight Song", "mp3");
+    add_aud_meta(id_aud2, 180.5, "midnight song", "flac");
+
+    filededup::DetectorConfig cfg;
+    cfg.threads = 2;
+    const json json_res = filededup::DuplicateDetectorEngine::run(inv, meta, cfg);
+    std::string lmdb_err;
+    const json lmdb_res = filededup::DuplicateDetectorEngine::run(store, cfg, &lmdb_err);
+    ASSERT_EQ(lmdb_res.at("status"), json_res.at("status")) << lmdb_err;
+
+    EXPECT_EQ(lmdb_res.at("summary").at("exact_groups"), json_res.at("summary").at("exact_groups"));
+    EXPECT_EQ(lmdb_res.at("summary").at("similar_image_groups"), json_res.at("summary").at("similar_image_groups"));
+    EXPECT_EQ(lmdb_res.at("summary").at("similar_video_groups"), json_res.at("summary").at("similar_video_groups"));
+    EXPECT_EQ(lmdb_res.at("summary").at("similar_audio_groups"), json_res.at("summary").at("similar_audio_groups"));
+    EXPECT_EQ(lmdb_res.at("summary").at("total_groups"), 4u);
+
+    auto stored_img1 = store.get_file_by_id(id_img1);
+    auto stored_img2 = store.get_file_by_id(id_img2);
+    auto stored_img3 = store.get_file_by_id(id_img3);
+    ASSERT_TRUE(stored_img1 && stored_img2 && stored_img3);
+    EXPECT_TRUE(stored_img1->has_full_sha256);
+    EXPECT_EQ(stored_img1->full_sha256, stored_img2->full_sha256);
+    EXPECT_TRUE(stored_img1->has_phash && stored_img1->has_dhash);
+    EXPECT_TRUE(stored_img3->has_phash && stored_img3->has_dhash);
+
+    std::size_t persisted_groups = 0;
+    store.for_each_duplicate_group([&](const filededup::CatalogDuplicateGroup&) {
+        ++persisted_groups;
+        return true;
+    });
+    EXPECT_EQ(persisted_groups, 4u);
+    EXPECT_TRUE(store.check_integrity().ok);
+}
+
+TEST_F(DuplicateDetectorTest, LmdbRerunReusesCachedHashesAndReplacesGroupsCleanly) {
+    const fs::path f1 = temp_dir / "dup1.bmp";
+    const fs::path f2 = temp_dir / "dup2.bmp";
+    write_bmp_24(f1, 64, 48, scene_landscape);
+    fs::copy_file(f1, f2);
+
+    const fs::path db = temp_dir / "rerun.lmdb";
+    filededup::CatalogConfig cat_cfg;
+    cat_cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+    filededup::CatalogStore store;
+    ASSERT_TRUE(store.open(db, cat_cfg));
+
+    filededup::CatalogFileRecord r1, r2;
+    r1.path = f1.string(); r1.size_bytes = fs::file_size(f1); r1.category = filededup::FileCategory::Image;
+    r2.path = f2.string(); r2.size_bytes = fs::file_size(f2); r2.category = filededup::FileCategory::Image;
+    ASSERT_TRUE(store.upsert_file(r1).has_value());
+    ASSERT_TRUE(store.upsert_file(r2).has_value());
+
+    filededup::DetectorConfig cfg;
+    const json run1 = filededup::DuplicateDetectorEngine::run(store, cfg);
+    const json run2 = filededup::DuplicateDetectorEngine::run(store, cfg);
+    EXPECT_EQ(run1.at("summary").at("exact_groups"), 1u);
+    EXPECT_EQ(run2.at("summary").at("exact_groups"), 1u);
+
+    std::size_t count = 0;
+    store.for_each_duplicate_group([&](const filededup::CatalogDuplicateGroup&) {
+        ++count;
+        return true;
+    });
+    EXPECT_EQ(count, 1u);
+    EXPECT_TRUE(store.check_integrity().ok);
+}
+
+TEST_F(DuplicateDetectorTest, LmdbMultiIndexHashingScalesTo10kSyntheticImages) {
+    const fs::path db = temp_dir / "mih_10k.lmdb";
+    filededup::CatalogConfig cat_cfg;
+    cat_cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+    filededup::CatalogStore store;
+    ASSERT_TRUE(store.open(db, cat_cfg));
+
+    std::mt19937_64 rng(42);
+    const std::size_t kTotal = 10000;
+    const uint64_t base_a = 0x123456789ABCDEF0ULL;
+    const uint64_t base_b = 0xFEDCBA9876543210ULL;
+
+    // Plant 2 clusters of 2 images each with Hamming distances 5 and 8.
+    auto flip_bits = [](uint64_t h, int count) {
+        for (int i = 0; i < count; ++i) h ^= (1ULL << (i * 7));
+        return h;
+    };
+
+    std::string err;
+    ASSERT_TRUE(store.with_write_txn([&](filededup::CatalogStore::WriteBatch& batch) {
+        for (std::size_t i = 0; i < kTotal; ++i) {
+            filededup::CatalogFileRecord r;
+            r.path = "/synthetic/img_" + std::to_string(i) + ".jpg";
+            r.size_bytes = 10000 + i;
+            r.category = filededup::FileCategory::Image;
+            r.has_phash = true;
+            r.has_dhash = true;
+            if (i == 100) { r.phash = base_a; r.dhash = base_a; }
+            else if (i == 5100) { r.phash = flip_bits(base_a, 5); r.dhash = flip_bits(base_a, 5); }
+            else if (i == 200) { r.phash = base_b; r.dhash = base_b; }
+            else if (i == 7200) { r.phash = flip_bits(base_b, 8); r.dhash = flip_bits(base_b, 8); }
+            else {
+                r.phash = rng();
+                r.dhash = rng();
+            }
+            if (batch.upsert_file(r, &err) == 0) return false;
+        }
+        return true;
+    }, &err)) << err;
+
+    filededup::DetectorConfig cfg;
+    cfg.enable_exact = false;
+    cfg.enable_image_similarity = true;
+    cfg.enable_video_similarity = false;
+    cfg.enable_audio_similarity = false;
+    cfg.image_algorithm = "both";
+    cfg.image_threshold = 8;
+    cfg.image_dhash_threshold = 10;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const json res = filededup::DuplicateDetectorEngine::run(store, cfg, &err);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+
+    EXPECT_EQ(res.at("status"), "completed") << err;
+    EXPECT_EQ(res.at("summary").at("similar_image_groups"), 2u);
+    EXPECT_LT(elapsed_ms, 5000) << "MIH took " << elapsed_ms << " ms";
+    EXPECT_TRUE(store.check_integrity().ok);
+}
+
+TEST_F(DuplicateDetectorTest, LmdbDurationRangeWindowMatchesVideosSubQuadratically) {
+    const fs::path db = temp_dir / "vid_window.lmdb";
+    filededup::CatalogConfig cat_cfg;
+    cat_cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+    filededup::CatalogStore store;
+    ASSERT_TRUE(store.open(db, cat_cfg));
+
+    const std::size_t kTotal = 2000;
+    std::string err;
+    ASSERT_TRUE(store.with_write_txn([&](filededup::CatalogStore::WriteBatch& batch) {
+        for (std::size_t i = 0; i < kTotal; ++i) {
+            filededup::CatalogFileRecord r;
+            r.path = "/synthetic/vid_" + std::to_string(i) + ".mp4";
+            r.size_bytes = 50000 + i;
+            r.category = filededup::FileCategory::Video;
+            const uint64_t fid = batch.upsert_file(r, &err);
+            if (fid == 0) return false;
+
+            filededup::CatalogMediaMetadata m;
+            m.file_id = fid;
+            m.has_duration = true;
+            m.duration_seconds = (i == 50 || i == 1550) ? 500.0 : static_cast<double>(10 + i * 10);
+            m.width = 1920;
+            m.height = 1080;
+            m.has_frame_rate = true;
+            m.frame_rate = 30.0;
+            m.video_codec = "h264";
+            if (!batch.put_metadata(m, &err)) return false;
+        }
+        return true;
+    }, &err)) << err;
+
+    filededup::DetectorConfig cfg;
+    cfg.enable_exact = false;
+    cfg.enable_image_similarity = false;
+    cfg.enable_video_similarity = true;
+    cfg.enable_audio_similarity = false;
+    cfg.video_duration_tolerance_seconds = 1.0;
+    cfg.video_duration_tolerance_ratio = 0.0;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const json res = filededup::DuplicateDetectorEngine::run(store, cfg, &err);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+
+    EXPECT_EQ(res.at("status"), "completed") << err;
+    EXPECT_EQ(res.at("summary").at("similar_video_groups"), 1u);
+    EXPECT_LT(elapsed_ms, 5000) << "Video window matching took " << elapsed_ms << " ms";
+    EXPECT_TRUE(store.check_integrity().ok);
+}
+
+TEST_F(DuplicateDetectorTest, LmdbCliEndToEndRun) {
+    const fs::path img1 = temp_dir / "c1.bmp";
+    const fs::path img2 = temp_dir / "c2.bmp";
+    const fs::path img3 = temp_dir / "c3_small.bmp";
+    write_bmp_24(img1, 128, 96, scene_landscape);
+    fs::copy_file(img1, img2);
+    write_bmp_24(img3, 64, 48, scene_landscape);
+
+    const fs::path db = temp_dir / "cli_m2.lmdb";
+    {
+        filededup::CatalogConfig cat_cfg;
+        cat_cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+        filededup::CatalogStore store;
+        ASSERT_TRUE(store.open(db, cat_cfg));
+        for (const auto& p : {img1, img2, img3}) {
+            filededup::CatalogFileRecord r;
+            r.path = p.string();
+            r.size_bytes = fs::file_size(p);
+            r.category = filededup::FileCategory::Image;
+            ASSERT_TRUE(store.upsert_file(r).has_value());
+        }
+    }
+
+    const std::string cmd = shell_quote(DUPLICATE_DETECTOR_EXECUTABLE) +
+        " --db " + shell_quote(db.string()) + " --threads 2";
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    filededup::CatalogStore store;
+    ASSERT_TRUE(store.open(db));
+    std::size_t exact = 0;
+    std::size_t similar_img = 0;
+    store.for_each_duplicate_group([&](const filededup::CatalogDuplicateGroup& g) {
+        if (g.detection_type == filededup::DetectionType::Exact) ++exact;
+        else if (g.detection_type == filededup::DetectionType::SimilarImage) ++similar_img;
+        return true;
+    });
+    EXPECT_EQ(exact, 1u);
+    EXPECT_EQ(similar_img, 1u);
+    EXPECT_TRUE(store.check_integrity().ok);
+}
+#endif
 
 }  // namespace

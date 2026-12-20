@@ -1,5 +1,8 @@
 #include "duplicate_detector_engine.hpp"
 #include "json.hpp"
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+#include "catalog_store.hpp"
+#endif
 
 #include <cstdlib>
 #include <filesystem>
@@ -12,14 +15,21 @@ namespace fs = std::filesystem;
 
 namespace {
 
+enum class StorageMode {
+    Lmdb,
+    Json,
+};
+
 void print_usage() {
     std::cout
         << "Usage: duplicate_detector [options]\n"
         << "\n"
         << "Options:\n"
-        << "  --inventory <path>                 Input inventory manifest (default: file_inventory.json)\n"
-        << "  --metadata <path>                  Optional metadata manifest (default: file_metadata.json)\n"
-        << "  --output <path>                    Output duplicate groups manifest (default: duplicate_groups.json)\n"
+        << "  --storage <lmdb|json>              Storage backend (default: lmdb)\n"
+        << "  --db <path>                        Existing LMDB catalog path (default: filededup.lmdb)\n"
+        << "  --inventory <path>                 Input inventory manifest for JSON mode (default: file_inventory.json)\n"
+        << "  --metadata <path>                  Optional metadata manifest for JSON mode (default: file_metadata.json)\n"
+        << "  --output <path>                    Output duplicate groups manifest for JSON mode (default: duplicate_groups.json)\n"
         << "  --threads <N>                      Worker threads (default: auto)\n"
         << "  --exact-only                       Run only exact SHA-256 duplicate detection\n"
         << "  --no-exact                         Disable exact duplicate detection\n"
@@ -42,6 +52,8 @@ void print_usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    StorageMode storage = StorageMode::Lmdb;
+    std::string db_path = "filededup.lmdb";
     std::string inv_path = "file_inventory.json";
     std::string meta_path = "file_metadata.json";
     std::string out_path = "duplicate_groups.json";
@@ -64,6 +76,13 @@ int main(int argc, char** argv) {
             if (arg == "-h" || arg == "--help") {
                 print_usage();
                 return 0;
+            } else if (arg == "--storage") {
+                const std::string val = require_value(arg);
+                if (val == "lmdb") storage = StorageMode::Lmdb;
+                else if (val == "json") storage = StorageMode::Json;
+                else throw std::invalid_argument("storage must be lmdb or json");
+            } else if (arg == "--db") {
+                db_path = require_value(arg);
             } else if (arg == "--inventory" || arg == "--input") {
                 inv_path = require_value(arg);
                 inventory_explicitly_set = true;
@@ -147,6 +166,41 @@ int main(int argc, char** argv) {
             std::cerr << "Invalid argument for " << arg << ": " << ex.what() << "\n";
             return 2;
         }
+    }
+
+    if (storage == StorageMode::Lmdb) {
+#ifndef FILEDEDUP_HAVE_CATALOG_STORE
+        std::cerr << "LMDB catalog support is unavailable: rebuild with LMDB installed, "
+                  << "or pass --storage json.\n";
+        return 2;
+#else
+        filededup::CatalogStore store;
+        filededup::CatalogConfig cat_cfg;
+        cat_cfg.open_mode = filededup::CatalogOpenMode::OpenExisting;
+        std::string open_err;
+        if (!store.open(db_path, cat_cfg, &open_err)) {
+            std::cerr << "Cannot open LMDB catalog '" << db_path << "': " << open_err
+                      << ". Initialize it explicitly with: filededup catalog init --db "
+                      << db_path << "\n";
+            return 1;
+        }
+
+        std::string run_err;
+        json manifest = filededup::DuplicateDetectorEngine::run(store, config, &run_err);
+        if (manifest.value("status", "") == "failed") {
+            std::cerr << "Duplicate detection failed: " << run_err << "\n";
+            return 1;
+        }
+
+        const auto& s = manifest["summary"];
+        std::cout << "Found " << s["total_groups"].get<std::size_t>() << " duplicate groups ("
+                  << s["exact_groups"].get<std::size_t>() << " exact, "
+                  << s["similar_image_groups"].get<std::size_t>() << " similar_image, "
+                  << s["similar_video_groups"].get<std::size_t>() << " similar_video, "
+                  << s["similar_audio_groups"].get<std::size_t>() << " similar_audio) -> "
+                  << db_path << "\n";
+        return 0;
+#endif
     }
 
     if (!inventory_explicitly_set) {

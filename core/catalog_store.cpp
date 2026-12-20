@@ -1359,6 +1359,27 @@ uint64_t CatalogStore::WriteBatch::put_duplicate_group(const CatalogDuplicateGro
     return g.group_id;
 }
 
+bool CatalogStore::WriteBatch::clear_duplicate_groups(std::string* error_out) {
+    if (!active_ || !txn_) {
+        set_err(error_out, "WriteBatch is not active");
+        return false;
+    }
+    auto& d = store_->dbis_;
+    int rc = mdb_drop(txn_, d.dup_groups, 0);
+    if (rc != MDB_SUCCESS) {
+        last_rc_ = rc;
+        set_lmdb_err(error_out, "clear dup_groups", rc);
+        return false;
+    }
+    rc = write_u64_meta(txn_, d.meta, kMetaNextGroupId, 1);
+    if (rc != MDB_SUCCESS) {
+        last_rc_ = rc;
+        set_lmdb_err(error_out, "reset next_group_id", rc);
+        return false;
+    }
+    return true;
+}
+
 bool CatalogStore::WriteBatch::put_recommendation(const CatalogRecommendation& rec, std::string* error_out) {
     if (!active_ || !txn_) {
         set_err(error_out, "WriteBatch is not active");
@@ -1817,6 +1838,85 @@ std::optional<CatalogDuplicateGroup> CatalogStore::get_duplicate_group(uint64_t 
     }
     mdb_txn_abort(txn);
     return res;
+}
+
+void CatalogStore::for_each_file(const std::function<bool(const CatalogFileRecord&)>& fn) const {
+    if (!env_ || !fn) return;
+    MDB_txn* txn = nullptr;
+    if (mdb_txn_begin(env_, nullptr, MDB_RDONLY, &txn) != MDB_SUCCESS) return;
+    MDB_cursor* cur = nullptr;
+    if (mdb_cursor_open(txn, dbis_.files, &cur) == MDB_SUCCESS) {
+        MDB_val k{}, v{};
+        int rc = mdb_cursor_get(cur, &k, &v, MDB_FIRST);
+        while (rc == MDB_SUCCESS) {
+            auto rec = decode_file_record(v);
+            if (rec && !fn(*rec)) break;
+            rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT);
+        }
+        mdb_cursor_close(cur);
+    }
+    mdb_txn_abort(txn);
+}
+
+void CatalogStore::for_each_size_bucket(
+    uint64_t min_count,
+    const std::function<bool(uint64_t size_bytes, const std::vector<uint64_t>& file_ids)>& fn) const {
+    if (!env_ || !fn) return;
+    MDB_txn* txn = nullptr;
+    if (mdb_txn_begin(env_, nullptr, MDB_RDONLY, &txn) != MDB_SUCCESS) return;
+    MDB_cursor* cur = nullptr;
+    if (mdb_cursor_open(txn, dbis_.by_size, &cur) == MDB_SUCCESS) {
+        MDB_val k{}, v{};
+        int rc = mdb_cursor_get(cur, &k, &v, MDB_FIRST);
+        while (rc == MDB_SUCCESS) {
+            uint64_t size_bytes = 0;
+            if (k.mv_size == sizeof(size_bytes)) {
+                std::memcpy(&size_bytes, k.mv_data, sizeof(size_bytes));
+            }
+            size_t dup_count = 0;
+            const int cnt_rc = mdb_cursor_count(cur, &dup_count);
+            if (size_bytes == 0 || (cnt_rc == MDB_SUCCESS && dup_count < min_count)) {
+                rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT_NODUP);
+                continue;
+            }
+            std::vector<uint64_t> ids;
+            if (cnt_rc == MDB_SUCCESS) ids.reserve(dup_count);
+            int dup_rc = rc;
+            while (dup_rc == MDB_SUCCESS) {
+                if (v.mv_size == sizeof(uint64_t)) {
+                    uint64_t id = 0;
+                    std::memcpy(&id, v.mv_data, sizeof(id));
+                    ids.push_back(id);
+                }
+                dup_rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT_DUP);
+            }
+            if (ids.size() >= min_count) {
+                if (!fn(size_bytes, ids)) break;
+            }
+            rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT_NODUP);
+        }
+        mdb_cursor_close(cur);
+    }
+    mdb_txn_abort(txn);
+}
+
+void CatalogStore::for_each_duplicate_group(
+    const std::function<bool(const CatalogDuplicateGroup&)>& fn) const {
+    if (!env_ || !fn) return;
+    MDB_txn* txn = nullptr;
+    if (mdb_txn_begin(env_, nullptr, MDB_RDONLY, &txn) != MDB_SUCCESS) return;
+    MDB_cursor* cur = nullptr;
+    if (mdb_cursor_open(txn, dbis_.dup_groups, &cur) == MDB_SUCCESS) {
+        MDB_val k{}, v{};
+        int rc = mdb_cursor_get(cur, &k, &v, MDB_FIRST);
+        while (rc == MDB_SUCCESS) {
+            auto g = decode_dup_group(v);
+            if (g && !fn(*g)) break;
+            rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT);
+        }
+        mdb_cursor_close(cur);
+    }
+    mdb_txn_abort(txn);
 }
 
 std::optional<CatalogRecommendation> CatalogStore::get_recommendation(uint64_t group_id) const {

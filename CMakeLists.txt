@@ -81,6 +81,10 @@ target_link_libraries(duplicate_detector_core PUBLIC
     filededup_hashing
     Threads::Threads
 )
+if(HAVE_CATALOG_STORE)
+    target_link_libraries(duplicate_detector_core PUBLIC catalog_store)
+    target_compile_definitions(duplicate_detector_core PUBLIC FILEDEDUP_HAVE_CATALOG_STORE=1)
+endif()
 
 add_executable(duplicate_detector tools/duplicate_detector.cpp)
 target_link_libraries(duplicate_detector PRIVATE duplicate_detector_core)

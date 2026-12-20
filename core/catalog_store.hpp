@@ -267,6 +267,7 @@ public:
         bool put_fingerprints(const CatalogFingerprints& fp, std::string* error_out = nullptr);
 
         uint64_t put_duplicate_group(const CatalogDuplicateGroup& group, std::string* error_out = nullptr);
+        bool clear_duplicate_groups(std::string* error_out = nullptr);
         bool put_recommendation(const CatalogRecommendation& rec, std::string* error_out = nullptr);
         uint64_t append_operation(const CatalogOperation& op, std::string* error_out = nullptr);
         bool update_operation_status(uint64_t op_id, CatalogOperationStatus status,
@@ -335,6 +336,11 @@ public:
     std::optional<CatalogFingerprints> get_fingerprints(uint64_t file_id) const;
 
     std::optional<CatalogDuplicateGroup> get_duplicate_group(uint64_t group_id) const;
+    void for_each_file(const std::function<bool(const CatalogFileRecord&)>& fn) const;
+    void for_each_size_bucket(
+        uint64_t min_count,
+        const std::function<bool(uint64_t size_bytes, const std::vector<uint64_t>& file_ids)>& fn) const;
+    void for_each_duplicate_group(const std::function<bool(const CatalogDuplicateGroup&)>& fn) const;
     std::optional<CatalogRecommendation> get_recommendation(uint64_t group_id) const;
     std::optional<CatalogOperation> get_operation(uint64_t op_id) const;
     // Durable intents are the only operations automatically reconciled on restart.
