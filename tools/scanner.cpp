@@ -8,14 +8,15 @@
 #endif
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
-#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <fcntl.h>
@@ -29,6 +30,11 @@ namespace fs = std::filesystem;
 
 namespace {
 
+enum class StorageMode {
+    Lmdb,
+    Json,
+};
+
 struct FileStatInfo {
     uint64_t size_bytes = 0;
     uint32_t permissions = 0;
@@ -40,6 +46,8 @@ struct FileStatInfo {
     std::time_t created_time_sec = 0;
     bool has_modified_time = false;
     std::time_t modified_time_sec = 0;
+    int64_t mtime_ns = 0;
+    int64_t ctime_ns = 0;
 };
 
 struct ScannedEntry {
@@ -52,11 +60,27 @@ struct ScannedEntry {
     std::string hash_error;
 };
 
+int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
 std::string ext_of(const std::string& name) {
     auto pos = name.find_last_of('.');
     if (pos == std::string::npos || pos == 0) return "";
     return name.substr(pos);
 }
+
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+filededup::FileCategory to_catalog_category(std::string_view cat) {
+    if (cat == "image") return filededup::FileCategory::Image;
+    if (cat == "video") return filededup::FileCategory::Video;
+    if (cat == "audio") return filededup::FileCategory::Audio;
+    if (cat == "document") return filededup::FileCategory::Document;
+    return filededup::FileCategory::Other;
+}
+#endif
 
 bool read_file_stat(const fs::path& path,
                     bool follow_symlinks,
@@ -78,10 +102,17 @@ bool read_file_stat(const fs::path& path,
         if ((stx.stx_mask & STATX_BTIME) && stx.stx_btime.tv_sec > 0) {
             out.has_created_time = true;
             out.created_time_sec = static_cast<std::time_t>(stx.stx_btime.tv_sec);
+            out.ctime_ns = static_cast<int64_t>(stx.stx_btime.tv_sec) * 1000000000LL +
+                           static_cast<int64_t>(stx.stx_btime.tv_nsec);
+        } else if (stx.stx_mask & STATX_CTIME) {
+            out.ctime_ns = static_cast<int64_t>(stx.stx_ctime.tv_sec) * 1000000000LL +
+                           static_cast<int64_t>(stx.stx_ctime.tv_nsec);
         }
         if (stx.stx_mask & STATX_MTIME) {
             out.has_modified_time = true;
             out.modified_time_sec = static_cast<std::time_t>(stx.stx_mtime.tv_sec);
+            out.mtime_ns = static_cast<int64_t>(stx.stx_mtime.tv_sec) * 1000000000LL +
+                           static_cast<int64_t>(stx.stx_mtime.tv_nsec);
         }
         return true;
     }
@@ -105,7 +136,25 @@ bool read_file_stat(const fs::path& path,
     out.has_created_time = false;
     out.has_modified_time = true;
     out.modified_time_sec = st.st_mtime;
+    out.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+                   static_cast<int64_t>(st.st_mtim.tv_nsec);
+    out.ctime_ns = static_cast<int64_t>(st.st_ctim.tv_sec) * 1000000000LL +
+                   static_cast<int64_t>(st.st_ctim.tv_nsec);
     return true;
+}
+
+bool parse_positive_size(const std::string& val, std::size_t& out) {
+    try {
+        std::size_t idx = 0;
+        const long long parsed = std::stoll(val, &idx);
+        if (idx != val.size() || parsed < 1) {
+            return false;
+        }
+        out = static_cast<std::size_t>(parsed);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 void print_usage() {
@@ -114,8 +163,11 @@ void print_usage() {
         << "       filededup catalog init [--db filededup.lmdb]\n"
         << "\n"
         << "Options:\n"
+        << "  --storage <lmdb|json>    Storage backend (default: lmdb)\n"
+        << "  --db <path>              Existing LMDB catalog path (default: filededup.lmdb)\n"
+        << "  --batch-size <N>         LMDB write batch size (default: 1000)\n"
         << "  --config <path>          Load scanner settings from JSON config file\n"
-        << "  --output <path>          Output inventory manifest (default: file_inventory.json)\n"
+        << "  --output <path>          Output inventory manifest for JSON mode (default: file_inventory.json)\n"
         << "  --exclude <pattern>      Exclude files/directories matching glob (repeatable)\n"
         << "  --include <pattern>      Include only files matching glob (repeatable)\n"
         << "  --follow-symlinks        Follow symbolic links during traversal\n"
@@ -195,11 +247,45 @@ int main(int argc, char** argv) {
         }
     }
 
+    StorageMode storage = StorageMode::Lmdb;
+    std::string db_path = "filededup.lmdb";
+    std::size_t batch_size = 1000;
     std::vector<std::string> cli_roots;
+
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--config") {
             ++i;  // already parsed
+        } else if (arg == "--storage") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --storage\n";
+                return 2;
+            }
+            const std::string val = argv[++i];
+            if (val == "lmdb") {
+                storage = StorageMode::Lmdb;
+            } else if (val == "json") {
+                storage = StorageMode::Json;
+            } else {
+                std::cerr << "Invalid --storage value: " << val << " (expected lmdb|json)\n";
+                return 2;
+            }
+        } else if (arg == "--db") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --db\n";
+                return 2;
+            }
+            db_path = argv[++i];
+        } else if (arg == "--batch-size") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --batch-size\n";
+                return 2;
+            }
+            const std::string val = argv[++i];
+            if (!parse_positive_size(val, batch_size)) {
+                std::cerr << "Invalid --batch-size value: " << val << " (must be an integer >= 1)\n";
+                return 2;
+            }
         } else if (arg == "--output") {
             if (i + 1 >= argc) {
                 std::cerr << "Missing value for --output\n";
@@ -228,14 +314,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             const std::string val = argv[++i];
-            try {
-                std::size_t idx = 0;
-                const long long parsed = std::stoll(val, &idx);
-                if (idx != val.size() || parsed < 1) {
-                    throw std::invalid_argument("threads must be >= 1");
-                }
-                config.threads = static_cast<std::size_t>(parsed);
-            } catch (const std::exception&) {
+            if (!parse_positive_size(val, config.threads)) {
                 std::cerr << "Invalid --threads value: " << val << " (must be an integer >= 1)\n";
                 return 2;
             }
@@ -292,7 +371,29 @@ int main(int argc, char** argv) {
         }
     }
 
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+    filededup::CatalogStore store;
+#endif
+    if (storage == StorageMode::Lmdb) {
+#ifndef FILEDEDUP_HAVE_CATALOG_STORE
+        std::cerr << "LMDB catalog support is unavailable: rebuild with LMDB installed, "
+                  << "or pass --storage json.\n";
+        return 2;
+#else
+        filededup::CatalogConfig cat_cfg;
+        cat_cfg.open_mode = filededup::CatalogOpenMode::OpenExisting;
+        std::string open_err;
+        if (!store.open(db_path, cat_cfg, &open_err)) {
+            logger.error("scanner", "Cannot open LMDB catalog '" + db_path + "': " + open_err +
+                                    ". Initialize it explicitly with: filededup catalog init --db " +
+                                    db_path);
+            return 1;
+        }
+#endif
+    }
+
     logger.info("scanner", "Starting scan workflow_id=" + config.workflow_id +
+                           " storage=" + (storage == StorageMode::Lmdb ? "lmdb" : "json") +
                            " roots=" + std::to_string(config.roots.size()) +
                            " hash=" + (config.compute_hash ? "true" : "false") +
                            " threads=" + std::to_string(config.threads));
@@ -419,6 +520,252 @@ int main(int argc, char** argv) {
         }
     }
 
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+    if (storage == StorageMode::Lmdb) {
+        std::size_t added = 0;
+        std::size_t updated = 0;
+        std::size_t moved = 0;
+        std::size_t unchanged = 0;
+        std::unordered_set<uint64_t> claimed_moved_ids;
+
+        struct PendingWrite {
+            filededup::CatalogFileRecord record;
+            bool needs_hash = false;
+            std::string hash_error;
+        };
+        std::vector<PendingWrite> to_write;
+        std::vector<std::size_t> hash_indices;
+        to_write.reserve(entries.size());
+
+        for (const auto& entry : entries) {
+            const std::string path_str = entry.abs_path.string();
+            const auto cat = to_catalog_category(filededup::classify_extension(entry.extension));
+            const auto& st = entry.stat_info;
+            const bool has_dev_ino = st.has_device_id && st.has_inode;
+
+            auto existing = store.find_file_by_path(path_str);
+            if (existing.has_value()) {
+                const bool dev_ino_match =
+                    (!has_dev_ino && !existing->has_dev_inode) ||
+                    (has_dev_ino && existing->has_dev_inode &&
+                     existing->device_id == st.device_id &&
+                     existing->inode == st.inode);
+                const bool unchanged_file =
+                    dev_ino_match &&
+                    existing->size_bytes == st.size_bytes &&
+                    existing->mtime_ns == st.mtime_ns;
+
+                if (unchanged_file) {
+                    if (config.compute_hash && !existing->has_full_sha256) {
+                        PendingWrite pw;
+                        pw.record = *existing;
+                        pw.record.permissions = st.permissions;
+                        pw.record.category = cat;
+                        pw.record.scan_status = filededup::ScanStatus::Active;
+                        pw.needs_hash = true;
+                        hash_indices.push_back(to_write.size());
+                        to_write.push_back(std::move(pw));
+                        ++updated;
+                    } else {
+                        ++unchanged;
+                    }
+                    continue;
+                }
+
+                // Modified file at same path: keep file_id, reset metadata & cached hashes.
+                filededup::CatalogFileRecord rec;
+                rec.file_id = existing->file_id;
+                rec.path = path_str;
+                rec.size_bytes = st.size_bytes;
+                rec.has_dev_inode = has_dev_ino;
+                rec.device_id = st.device_id;
+                rec.inode = st.inode;
+                rec.mtime_ns = st.mtime_ns;
+                rec.ctime_ns = st.ctime_ns;
+                rec.permissions = st.permissions;
+                rec.category = cat;
+                rec.scan_status = filededup::ScanStatus::Active;
+                rec.metadata_state = filededup::MetadataState::Pending;
+                rec.hash_state = filededup::HashState::Pending;
+                PendingWrite pw;
+                pw.record = std::move(rec);
+                if (config.compute_hash) {
+                    pw.needs_hash = true;
+                    hash_indices.push_back(to_write.size());
+                }
+                to_write.push_back(std::move(pw));
+                ++updated;
+                continue;
+            }
+
+            // Not found by path: check if moved/renamed via (device_id, inode).
+            std::optional<filededup::CatalogFileRecord> moved_match;
+            if (has_dev_ino) {
+                const auto candidates = store.find_files_by_dev_inode(st.device_id, st.inode);
+                for (uint64_t cid : candidates) {
+                    if (claimed_moved_ids.count(cid) != 0) continue;
+                    auto cand = store.get_file_by_id(cid);
+                    if (!cand.has_value()) continue;
+                    if (cand->size_bytes != st.size_bytes || cand->mtime_ns != st.mtime_ns) continue;
+                    std::error_code ex_ec;
+                    if (!fs::exists(cand->path, ex_ec)) {
+                        moved_match = std::move(*cand);
+                        claimed_moved_ids.insert(cid);
+                        break;
+                    }
+                }
+            }
+
+            if (moved_match.has_value()) {
+                filededup::CatalogFileRecord rec = *moved_match;
+                rec.path = path_str;
+                rec.permissions = st.permissions;
+                rec.category = cat;
+                rec.scan_status = filededup::ScanStatus::Active;
+                PendingWrite pw;
+                pw.record = std::move(rec);
+                if (config.compute_hash && !pw.record.has_full_sha256) {
+                    pw.needs_hash = true;
+                    hash_indices.push_back(to_write.size());
+                }
+                to_write.push_back(std::move(pw));
+                ++moved;
+                continue;
+            }
+
+            // New file.
+            filededup::CatalogFileRecord rec;
+            rec.file_id = 0;
+            rec.path = path_str;
+            rec.size_bytes = st.size_bytes;
+            rec.has_dev_inode = has_dev_ino;
+            rec.device_id = st.device_id;
+            rec.inode = st.inode;
+            rec.mtime_ns = st.mtime_ns;
+            rec.ctime_ns = st.ctime_ns;
+            rec.permissions = st.permissions;
+            rec.category = cat;
+            rec.scan_status = filededup::ScanStatus::Active;
+            rec.metadata_state = filededup::MetadataState::Pending;
+            rec.hash_state = filededup::HashState::Pending;
+            PendingWrite pw;
+            pw.record = std::move(rec);
+            if (config.compute_hash) {
+                pw.needs_hash = true;
+                hash_indices.push_back(to_write.size());
+            }
+            to_write.push_back(std::move(pw));
+            ++added;
+        }
+
+        if (!hash_indices.empty()) {
+            logger.info("scanner", "Computing SHA-256 hashes for " +
+                                   std::to_string(hash_indices.size()) + " file(s) using " +
+                                   std::to_string(config.threads) + " thread(s)");
+            filededup::parallel_for(hash_indices.size(), config.threads, [&](std::size_t k) {
+                PendingWrite& pw = to_write[hash_indices[k]];
+                std::string hash_err;
+                auto hex = filededup::sha256_file_full(pw.record.path, &hash_err);
+                if (hex.has_value()) {
+                    auto raw = filededup::sha256_hex_to_raw(*hex);
+                    if (raw.has_value()) {
+                        pw.record.has_full_sha256 = true;
+                        pw.record.full_sha256 = *raw;
+                        pw.record.hash_state = filededup::HashState::Full;
+                    } else {
+                        pw.hash_error = "Invalid SHA-256 digest returned";
+                        pw.record.hash_state = filededup::HashState::Error;
+                    }
+                } else {
+                    pw.hash_error = hash_err.empty() ? "SHA-256 computation failed" : hash_err;
+                    pw.record.hash_state = filededup::HashState::Error;
+                }
+            });
+        }
+
+        std::vector<filededup::CatalogErrorRecord> cat_errors;
+        cat_errors.reserve(errors.size());
+        const int64_t ts_ns = now_ns();
+        for (const auto& e : errors) {
+            filededup::CatalogErrorRecord err_rec;
+            err_rec.created_at_ns = ts_ns;
+            err_rec.tool = "file_scanner";
+            err_rec.stage = e.value("stage", "scan");
+            err_rec.path = e.value("path", "");
+            err_rec.message = e.value("message", "");
+            cat_errors.push_back(std::move(err_rec));
+        }
+
+        std::string txn_err;
+        for (std::size_t offset = 0; offset < to_write.size(); offset += batch_size) {
+            const std::size_t end_idx = std::min(offset + batch_size, to_write.size());
+            const bool ok = store.with_write_txn([&](filededup::CatalogStore::WriteBatch& batch) {
+                for (std::size_t idx = offset; idx < end_idx; ++idx) {
+                    const uint64_t assigned_id = batch.upsert_file(to_write[idx].record, &txn_err);
+                    if (assigned_id == 0) {
+                        return false;
+                    }
+                    if (!to_write[idx].hash_error.empty()) {
+                        filededup::CatalogErrorRecord err_rec;
+                        err_rec.file_id = assigned_id;
+                        err_rec.created_at_ns = ts_ns;
+                        err_rec.tool = "file_scanner";
+                        err_rec.stage = "hash";
+                        err_rec.path = to_write[idx].record.path;
+                        err_rec.message = to_write[idx].hash_error;
+                        if (batch.append_error(err_rec, &txn_err) == 0) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }, &txn_err);
+            if (!ok) {
+                logger.error("scanner", "LMDB write failed: " + txn_err);
+                return 1;
+            }
+        }
+
+        std::size_t hash_errors = 0;
+        for (const auto& pw : to_write) {
+            if (!pw.hash_error.empty()) ++hash_errors;
+        }
+        const std::size_t total_errors = cat_errors.size() + hash_errors;
+
+        const bool meta_ok = store.with_write_txn([&](filededup::CatalogStore::WriteBatch& batch) {
+            for (const auto& err_rec : cat_errors) {
+                if (batch.append_error(err_rec, &txn_err) == 0) {
+                    return false;
+                }
+            }
+            if (!batch.set_meta_string("last_scan_workflow_id", config.workflow_id, &txn_err)) {
+                return false;
+            }
+            if (!batch.set_meta_string("last_scan_at", filededup::utc_now_iso8601(), &txn_err)) {
+                return false;
+            }
+            return true;
+        }, &txn_err);
+        if (!meta_ok) {
+            logger.error("scanner", "LMDB metadata/error write failed: " + txn_err);
+            return 1;
+        }
+
+        logger.info("scanner", "LMDB scan complete db=" + db_path +
+                               " added=" + std::to_string(added) +
+                               " updated=" + std::to_string(updated) +
+                               " moved=" + std::to_string(moved) +
+                               " unchanged=" + std::to_string(unchanged) +
+                               " errors=" + std::to_string(total_errors));
+        std::cout << "Scanned " << entries.size() << " files -> " << db_path
+                  << " (added=" << added << ", updated=" << updated
+                  << ", moved=" << moved << ", unchanged=" << unchanged
+                  << ", errors=" << total_errors << ")\n";
+        return 0;
+    }
+#endif
+
+    // JSON mode (--storage json)
     if (config.compute_hash && !entries.empty()) {
         logger.info("scanner", "Computing SHA-256 hashes for " +
                                std::to_string(entries.size()) + " files using " +

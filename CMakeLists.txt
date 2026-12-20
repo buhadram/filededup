@@ -94,22 +94,16 @@ target_include_directories(file_renamer PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_executable(reporter tools/reporter.cpp)
 target_include_directories(reporter PRIVATE ${CMAKE_SOURCE_DIR}/include)
 
-if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/cpp_exiftool/src/ExifTool.cpp")
-    add_executable(metadata_extractor tools/metadata_extractor.cpp)
-    target_include_directories(metadata_extractor PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_executable(metadata_extractor tools/metadata_extractor.cpp)
+target_link_libraries(metadata_extractor PRIVATE filededup_foundation filededup_hashing)
+if(HAVE_CATALOG_STORE)
+    target_link_libraries(metadata_extractor PRIVATE catalog_store)
+    target_compile_definitions(metadata_extractor PRIVATE FILEDEDUP_HAVE_CATALOG_STORE=1)
 
-    add_library(cpp_exiftool STATIC
-        third_party/cpp_exiftool/src/ExifTool.cpp
-        third_party/cpp_exiftool/src/ExifToolPipe.cpp
-        third_party/cpp_exiftool/src/TagInfo.cpp
-    )
-    target_include_directories(cpp_exiftool PUBLIC third_party/cpp_exiftool/inc)
-    target_link_libraries(metadata_extractor PRIVATE cpp_exiftool)
-    set(HAVE_METADATA_EXTRACTOR TRUE)
-else()
-    message(STATUS "third_party/cpp_exiftool not found; skipping metadata_extractor target")
-    set(HAVE_METADATA_EXTRACTOR FALSE)
+    add_executable(json_to_db tools/json_to_db.cpp)
+    target_link_libraries(json_to_db PRIVATE catalog_store filededup_foundation)
 endif()
+set(HAVE_METADATA_EXTRACTOR TRUE)
 
 if(BUILD_TESTING)
     find_package(GTest QUIET)
@@ -149,7 +143,12 @@ if(BUILD_TESTING)
     gtest_discover_tests(test_duplicates)
 
     if(HAVE_CATALOG_STORE)
-        target_compile_definitions(filededup_tests PRIVATE FILEDEDUP_HAVE_CATALOG_STORE=1)
+        target_link_libraries(filededup_tests PRIVATE catalog_store)
+        target_compile_definitions(filededup_tests PRIVATE
+            FILEDEDUP_HAVE_CATALOG_STORE=1
+            JSON_TO_DB_EXECUTABLE="$<TARGET_FILE:json_to_db>"
+        )
+        add_dependencies(filededup_tests json_to_db)
         add_executable(test_catalog_store tests/test_catalog_store.cpp)
         target_link_libraries(test_catalog_store PRIVATE catalog_store GTest::gtest_main)
         gtest_discover_tests(test_catalog_store)

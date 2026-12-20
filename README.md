@@ -2,7 +2,7 @@
 
 Modular C++20 CLI tools for scanning, extracting metadata, detecting exact/similar duplicates, scoring, organizing, renaming, and reporting.
 
-> **Storage migration status:** **Phase M0 is complete.** The LMDB-backed `catalog_store` now provides explicit creation, safe open-existing behavior, indexed CRUD, map growth, multi-process writer support, integrity checks, snapshots, and durable recovery-journal primitives. The normal CLI tools still communicate via JSON manifests (v1.0); **M1** migrates the scanner and metadata extractor (see `plan/Intelligent_File_Deduplication_Development_Plan.md`, Section 13).
+> **Storage migration status:** **Phases M0 and M1 are complete.** `filededup` (scanner) and `metadata_extractor` now default to `--storage lmdb` (`--db filededup.lmdb`, opening existing catalogs only) with `--storage json` retained for legacy manifests, plus `json_to_db` for migrating existing JSON files into LMDB. **M2** migrates `duplicate_detector` (see `plan/Intelligent_File_Deduplication_Development_Plan.md`, Section 13).
 
 ## Prerequisites & Setup
 
@@ -82,12 +82,16 @@ mdb_copy -c filededup.lmdb filededup_backup.lmdb
 ### 1. File Scanner (`build/filededup`)
 
 ```bash
+./build/filededup catalog init [--db filededup.lmdb]
 ./build/filededup [roots...] [options]
 ```
 
 - `roots...` — directories to scan (default: current directory, or `roots` from `--config`)
+- `--storage <lmdb|json>` — storage backend (default: `lmdb`; opens existing catalog only)
+- `--db <path>` — existing LMDB catalog path (default: `filededup.lmdb`)
+- `--batch-size <N>` — LMDB write batch size (default: `1000`)
 - `--config <path>` — load scanner settings from JSON (e.g. `config/settings.json`)
-- `--output <path>` — output inventory path (default: `file_inventory.json`)
+- `--output <path>` — output inventory path for `--storage json` (default: `file_inventory.json`)
 - `--exclude <pattern>` — exclude files/directories matching glob (repeatable)
 - `--include <pattern>` — include only files matching glob (repeatable)
 - `--follow-symlinks` — follow symbolic links (default: skip)
@@ -97,14 +101,31 @@ mdb_copy -c filededup.lmdb filededup_backup.lmdb
 - `--log-level <debug|info|warn|error>` — log verbosity (default: `info`)
 - `--log-file <path>` — append structured logs to file
 
+In LMDB mode, scans perform incremental `(device_id, inode, size_bytes, mtime_ns)` diffing to skip unchanged files, reset modified files to `pending`, and update moved/renamed paths while preserving `file_id`.
+
 ### 2. Metadata Extractor (`build/metadata_extractor`)
 
 ```bash
-./build/metadata_extractor [--input file_inventory.json] [--output file_metadata.json]
+./build/metadata_extractor [options]
 ```
 
-- `--input` — input inventory (default: `file_inventory.json`)
-- `--output, --out` — output metadata path (default: `file_metadata.json`)
+- `--storage <lmdb|json>` — storage backend (default: `lmdb`; opens existing catalog only)
+- `--db <path>` — existing LMDB catalog path (default: `filededup.lmdb`)
+- `--input <path>` — input inventory for `--storage json` (default: `file_inventory.json`)
+- `--output, --out <path>` — output metadata path for `--storage json` (default: `file_metadata.json`)
+- `--batch-size <N>` — files per chunked ExifTool/extraction batch (default: `500`)
+- `--threads <N>` — worker threads for hashing and `ffprobe` (default: `1`)
+- `--max-batches <N>` — stop after N batches for resumable runs (`0` = unlimited)
+- `--store-raw-metadata` — store raw ExifTool/`ffprobe` JSON in LMDB `metadata_raw` (off by default)
+- `--log-level <debug|info|warn|error>` / `--log-file <path>`
+
+Full SHA-256 hashing is mandatory for every completed metadata record (there is no `--no-hash` flag); hash failures are recorded explicitly as errors and never marked `done`.
+
+### JSON-to-LMDB Import Utility (`build/json_to_db`)
+
+```bash
+./build/json_to_db --db filededup.lmdb [--inventory file_inventory.json] [--metadata file_metadata.json] [--create] [--store-raw-metadata] [--batch-size N]
+```
 
 ### 3. Duplicate Detector (`build/duplicate_detector`)
 

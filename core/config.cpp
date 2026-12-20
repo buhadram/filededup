@@ -2,6 +2,8 @@
 
 #include "json.hpp"
 
+#include <array>
+#include <cctype>
 #include <fstream>
 #include <sstream>
 
@@ -171,6 +173,40 @@ bool matches_any_pattern(const std::vector<std::string>& patterns,
         }
     }
     return false;
+}
+
+std::string_view classify_extension(std::string_view ext) {
+    std::string lower;
+    lower.reserve(ext.size());
+    for (char ch : ext) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    static constexpr std::array<std::string_view, 20> kImages = {
+        ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp",
+        ".heic", ".heif", ".raw", ".cr2", ".cr3", ".nef", ".arw", ".dng",
+        ".orf", ".rw2", ".pgm", ".ppm"
+    };
+    static constexpr std::array<std::string_view, 13> kVideos = {
+        ".mp4", ".mov", ".mkv", ".avi", ".wmv", ".flv", ".webm", ".m4v",
+        ".mpg", ".mpeg", ".3gp", ".mts", ".m2ts"
+    };
+    static constexpr std::array<std::string_view, 10> kAudio = {
+        ".mp3", ".flac", ".wav", ".aac", ".m4a", ".ogg", ".opus", ".wma",
+        ".aiff", ".alac"
+    };
+    static constexpr std::array<std::string_view, 14> kDocuments = {
+        ".pdf", ".doc", ".docx", ".odt", ".rtf", ".txt", ".md", ".csv",
+        ".xls", ".xlsx", ".ods", ".ppt", ".pptx", ".odp"
+    };
+    for (auto e : kImages) if (lower == e) return "image";
+    for (auto e : kVideos) if (lower == e) return "video";
+    for (auto e : kAudio) if (lower == e) return "audio";
+    for (auto e : kDocuments) if (lower == e) return "document";
+    return "other";
+}
+
+std::string_view classify_path_category(const std::filesystem::path& path) {
+    return classify_extension(path.extension().string());
 }
 
 }  // namespace filededup

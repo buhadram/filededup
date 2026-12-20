@@ -37,4 +37,9 @@ bool matches_any_pattern(const std::vector<std::string>& patterns,
                          std::string_view filename,
                          std::string_view relative_path);
 
+// Case-insensitive extension classification returning "image", "video", "audio",
+// "document", or "other".
+std::string_view classify_extension(std::string_view ext);
+std::string_view classify_path_category(const std::filesystem::path& path);
+
 }  // namespace filededup

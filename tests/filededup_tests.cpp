@@ -3,6 +3,9 @@
 #include "json.hpp"
 #include "json_interface.hpp"
 #include "logger.hpp"
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+#include "catalog_store.hpp"
+#endif
 
 #include <chrono>
 #include <cstdlib>
@@ -43,7 +46,7 @@ protected:
 
     int run_scanner(const fs::path& root, const fs::path& output) const {
         const std::string command = shell_quote(FILEDEDUP_EXECUTABLE) + " " +
-            shell_quote(root.string()) + " --output " + shell_quote(output.string());
+            shell_quote(root.string()) + " --storage json --output " + shell_quote(output.string());
         return std::system(command.c_str());
     }
 
@@ -179,6 +182,7 @@ TEST_F(FileDedupCliTest, ExtractsImageAndVideoMetadata) {
 
     const std::string command = "env PATH=" + shell_quote(mock_bin.string()) +
         ":\"$PATH\" " + shell_quote(METADATA_EXTRACTOR_EXECUTABLE) +
+        " --storage json" +
         " --input " + shell_quote(inventory.string()) +
         " --output " + shell_quote(output.string());
     ASSERT_EQ(std::system(command.c_str()), 0);
@@ -191,9 +195,15 @@ TEST_F(FileDedupCliTest, ExtractsImageAndVideoMetadata) {
     const auto& image = metadata.at("files")[0];
     EXPECT_EQ(image.at("category"), "image");
     EXPECT_TRUE(image.at("exif").is_object() || image.at("exif").is_null());
+    EXPECT_EQ(image.at("metadata_status"), "done");
+    ASSERT_TRUE(image.at("sha256").is_string());
+    EXPECT_EQ(image.at("sha256").get<std::string>().size(), 64u);
 
     const auto& video = metadata.at("files")[1];
     EXPECT_EQ(video.at("category"), "video");
+    EXPECT_EQ(video.at("metadata_status"), "done");
+    ASSERT_TRUE(video.at("sha256").is_string());
+    EXPECT_EQ(video.at("sha256").get<std::string>().size(), 64u);
     EXPECT_EQ(video.at("metadata").at("duration_seconds"), "12.5");
     EXPECT_EQ(video.at("metadata").at("width"), 1920);
     EXPECT_EQ(video.at("metadata").at("height"), 1080);
@@ -365,6 +375,7 @@ TEST_F(FileDedupCliTest, ScannerEmitsValidatedInventoryWithMetadataExcludeInclud
     const fs::path log_file = temp_dir / "scan.log";
     const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
         " " + shell_quote(root.string()) +
+        " --storage json" +
         " --config " + shell_quote(cfg.string()) +
         " --output " + shell_quote(output.string()) +
         " --hash --threads 2" +
@@ -397,5 +408,266 @@ TEST_F(FileDedupCliTest, ScannerEmitsValidatedInventoryWithMetadataExcludeInclud
     EXPECT_NE(log_text.find("workflow_id=wf-phase1"), std::string::npos);
     EXPECT_NE(log_text.find("Scanned 1 files"), std::string::npos);
 }
+
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+TEST_F(FileDedupCliTest, DefaultLmdbModeFailsClearlyWhenCatalogMissingWithoutCreatingIt) {
+    const fs::path root = temp_dir / "src";
+    fs::create_directories(root);
+    std::ofstream(root / "hello.txt") << "hello";
+    const fs::path missing_db = temp_dir / "missing.lmdb";
+
+    const std::string scan_cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " " + shell_quote(root.string()) +
+        " --db " + shell_quote(missing_db.string()) +
+        " >/dev/null 2>&1";
+    EXPECT_NE(std::system(scan_cmd.c_str()), 0);
+    EXPECT_FALSE(fs::exists(missing_db));
+
+    const std::string meta_cmd = shell_quote(METADATA_EXTRACTOR_EXECUTABLE) +
+        " --db " + shell_quote(missing_db.string()) +
+        " >/dev/null 2>&1";
+    EXPECT_NE(std::system(meta_cmd.c_str()), 0);
+    EXPECT_FALSE(fs::exists(missing_db));
+}
+
+TEST_F(FileDedupCliTest, LmdbScannerIncrementalDiffHandlesUnchangedModifiedAndMovedFiles) {
+    const fs::path root = temp_dir / "archive";
+    const fs::path db = temp_dir / "catalog.lmdb";
+    fs::create_directories(root);
+
+    const fs::path f_same = root / "same.txt";
+    const fs::path f_mod = root / "mod.txt";
+    const fs::path f_orig = root / "orig.txt";
+    const fs::path f_moved = root / "moved.txt";
+    {
+        std::ofstream(f_same, std::ios::binary) << "abc";
+        std::ofstream(f_mod, std::ios::binary) << "v1";
+        std::ofstream(f_orig, std::ios::binary) << "move-me";
+    }
+
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog init --db " +
+                           shell_quote(db.string())).c_str()), 0);
+
+    // Initial scan (default LMDB mode, with --hash).
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
+                           shell_quote(root.string()) + " --db " +
+                           shell_quote(db.string()) + " --hash").c_str()), 0);
+
+    uint64_t same_id = 0, mod_id = 0, orig_id = 0;
+    {
+        filededup::CatalogStore store;
+        ASSERT_TRUE(store.open(db));
+        EXPECT_EQ(store.count_files(), 3u);
+        auto r_same = store.find_file_by_path(f_same.string());
+        auto r_mod = store.find_file_by_path(f_mod.string());
+        auto r_orig = store.find_file_by_path(f_orig.string());
+        ASSERT_TRUE(r_same.has_value());
+        ASSERT_TRUE(r_mod.has_value());
+        ASSERT_TRUE(r_orig.has_value());
+        same_id = r_same->file_id;
+        mod_id = r_mod->file_id;
+        orig_id = r_orig->file_id;
+        EXPECT_TRUE(r_same->has_full_sha256);
+        EXPECT_EQ(filededup::sha256_raw_to_hex(r_same->full_sha256),
+                  "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        // Mark same & orig as metadata Done so we can verify incremental scan preserves them.
+        ASSERT_TRUE(store.set_meta_state(same_id, filededup::MetadataState::Done));
+        ASSERT_TRUE(store.set_meta_state(mod_id, filededup::MetadataState::Done));
+        ASSERT_TRUE(store.set_meta_state(orig_id, filededup::MetadataState::Done));
+    }
+
+    // Modify mod.txt (size changes) and rename orig.txt -> moved.txt.
+    std::ofstream(f_mod, std::ios::binary) << "v2-modified";
+    fs::rename(f_orig, f_moved);
+
+    // Second scan without --hash: unchanged & moved stay Done; modified resets to Pending & clears hash.
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
+                           shell_quote(root.string()) + " --db " +
+                           shell_quote(db.string())).c_str()), 0);
+
+    {
+        filededup::CatalogStore store;
+        ASSERT_TRUE(store.open(db));
+        EXPECT_EQ(store.count_files(), 3u);
+
+        auto r_same = store.find_file_by_path(f_same.string());
+        ASSERT_TRUE(r_same.has_value());
+        EXPECT_EQ(r_same->file_id, same_id);
+        EXPECT_EQ(r_same->metadata_state, filededup::MetadataState::Done);
+        EXPECT_TRUE(r_same->has_full_sha256);
+
+        auto r_mod = store.find_file_by_path(f_mod.string());
+        ASSERT_TRUE(r_mod.has_value());
+        EXPECT_EQ(r_mod->file_id, mod_id);
+        EXPECT_EQ(r_mod->metadata_state, filededup::MetadataState::Pending);
+        EXPECT_FALSE(r_mod->has_full_sha256);
+
+        EXPECT_FALSE(store.find_file_by_path(f_orig.string()).has_value());
+        auto r_moved = store.find_file_by_path(f_moved.string());
+        ASSERT_TRUE(r_moved.has_value());
+        EXPECT_EQ(r_moved->file_id, orig_id);
+        EXPECT_EQ(r_moved->metadata_state, filededup::MetadataState::Done);
+        EXPECT_TRUE(r_moved->has_full_sha256);
+
+        EXPECT_TRUE(store.check_integrity().ok);
+    }
+}
+
+TEST_F(FileDedupCliTest, LmdbMetadataExtractorResumesHashesDualLookupRawOptInAndErrorHandling) {
+    const fs::path root = temp_dir / "media_lmdb";
+    const fs::path db = temp_dir / "meta.lmdb";
+    const fs::path mock_bin = temp_dir / "mock-bin";
+    fs::create_directories(root);
+    fs::create_directories(mock_bin);
+
+    const fs::path dup1 = root / "dup1.JPG";
+    const fs::path dup2 = root / "dup2.JPG";
+    const fs::path vid = root / "clip.mp4";
+    const fs::path gone = root / "gone.txt";
+    std::ofstream(dup1, std::ios::binary) << "same-bytes";
+    std::ofstream(dup2, std::ios::binary) << "same-bytes";
+    std::ofstream(vid, std::ios::binary) << "video-bytes";
+    std::ofstream(gone, std::ios::binary) << "will-delete";
+
+    write_executable(mock_bin / "ffprobe",
+        "#!/bin/sh\n"
+        "printf '%s\\n' '{\"format\":{\"duration\":\"8.25\"},"
+        "\"streams\":[{\"codec_type\":\"video\",\"width\":1280,"
+        "\"height\":720,\"codec_name\":\"h264\","
+        "\"r_frame_rate\":\"30000/1001\"}]}'\n");
+
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog init --db " +
+                           shell_quote(db.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
+                           shell_quote(root.string()) + " --db " +
+                           shell_quote(db.string())).c_str()), 0);
+
+    // Delete one file before extraction to trigger an explicit hash error.
+    fs::remove(gone);
+
+    // Process only 1 batch of size 1 (resumable run).
+    const std::string step1 = "env PATH=" + shell_quote(mock_bin.string()) +
+        ":\"$PATH\" " + shell_quote(METADATA_EXTRACTOR_EXECUTABLE) +
+        " --db " + shell_quote(db.string()) +
+        " --batch-size 1 --max-batches 1 --store-raw-metadata";
+    ASSERT_EQ(std::system(step1.c_str()), 0);
+
+    {
+        filededup::CatalogStore store;
+        ASSERT_TRUE(store.open(db));
+        EXPECT_EQ(store.find_files_by_meta_state(filededup::MetadataState::Pending).size(), 3u);
+    }
+
+    // Resume and finish the remaining 3 pending files.
+    const std::string step2 = "env PATH=" + shell_quote(mock_bin.string()) +
+        ":\"$PATH\" " + shell_quote(METADATA_EXTRACTOR_EXECUTABLE) +
+        " --db " + shell_quote(db.string()) +
+        " --batch-size 2 --threads 2 --store-raw-metadata";
+    ASSERT_EQ(std::system(step2.c_str()), 0);
+
+    {
+        filededup::CatalogStore store;
+        ASSERT_TRUE(store.open(db));
+        EXPECT_TRUE(store.find_files_by_meta_state(filededup::MetadataState::Pending).empty());
+        EXPECT_EQ(store.find_files_by_meta_state(filededup::MetadataState::Done).size(), 3u);
+        EXPECT_EQ(store.find_files_by_meta_state(filededup::MetadataState::Error).size(), 1u);
+
+        // Dual lookup by path and content hash returns both duplicate file_ids.
+        auto r1 = store.find_file_by_path(dup1.string());
+        auto r2 = store.find_file_by_path(dup2.string());
+        ASSERT_TRUE(r1.has_value());
+        ASSERT_TRUE(r2.has_value());
+        EXPECT_TRUE(r1->has_full_sha256);
+        EXPECT_EQ(r1->full_sha256, r2->full_sha256);
+        const auto by_hash = store.find_files_by_sha256(r1->full_sha256);
+        EXPECT_EQ(by_hash.size(), 2u);
+
+        // Video metadata + opt-in raw ffprobe payload persisted.
+        auto rv = store.find_file_by_path(vid.string());
+        ASSERT_TRUE(rv.has_value());
+        auto mv = store.get_metadata(rv->file_id);
+        ASSERT_TRUE(mv.has_value());
+        EXPECT_EQ(mv->width, 1280);
+        EXPECT_EQ(mv->height, 720);
+        EXPECT_EQ(mv->video_codec, "h264");
+        EXPECT_NEAR(mv->duration_seconds, 8.25, 1e-6);
+        auto raw = store.get_raw_metadata(rv->file_id);
+        ASSERT_TRUE(raw.has_value());
+        EXPECT_FALSE(raw->ffprobe_blob.empty());
+
+        // Missing file recorded as explicit error, never marked Done.
+        auto rg = store.find_file_by_path(gone.string());
+        ASSERT_TRUE(rg.has_value());
+        EXPECT_EQ(rg->metadata_state, filededup::MetadataState::Error);
+        EXPECT_EQ(rg->hash_state, filededup::HashState::Error);
+        EXPECT_FALSE(rg->has_full_sha256);
+
+        const auto integrity = store.check_integrity();
+        EXPECT_TRUE(integrity.ok);
+        EXPECT_GE(integrity.error_count, 1u);
+    }
+}
+
+TEST_F(FileDedupCliTest, JsonToDbImportsInventoryAndMetadataIntoLmdb) {
+    const fs::path inv_path = temp_dir / "inv.json";
+    const fs::path meta_path = temp_dir / "meta.json";
+    const fs::path db = temp_dir / "imported.lmdb";
+    const std::string abc_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    {
+        std::ofstream(inv_path) << json{
+            {"schema_version", "1.0"},
+            {"files", json::array({
+                {{"file_id", "file_000001"}, {"path", "/archive/a.jpg"}, {"size_bytes", 3}},
+                {{"file_id", "file_000002"}, {"path", "/archive/b.jpg"}, {"size_bytes", 3}}
+            })}
+        }.dump(2);
+        std::ofstream(meta_path) << json{
+            {"schema_version", "1.0"},
+            {"files", json::array({
+                {
+                    {"file_id", "file_000001"},
+                    {"path", "/archive/a.jpg"},
+                    {"sha256", abc_sha},
+                    {"exif", {{"Make", "Canon"}}},
+                    {"metadata", {{"width", 4000}, {"height", 3000}, {"make", "Canon"}}}
+                },
+                {
+                    {"file_id", "file_000002"},
+                    {"path", "/archive/b.jpg"},
+                    {"sha256", abc_sha},
+                    {"metadata", {{"width", 4000}, {"height", 3000}}}
+                }
+            })}
+        }.dump(2);
+    }
+
+    const std::string cmd = shell_quote(JSON_TO_DB_EXECUTABLE) +
+        " --db " + shell_quote(db.string()) +
+        " --inventory " + shell_quote(inv_path.string()) +
+        " --metadata " + shell_quote(meta_path.string()) +
+        " --create --store-raw-metadata";
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    filededup::CatalogStore store;
+    ASSERT_TRUE(store.open(db));
+    EXPECT_EQ(store.count_files(), 2u);
+    auto raw_sha = filededup::sha256_hex_to_raw(abc_sha);
+    ASSERT_TRUE(raw_sha.has_value());
+    EXPECT_EQ(store.find_files_by_sha256(*raw_sha).size(), 2u);
+    auto ra = store.find_file_by_path("/archive/a.jpg");
+    ASSERT_TRUE(ra.has_value());
+    EXPECT_EQ(ra->metadata_state, filededup::MetadataState::Done);
+    auto ma = store.get_metadata(ra->file_id);
+    ASSERT_TRUE(ma.has_value());
+    EXPECT_EQ(ma->width, 4000);
+    EXPECT_EQ(ma->camera_make, "Canon");
+    auto rawa = store.get_raw_metadata(ra->file_id);
+    ASSERT_TRUE(rawa.has_value());
+    EXPECT_FALSE(rawa->exif_blob.empty());
+    EXPECT_TRUE(store.check_integrity().ok);
+}
+#endif
 
 }  // namespace
