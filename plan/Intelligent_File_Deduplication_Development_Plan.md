@@ -580,7 +580,7 @@ Linux, C++ with a future Qt6 interface, LMDB-based module communication by defau
 
 ### 13. High-Scale Storage Migration Plan (JSON Manifests → LMDB Catalog)
 
-> **Status:** M0–M3 complete; M4 is next. All 7 C++ tools (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`) and `tools/display_metadata.py` now default to `--storage lmdb` (`--db filededup.lmdb`, opening existing catalogs only) while retaining selectable `--storage json` workflows. `file_organizer` and `file_renamer` use durable intent journaling and startup reconciliation with conflict refusal. Only M4 (verification & benchmarks) remains.
+> **Status:** M0–M4 complete. The LMDB storage migration is complete: all 7 C++ tools (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`) and `tools/display_metadata.py` default to `--storage lmdb` (`--db filededup.lmdb`, opening existing catalogs only) with selectable `--storage json` workflows. Integrity checking (`filededup catalog check`), reproducible benchmarking (`benchmark_catalog`), CI (`.github/workflows/ci.yml`), and measured 10k/100k/1M results (`reports/m4_benchmark_report.md`) are in place.
 
 #### 13.1 Problem Statement & Current Bottlenecks
 
@@ -719,7 +719,7 @@ Keep existing JSON tests and CLI workflows working throughout migration until cu
 - [x] **M1 — Scanner & Metadata Extractor** (completed)
 - [x] **M2 — Duplicate Detector** (completed)
 - [x] **M3 — Evaluator, Organizer, Renamer, Reporter** (completed)
-- [ ] **M4 — Verification & Benchmarks** (next)
+- [x] **M4 — Verification & Benchmarks** (completed)
 
 | Phase | Scope | Key Deliverables | Exit Criteria |
 | --- | --- | --- | --- |
@@ -727,7 +727,7 @@ Keep existing JSON tests and CLI workflows working throughout migration until cu
 | **M1 — Scanner & Metadata Extractor (completed)** | Make LMDB the default for both tools and `--storage json` the selectable legacy mode. LMDB mode opens the existing catalog only (default `filededup.lmdb`); a separate explicit init command creates it. Compute/reuse full SHA-256 for every successfully completed metadata record (mandatory, no skip flag); index `by_path` + `by_sha256`. Implement incremental `(device_id, inode, size_bytes, mtime_ns)` diffing, chunked `exiftool` batches, parallel `ffprobe`, and opt-in `--store-raw-metadata`. Add JSON-to-LMDB migration tooling where needed. | Resumable scanner and metadata extractor in both storage modes, with hashes always present for completed metadata records | Unchanged files are skipped efficiently; missing catalogs fail without being created; interrupted extraction resumes; successful metadata records are queryable by path and hash; hash failures are explicit errors |
 | **M2 — Duplicate Detector (completed)** | Add `DuplicateDetectorEngine::run(CatalogStore&, DetectorConfig)` alongside existing JSON overload. Reuse/persist `by_size`, `by_partial`, `by_sha256`, `phash`/`dhash`, and `fingerprints`. Add multi-index hashing for images and `by_duration` range-window matching for video/audio. | DB-backed `duplicate_detector` | Matches exact/similar group output of existing `test_duplicates`; measurable speedup & bounded RAM on 10k–100k synthetic dataset |
 | **M3 — Evaluator, Organizer, Renamer, Reporter (completed)** | Make LMDB the default for all remaining tools and preserve JSON execution via `--storage json`. Every LMDB tool opens existing catalogs only, using indexed lookups and recoverable operation journaling. Update `tools/display_metadata.py` with the same default, missing-catalog failure behavior, pagination, and JSON compatibility. | All 7 C++ tools + Python helper support both modes | End-to-end default LMDB workflow and selectable JSON workflow; missing catalogs fail clearly without creation; interrupted operations reconcile and missing/conflicting entries are logged |
-| **M4 — Verification & Benchmarks (next)** | Benchmark synthetic catalogs (10k, 100k, 1M rows) on documented hardware/storage, cold and warm cache, comparing wall time, peak RSS, and disk size. Verify index integrity and both storage modes. | Benchmark report + integrity checker + updated docs and CI coverage | Correct output parity on shared fixtures; no unbounded application heap growth; publish measured performance rather than enforce a universal sub-0.01 ms lookup threshold |
+| **M4 — Verification & Benchmarks (completed)** | Benchmark synthetic catalogs (10k, 100k, 1M rows) on documented hardware/storage, cold and warm cache, comparing wall time, peak RSS, and disk size. Verify index integrity and both storage modes. | Benchmark report (`reports/m4_benchmark_report.md`) + integrity checker (`filededup catalog check`) + `benchmark_catalog` + updated docs and CI workflow (`.github/workflows/ci.yml`) | Correct output parity on shared fixtures; no unbounded application heap growth; measured ext4 performance published in `reports/m4_benchmark_report.md` |
 
 #### 13.7 Compatibility & Rollback Plan
 

@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, "phase_*" ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake pkg-config \
+            liblmdb-dev lmdb-utils python3-lmdb \
+            libssl-dev \
+            libimage-exiftool-perl ffmpeg \
+            python3-pil python3-tabulate
+
+      - name: Configure (Release)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j
+
+      - name: Run unit and integration tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Benchmark smoke check
+        run: ./build/benchmark_catalog --sizes 1000 --lookups 500 --json-max-rows 1000

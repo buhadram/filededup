@@ -1,0 +1,671 @@
+#include "catalog_store.hpp"
+#include "hashing.hpp"
+#include "json.hpp"
+#include "json_interface.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+using json = nlohmann::json;
+namespace fs = std::filesystem;
+
+namespace {
+
+using SteadyClock = std::chrono::steady_clock;
+
+double elapsed_ms(SteadyClock::time_point start, SteadyClock::time_point end) {
+    return std::chrono::duration<double, std::milli>(end - start).count();
+}
+
+void evict_file_cache(const fs::path& file_path) {
+#ifdef __linux__
+    const int fd = ::open(file_path.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        ::close(fd);
+    }
+#else
+    (void)file_path;
+#endif
+}
+
+uint64_t file_allocated_bytes(const fs::path& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return 0;
+    return static_cast<uint64_t>(st.st_blocks) * 512ULL;
+}
+
+uint64_t file_apparent_bytes(const fs::path& path) {
+    std::error_code ec;
+    const auto sz = fs::file_size(path, ec);
+    return ec ? 0 : static_cast<uint64_t>(sz);
+}
+
+uint64_t read_proc_rss_kib(const char* field_name) {
+    std::ifstream ifs("/proc/self/status");
+    if (!ifs) return 0;
+    std::string line;
+    const std::string prefix = std::string(field_name) + ":";
+    while (std::getline(ifs, line)) {
+        if (line.rfind(prefix, 0) == 0) {
+            std::istringstream iss(line.substr(prefix.size()));
+            uint64_t kb = 0;
+            iss >> kb;
+            return kb;
+        }
+    }
+    return 0;
+}
+
+std::string make_synthetic_path(std::size_t idx) {
+    std::string base = "/archive/2026/bucket_" + std::to_string(idx % 200) +
+                       "/sub_" + std::to_string((idx / 200) % 50) +
+                       "/file_" + std::to_string(idx) + ".jpg";
+    if (idx % 10 == 0) {
+        // 10% paths > 511 bytes to exercise SHA-256(path) secondary indexing beyond LMDB key limit.
+        std::string padding;
+        padding.reserve(540);
+        for (int k = 0; k < 27; ++k) {
+            padding += "nested_directory_seg/";
+        }
+        return "/archive/" + padding + "long_file_" + std::to_string(idx) + ".jpg";
+    }
+    return base;
+}
+
+filededup::Sha256Digest make_synthetic_sha256(std::size_t idx) {
+    // 10% duplicate digests (matching Section 13.2 benchmark methodology).
+    const uint64_t group_id = (idx % 10 == 1) ? static_cast<uint64_t>(idx / 10) : static_cast<uint64_t>(idx);
+    filededup::Sha256Digest digest{};
+    std::uint64_t x = group_id ^ 0x9E3779B97F4A7C15ULL;
+    for (int w = 0; w < 4; ++w) {
+        x += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = x;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z = z ^ (z >> 31);
+        std::memcpy(digest.data() + w * 8, &z, 8);
+    }
+    return digest;
+}
+
+struct ForkResult {
+    bool ok = false;
+    json payload;
+    double peak_rss_mib = 0.0;
+};
+
+template <typename Fn>
+ForkResult run_isolated_child(Fn&& fn) {
+    ForkResult result;
+    int pipefd[2];
+    if (::pipe(pipefd) != 0) {
+        return result;
+    }
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        return result;
+    }
+    if (pid == 0) {
+        ::close(pipefd[0]);
+        json out = fn();
+        const std::string s = out.dump();
+        std::size_t written = 0;
+        while (written < s.size()) {
+            const ssize_t n = ::write(pipefd[1], s.data() + written, s.size() - written);
+            if (n <= 0) break;
+            written += static_cast<std::size_t>(n);
+        }
+        ::close(pipefd[1]);
+        ::_exit(0);
+    }
+
+    ::close(pipefd[1]);
+    std::string raw;
+    char buf[8192];
+    for (;;) {
+        const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+        if (n > 0) raw.append(buf, static_cast<std::size_t>(n));
+        else break;
+    }
+    ::close(pipefd[0]);
+
+    int status = 0;
+    struct rusage ru{};
+    if (::wait4(pid, &status, 0, &ru) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        try {
+            result.payload = json::parse(raw);
+            result.peak_rss_mib = static_cast<double>(ru.ru_maxrss) / 1024.0;
+            result.ok = true;
+        } catch (...) {
+            result.ok = false;
+        }
+    }
+    return result;
+}
+
+std::vector<std::string> build_lookup_samples(const std::vector<std::size_t>& indices,
+                                              std::vector<std::string>& normal_paths,
+                                              std::vector<std::string>& long_paths,
+                                              std::vector<filededup::Sha256Digest>& shas) {
+    std::vector<std::string> sha_hexes;
+    normal_paths.clear();
+    long_paths.clear();
+    shas.clear();
+    normal_paths.reserve(indices.size());
+    long_paths.reserve(indices.size());
+    shas.reserve(indices.size());
+    sha_hexes.reserve(indices.size());
+    for (std::size_t idx : indices) {
+        const std::size_t norm_i = (idx % 10 == 0) ? (idx + 1) : idx;
+        const std::size_t long_i = (idx / 10) * 10;
+        normal_paths.push_back(make_synthetic_path(norm_i));
+        long_paths.push_back(make_synthetic_path(long_i));
+        auto d = make_synthetic_sha256(idx);
+        shas.push_back(d);
+        sha_hexes.push_back(filededup::sha256_raw_to_hex(d));
+    }
+    return sha_hexes;
+}
+
+json benchmark_lmdb_lookups(const fs::path& db_path,
+                            const std::vector<std::string>& normal_paths,
+                            const std::vector<std::string>& long_paths,
+                            const std::vector<filededup::Sha256Digest>& shas) {
+    auto run_phase = [&](filededup::CatalogStore& store) {
+        std::size_t sink = 0;
+
+        auto t0 = SteadyClock::now();
+        for (const auto& p : normal_paths) {
+            if (store.find_file_by_path(p).has_value()) ++sink;
+        }
+        auto t1 = SteadyClock::now();
+
+        for (const auto& p : long_paths) {
+            if (store.find_file_by_path(p).has_value()) ++sink;
+        }
+        auto t2 = SteadyClock::now();
+
+        for (const auto& s : shas) {
+            sink += store.find_files_by_sha256(s).size();
+        }
+        auto t3 = SteadyClock::now();
+
+        const double denom = std::max<std::size_t>(1, normal_paths.size());
+        return json{
+            {"path_normal_ms_per_op", elapsed_ms(t0, t1) / denom},
+            {"path_long_ms_per_op", elapsed_ms(t1, t2) / denom},
+            {"sha256_ms_per_op", elapsed_ms(t2, t3) / denom},
+            {"hits", static_cast<uint64_t>(sink)},
+        };
+    };
+
+    evict_file_cache(db_path / "data.mdb");
+
+    filededup::CatalogConfig cfg;
+    cfg.open_mode = filededup::CatalogOpenMode::OpenExisting;
+    cfg.read_only = true;
+    filededup::CatalogStore store;
+    std::string err;
+    const auto open_t0 = SteadyClock::now();
+    const bool opened = store.open(db_path, cfg, &err);
+    const double open_ms = elapsed_ms(open_t0, SteadyClock::now());
+    if (!opened) {
+        return json{{"ok", false}, {"error", err}};
+    }
+
+    const json cold = run_phase(store);
+    const json warm = run_phase(store);
+
+    uint64_t scanned = 0;
+    const auto scan_t0 = SteadyClock::now();
+    store.for_each_file([&](const filededup::CatalogFileRecord&) {
+        ++scanned;
+        return true;
+    });
+    const double scan_ms = elapsed_ms(scan_t0, SteadyClock::now());
+
+    return json{
+        {"ok", true},
+        {"open_ms", open_ms},
+        {"cold", cold},
+        {"warm", warm},
+        {"full_scan_ms", scan_ms},
+        {"scanned_rows", scanned},
+    };
+}
+
+json benchmark_json_baseline(const fs::path& json_path,
+                             std::size_t n,
+                             const std::vector<std::string>& normal_paths,
+                             const std::vector<std::string>& long_paths,
+                             const std::vector<std::string>& sha_hexes) {
+    // 1. Serialize JSON manifest.
+    const auto ser_t0 = SteadyClock::now();
+    {
+        std::ofstream ofs(json_path);
+        if (!ofs) return json{{"ok", false}, {"error", "cannot write json file"}};
+        ofs << "{\"schema_version\":\"1.0\",\"tool\":\"file_scanner\",\"files\":[";
+        for (std::size_t i = 0; i < n; ++i) {
+            if (i > 0) ofs << ",";
+            const std::string p = make_synthetic_path(i);
+            const std::string sha = filededup::sha256_raw_to_hex(make_synthetic_sha256(i));
+            ofs << "{\"file_id\":" << i
+                << ",\"path\":\"" << p << "\""
+                << ",\"size_bytes\":" << (1000 + (i % 50000))
+                << ",\"sha256\":\"" << sha << "\""
+                << ",\"width\":4000,\"height\":3000"
+                << ",\"date_time_original\":\"2024:05:17 14:32:45\""
+                << ",\"camera_make\":\"Canon\",\"camera_model\":\"EOS R6\"}";
+        }
+        ofs << "]}";
+    }
+    const double serialize_ms = elapsed_ms(ser_t0, SteadyClock::now());
+    const uint64_t disk_bytes = file_apparent_bytes(json_path);
+
+    evict_file_cache(json_path);
+
+    // 2. Parse full DOM + build lookup maps.
+    const auto parse_t0 = SteadyClock::now();
+    std::ifstream ifs(json_path);
+    json doc;
+    ifs >> doc;
+    const double parse_ms = elapsed_ms(parse_t0, SteadyClock::now());
+
+    const auto idx_t0 = SteadyClock::now();
+    std::unordered_map<std::string, std::size_t> by_path;
+    std::unordered_map<std::string, std::vector<std::size_t>> by_sha;
+    by_path.reserve(n);
+    by_sha.reserve(n);
+    const auto& files = doc.at("files");
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        by_path[files[i].at("path").get<std::string>()] = i;
+        by_sha[files[i].at("sha256").get<std::string>()].push_back(i);
+    }
+    const double index_ms = elapsed_ms(idx_t0, SteadyClock::now());
+
+    std::size_t sink = 0;
+    const auto l0 = SteadyClock::now();
+    for (const auto& p : normal_paths) {
+        if (by_path.find(p) != by_path.end()) ++sink;
+    }
+    const auto l1 = SteadyClock::now();
+    for (const auto& p : long_paths) {
+        if (by_path.find(p) != by_path.end()) ++sink;
+    }
+    const auto l2 = SteadyClock::now();
+    for (const auto& s : sha_hexes) {
+        auto it = by_sha.find(s);
+        if (it != by_sha.end()) sink += it->second.size();
+    }
+    const auto l3 = SteadyClock::now();
+    const double denom = std::max<std::size_t>(1, normal_paths.size());
+
+    return json{
+        {"ok", true},
+        {"serialize_ms", serialize_ms},
+        {"parse_ms", parse_ms},
+        {"index_ms", index_ms},
+        {"disk_mib", static_cast<double>(disk_bytes) / (1024.0 * 1024.0)},
+        {"path_normal_ms_per_op", elapsed_ms(l0, l1) / denom},
+        {"path_long_ms_per_op", elapsed_ms(l1, l2) / denom},
+        {"sha256_ms_per_op", elapsed_ms(l2, l3) / denom},
+        {"hits", static_cast<uint64_t>(sink)},
+    };
+}
+
+std::string fmt_double(double v, int prec = 4) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(prec) << v;
+    return oss.str();
+}
+
+std::string render_markdown_report(const json& report) {
+    std::ostringstream md;
+    md << "# Phase M4 Benchmark Report — LMDB Catalog vs. JSON DOM\n\n";
+    md << "- **Generated at:** " << report.value("created_at", "") << "\n";
+    md << "- **Lookups per phase:** " << report.value("lookups", 0) << "\n";
+    md << "- **Synthetic dataset:** 10% paths > 511 B, 10% duplicate `sha256`, "
+          "batch size 5,000, hot `CatalogMediaMetadata` populated per row\n\n";
+
+    md << "## LMDB Results\n\n";
+    md << "| Rows | Build (s) | Disk apparent / alloc (MiB) | Integrity check | Open (ms) | "
+          "Cold path (ms/op) | Warm path (ms/op) | Warm long >511B (ms/op) | Warm sha256 (ms/op) | "
+          "Full scan (ms) | Lookup Peak RSS (MiB) |\n";
+    md << "| ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n";
+    for (const auto& row : report.at("results")) {
+        const auto& l = row.at("lmdb");
+        const auto& lk = l.at("lookups");
+        md << "| " << row.at("rows").get<std::size_t>()
+           << " | " << fmt_double(l.at("build_ms").get<double>() / 1000.0, 2)
+           << " | " << fmt_double(l.at("disk_apparent_mib").get<double>(), 1)
+           << " / " << fmt_double(l.at("disk_alloc_mib").get<double>(), 1)
+           << " | " << (l.at("integrity_ok").get<bool>() ? "OK" : "FAIL")
+           << " | " << fmt_double(lk.at("open_ms").get<double>(), 2)
+           << " | " << fmt_double(lk.at("cold").at("path_normal_ms_per_op").get<double>(), 4)
+           << " | " << fmt_double(lk.at("warm").at("path_normal_ms_per_op").get<double>(), 4)
+           << " | " << fmt_double(lk.at("warm").at("path_long_ms_per_op").get<double>(), 4)
+           << " | " << fmt_double(lk.at("warm").at("sha256_ms_per_op").get<double>(), 4)
+           << " | " << fmt_double(lk.at("full_scan_ms").get<double>(), 1)
+           << " | " << fmt_double(l.at("lookup_peak_rss_mib").get<double>(), 1)
+           << " |\n";
+    }
+
+    md << "\n## JSON DOM Baseline (Capped to Avoid OOM)\n\n";
+    md << "| Rows | Serialize (s) | Parse (ms) | Hash-Map Index (ms) | Disk (MiB) | "
+          "Path lookup (ms/op) | SHA-256 lookup (ms/op) | Peak RSS (MiB) |\n";
+    md << "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n";
+    for (const auto& row : report.at("results")) {
+        if (!row.contains("json") || row.at("json").is_null()) continue;
+        const auto& j = row.at("json");
+        md << "| " << row.at("rows").get<std::size_t>()
+           << " | " << fmt_double(j.at("serialize_ms").get<double>() / 1000.0, 2)
+           << " | " << fmt_double(j.at("parse_ms").get<double>(), 1)
+           << " | " << fmt_double(j.at("index_ms").get<double>(), 1)
+           << " | " << fmt_double(j.at("disk_mib").get<double>(), 1)
+           << " | " << fmt_double(j.at("path_normal_ms_per_op").get<double>(), 4)
+           << " | " << fmt_double(j.at("sha256_ms_per_op").get<double>(), 4)
+           << " | " << fmt_double(j.at("peak_rss_mib").get<double>(), 1)
+           << " |\n";
+    }
+    return md.str();
+}
+
+void print_usage() {
+    std::cout
+        << "Usage: benchmark_catalog [options]\n"
+        << "\n"
+        << "Options:\n"
+        << "  --sizes <csv>            Comma-separated row counts (default: 10000,100000,1000000)\n"
+        << "  --work-dir <path>        Temporary directory for benchmark artifacts (default: ./bench_tmp)\n"
+        << "  --lookups <N>            Point lookups per measurement phase (default: 10000)\n"
+        << "  --json-max-rows <N>      Max row count for JSON DOM baseline (default: 100000)\n"
+        << "  --output <path>          Write JSON benchmark report to file\n"
+        << "  --markdown <path>        Write Markdown benchmark report to file\n"
+        << "  --keep                   Keep generated LMDB/JSON artifacts\n"
+        << "  -h, --help               Show this help message\n";
+}
+
+std::vector<std::size_t> parse_sizes(const std::string& csv) {
+    std::vector<std::size_t> out;
+    std::istringstream iss(csv);
+    std::string tok;
+    while (std::getline(iss, tok, ',')) {
+        if (tok.empty()) continue;
+        const long long v = std::stoll(tok);
+        if (v < 1) throw std::invalid_argument("size must be >= 1");
+        out.push_back(static_cast<std::size_t>(v));
+    }
+    return out;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::vector<std::size_t> sizes = {10000, 100000, 1000000};
+    fs::path work_dir = "./bench_tmp";
+    std::size_t lookups = 10000;
+    std::size_t json_max_rows = 100000;
+    std::string output_json;
+    std::string output_md;
+    bool keep_files = false;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        try {
+            if (a == "-h" || a == "--help") {
+                print_usage();
+                return 0;
+            } else if (a == "--sizes" && i + 1 < argc) {
+                sizes = parse_sizes(argv[++i]);
+            } else if (a == "--work-dir" && i + 1 < argc) {
+                work_dir = argv[++i];
+            } else if (a == "--lookups" && i + 1 < argc) {
+                const long long v = std::stoll(argv[++i]);
+                if (v < 1) throw std::invalid_argument("lookups must be >= 1");
+                lookups = static_cast<std::size_t>(v);
+            } else if (a == "--json-max-rows" && i + 1 < argc) {
+                const long long v = std::stoll(argv[++i]);
+                if (v < 0) throw std::invalid_argument("json-max-rows must be >= 0");
+                json_max_rows = static_cast<std::size_t>(v);
+            } else if (a == "--output" && i + 1 < argc) {
+                output_json = argv[++i];
+            } else if (a == "--markdown" && i + 1 < argc) {
+                output_md = argv[++i];
+            } else if (a == "--keep") {
+                keep_files = true;
+            } else {
+                std::cerr << "Unknown or incomplete option: " << a << "\n";
+                return 2;
+            }
+        } catch (const std::exception& ex) {
+            std::cerr << "Invalid argument for " << a << ": " << ex.what() << "\n";
+            return 2;
+        }
+    }
+
+    std::error_code ec;
+    fs::create_directories(work_dir, ec);
+    if (ec) {
+        std::cerr << "Cannot create work directory '" << work_dir.string() << "': " << ec.message() << "\n";
+        return 1;
+    }
+
+    json results = json::array();
+    constexpr std::size_t kBatchSize = 5000;
+
+    for (std::size_t n : sizes) {
+        const fs::path db_dir = work_dir / ("bench_" + std::to_string(n) + ".lmdb");
+        const fs::path json_file = work_dir / ("bench_" + std::to_string(n) + ".json");
+        fs::remove_all(db_dir, ec);
+        fs::remove(json_file, ec);
+
+        // Deterministic pseudo-random lookup indices covering full range.
+        const std::size_t q_count = std::min(lookups, n);
+        std::vector<std::size_t> q_indices;
+        q_indices.reserve(q_count);
+        uint64_t rng = 0x123456789ABCDEF0ULL ^ static_cast<uint64_t>(n);
+        for (std::size_t i = 0; i < q_count; ++i) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            q_indices.push_back(static_cast<std::size_t>(rng % n));
+        }
+
+        std::vector<std::string> normal_paths, long_paths;
+        std::vector<filededup::Sha256Digest> shas;
+        const auto sha_hexes = build_lookup_samples(q_indices, normal_paths, long_paths, shas);
+
+        // Build LMDB catalog.
+        double build_ms = 0.0;
+        double integrity_ms = 0.0;
+        bool integrity_ok = false;
+        uint64_t apparent_bytes = 0;
+        uint64_t alloc_bytes = 0;
+        uint64_t build_rss_kib = 0;
+        {
+            filededup::CatalogConfig cfg;
+            cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+            cfg.initial_map_size = 256ULL * 1024ULL * 1024ULL;
+            cfg.auto_grow = true;
+            cfg.max_grow_retries = 12;
+            filededup::CatalogStore store;
+            std::string err;
+            if (!store.open(db_dir, cfg, &err)) {
+                std::cerr << "Failed creating benchmark catalog: " << err << "\n";
+                return 1;
+            }
+
+            const auto t0 = SteadyClock::now();
+            for (std::size_t off = 0; off < n; off += kBatchSize) {
+                const std::size_t end_idx = std::min(off + kBatchSize, n);
+                const bool ok = store.with_write_txn([&](filededup::CatalogStore::WriteBatch& batch) {
+                    for (std::size_t i = off; i < end_idx; ++i) {
+                        filededup::CatalogFileRecord rec;
+                        rec.file_id = static_cast<uint64_t>(i + 1);
+                        rec.path = make_synthetic_path(i);
+                        rec.size_bytes = 1000 + (i % 50000);
+                        rec.has_dev_inode = true;
+                        rec.device_id = 1;
+                        rec.inode = static_cast<uint64_t>(100000 + i);
+                        rec.mtime_ns = 1700000000000000000LL + static_cast<int64_t>(i);
+                        rec.category = filededup::FileCategory::Image;
+                        rec.metadata_state = filededup::MetadataState::Done;
+                        rec.hash_state = filededup::HashState::Full;
+                        rec.has_full_sha256 = true;
+                        rec.full_sha256 = make_synthetic_sha256(i);
+                        if (batch.upsert_file(rec, &err) == 0) return false;
+
+                        filededup::CatalogMediaMetadata meta;
+                        meta.file_id = rec.file_id;
+                        meta.width = 4000;
+                        meta.height = 3000;
+                        meta.non_null_field_count = 4;
+                        meta.total_field_count = 15;
+                        meta.raw_source = "exiftool";
+                        meta.date_time_original = "2024:05:17 14:32:45";
+                        meta.date_timezone_status = "unknown";
+                        meta.camera_make = "Canon";
+                        meta.camera_model = "EOS R6";
+                        if (!batch.put_metadata(meta, &err)) return false;
+                    }
+                    return true;
+                }, &err);
+                if (!ok) {
+                    std::cerr << "Benchmark insert failed at N=" << n << ": " << err << "\n";
+                    return 1;
+                }
+            }
+            build_ms = elapsed_ms(t0, SteadyClock::now());
+            build_rss_kib = read_proc_rss_kib("VmHWM");
+
+            const auto int_t0 = SteadyClock::now();
+            const auto report = store.check_integrity();
+            integrity_ms = elapsed_ms(int_t0, SteadyClock::now());
+            integrity_ok = report.ok;
+            if (!integrity_ok) {
+                std::cerr << "Integrity check FAILED at N=" << n << " ("
+                          << report.issues.size() << " issues)\n";
+                return 1;
+            }
+            store.close();
+            apparent_bytes = file_apparent_bytes(db_dir / "data.mdb");
+            alloc_bytes = file_allocated_bytes(db_dir / "data.mdb");
+        }
+
+        // Measure cold/warm LMDB lookups + full scan in an isolated child for clean peak RSS.
+        const auto lmdb_child = run_isolated_child([&]() {
+            return benchmark_lmdb_lookups(db_dir, normal_paths, long_paths, shas);
+        });
+        if (!lmdb_child.ok || !lmdb_child.payload.value("ok", false)) {
+            std::cerr << "LMDB lookup child failed at N=" << n << "\n";
+            return 1;
+        }
+
+        json entry = {
+            {"rows", n},
+            {"lmdb", {
+                {"build_ms", build_ms},
+                {"build_vmhwm_mib", static_cast<double>(build_rss_kib) / 1024.0},
+                {"integrity_ok", integrity_ok},
+                {"integrity_ms", integrity_ms},
+                {"disk_apparent_mib", static_cast<double>(apparent_bytes) / (1024.0 * 1024.0)},
+                {"disk_alloc_mib", static_cast<double>(alloc_bytes) / (1024.0 * 1024.0)},
+                {"lookup_peak_rss_mib", lmdb_child.peak_rss_mib},
+                {"lookups", lmdb_child.payload},
+            }},
+        };
+
+        if (n <= json_max_rows) {
+            const auto json_child = run_isolated_child([&]() {
+                return benchmark_json_baseline(json_file, n, normal_paths, long_paths, sha_hexes);
+            });
+            if (json_child.ok && json_child.payload.value("ok", false)) {
+                json jres = json_child.payload;
+                jres["peak_rss_mib"] = json_child.peak_rss_mib;
+                entry["json"] = std::move(jres);
+            } else {
+                entry["json"] = nullptr;
+            }
+        } else {
+            entry["json"] = nullptr;
+        }
+
+        std::cout << "[N=" << n << "] LMDB build=" << fmt_double(build_ms / 1000.0, 2)
+                  << "s, alloc=" << fmt_double(static_cast<double>(alloc_bytes) / (1024.0 * 1024.0), 1)
+                  << " MiB, open=" << fmt_double(lmdb_child.payload.at("open_ms").get<double>(), 2)
+                  << " ms, cold_path=" << fmt_double(lmdb_child.payload.at("cold").at("path_normal_ms_per_op").get<double>(), 4)
+                  << " ms/op, warm_path=" << fmt_double(lmdb_child.payload.at("warm").at("path_normal_ms_per_op").get<double>(), 4)
+                  << " ms/op, warm_sha=" << fmt_double(lmdb_child.payload.at("warm").at("sha256_ms_per_op").get<double>(), 4)
+                  << " ms/op, rss=" << fmt_double(lmdb_child.peak_rss_mib, 1) << " MiB";
+        if (entry.contains("json") && entry["json"].is_object()) {
+            const auto& j = entry["json"];
+            std::cout << " | JSON parse=" << fmt_double(j.at("parse_ms").get<double>(), 1)
+                      << " ms, disk=" << fmt_double(j.at("disk_mib").get<double>(), 1)
+                      << " MiB, rss=" << fmt_double(j.at("peak_rss_mib").get<double>(), 1) << " MiB";
+        }
+        std::cout << "\n";
+
+        results.push_back(std::move(entry));
+
+        if (!keep_files) {
+            fs::remove_all(db_dir, ec);
+            fs::remove(json_file, ec);
+        }
+    }
+
+    if (!keep_files) {
+        fs::remove_all(work_dir, ec);
+    }
+
+    json report = {
+        {"schema_version", "1.0"},
+        {"tool", "benchmark_catalog"},
+        {"created_at", filededup::utc_now_iso8601()},
+        {"lookups", lookups},
+        {"json_max_rows", json_max_rows},
+        {"results", std::move(results)},
+    };
+
+    if (!output_json.empty()) {
+        std::string err;
+        if (!filededup::write_json_manifest(output_json, report, &err)) {
+            std::cerr << err << "\n";
+            return 1;
+        }
+    }
+    if (!output_md.empty()) {
+        const fs::path md_path(output_md);
+        if (md_path.has_parent_path()) {
+            fs::create_directories(md_path.parent_path(), ec);
+        }
+        std::ofstream ofs(md_path);
+        if (!ofs) {
+            std::cerr << "Cannot write markdown report: " << output_md << "\n";
+            return 1;
+        }
+        ofs << render_markdown_report(report);
+    }
+
+    return 0;
+}

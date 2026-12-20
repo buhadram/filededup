@@ -953,6 +953,152 @@ TEST_F(FileDedupCliTest, M3SelectableJsonWorkflowRemainsFunctional) {
                            " --storage json --input " + shell_quote(meta.string()) +
                            " --limit 1 >/dev/null").c_str()), 0);
 }
+
+TEST_F(FileDedupCliTest, M4CatalogCheckVerifiesIntegrityAndRejectsMissingCatalog) {
+    const fs::path missing_db = temp_dir / "missing_check.lmdb";
+    const std::string miss_cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " catalog check --db " + shell_quote(missing_db.string()) + " >/dev/null 2>&1";
+    EXPECT_NE(std::system(miss_cmd.c_str()), 0);
+    EXPECT_FALSE(fs::exists(missing_db));
+
+    const fs::path db = temp_dir / "check.lmdb";
+    const fs::path root = temp_dir / "check_root";
+    const fs::path check_json = temp_dir / "check.json";
+    fs::create_directories(root);
+    std::ofstream(root / "a.txt", std::ios::binary) << "alpha";
+    std::ofstream(root / "b.txt", std::ios::binary) << "alpha";
+
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog init --db " +
+                           shell_quote(db.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
+                           shell_quote(root.string()) + " --db " +
+                           shell_quote(db.string()) + " --hash").c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog check --db " +
+                           shell_quote(db.string()) + " --json > " +
+                           shell_quote(check_json.string())).c_str()), 0);
+
+    json report;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(check_json, report, &err)) << err;
+    EXPECT_TRUE(report.at("ok").get<bool>());
+    EXPECT_EQ(report.at("file_count"), 2u);
+    EXPECT_TRUE(report.at("issues").empty());
+}
+
+TEST_F(FileDedupCliTest, M4DualStorageOutputParityOnSharedFixture) {
+    const fs::path root = temp_dir / "parity_root";
+    fs::create_directories(root);
+    std::ofstream(root / "IMG_1.JPG", std::ios::binary) << "shared-bytes";
+    std::ofstream(root / "IMG_2.JPG", std::ios::binary) << "shared-bytes";
+    std::ofstream(root / "unique.txt", std::ios::binary) << "unique-bytes";
+    std::ofstream(root / "empty.txt", std::ios::binary) << "";
+
+    const fs::path db = temp_dir / "parity.lmdb";
+    const fs::path review_lmdb = temp_dir / "review_lmdb";
+    const fs::path review_json = temp_dir / "review_json";
+    const fs::path lmdb_report = temp_dir / "lmdb_report.txt";
+    const fs::path json_report = temp_dir / "json_report.txt";
+    const fs::path inv = temp_dir / "inv.json";
+    const fs::path meta = temp_dir / "meta.json";
+    const fs::path grps = temp_dir / "grps.json";
+    const fs::path recs = temp_dir / "recs.json";
+    const fs::path ops = temp_dir / "ops.json";
+    const fs::path ren = temp_dir / "ren.json";
+    const fs::path sugg_lmdb = temp_dir / "sugg_lmdb.json";
+    const fs::path sugg_json = temp_dir / "sugg_json.json";
+    const fs::path scoring = fs::path(FILEDEDUP_SOURCE_DIR) / "config/scoring_rules.json";
+
+    // LMDB pipeline (default storage)
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog init --db " +
+                           shell_quote(db.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " + shell_quote(root.string()) +
+                           " --db " + shell_quote(db.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(METADATA_EXTRACTOR_EXECUTABLE) + " --db " +
+                           shell_quote(db.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(DUPLICATE_DETECTOR_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " --exact-only").c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(DUPLICATE_EVALUATOR_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " --config " +
+                           shell_quote(scoring.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " --review-root " +
+                           shell_quote(review_lmdb.string()) + " --dry-run").c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILE_RENAMER_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " --suggestions " +
+                           shell_quote(sugg_lmdb.string()) + " --dry-run").c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(REPORTER_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " > " +
+                           shell_quote(lmdb_report.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog check --db " +
+                           shell_quote(db.string()) + " >/dev/null").c_str()), 0);
+
+    // JSON pipeline on the exact same fixture
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " + shell_quote(root.string()) +
+                           " --storage json --output " + shell_quote(inv.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(METADATA_EXTRACTOR_EXECUTABLE) + " --storage json --input " +
+                           shell_quote(inv.string()) + " --output " + shell_quote(meta.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(DUPLICATE_DETECTOR_EXECUTABLE) + " --storage json --exact-only --inventory " +
+                           shell_quote(inv.string()) + " --metadata " + shell_quote(meta.string()) +
+                           " --output " + shell_quote(grps.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(DUPLICATE_EVALUATOR_EXECUTABLE) + " --storage json --groups " +
+                           shell_quote(grps.string()) + " --inventory " + shell_quote(inv.string()) +
+                           " --metadata " + shell_quote(meta.string()) + " --config " +
+                           shell_quote(scoring.string()) + " --output " + shell_quote(recs.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --storage json --inventory " +
+                           shell_quote(inv.string()) + " --recommendations " + shell_quote(recs.string()) +
+                           " --review-root " + shell_quote(review_json.string()) + " --output " +
+                           shell_quote(ops.string()) + " --dry-run").c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILE_RENAMER_EXECUTABLE) + " --storage json --input " +
+                           shell_quote(inv.string()) + " --metadata " + shell_quote(meta.string()) +
+                           " --output " + shell_quote(ren.string()) + " --suggestions " +
+                           shell_quote(sugg_json.string()) + " --dry-run").c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(REPORTER_EXECUTABLE) + " --storage json --inventory " +
+                           shell_quote(inv.string()) + " --metadata " + shell_quote(meta.string()) +
+                           " --groups " + shell_quote(grps.string()) + " --recommendations " +
+                           shell_quote(recs.string()) + " --operations " + shell_quote(ops.string()) +
+                           " --renames " + shell_quote(ren.string()) + " > " +
+                           shell_quote(json_report.string())).c_str()), 0);
+
+    auto read_all = [](const fs::path& p) {
+        std::ifstream ifs(p);
+        return std::string((std::istreambuf_iterator<char>(ifs)), {});
+    };
+    const std::string lmdb_txt = read_all(lmdb_report);
+    const std::string json_txt = read_all(json_report);
+
+    for (const char* expected_line : {
+             "Total files scanned:          4",
+             "Exact duplicate groups:       1",
+             "Similar media groups:         0",
+             "Duplicate files identified:   1",
+             "Zero-byte files:              1",
+             "Files without date metadata:  4",
+             "Manual review required:       0"}) {
+        EXPECT_NE(lmdb_txt.find(expected_line), std::string::npos) << "LMDB missing: " << expected_line;
+        EXPECT_NE(json_txt.find(expected_line), std::string::npos) << "JSON missing: " << expected_line;
+    }
+}
+
+TEST_F(FileDedupCliTest, M4BenchmarkCatalogSmokeTest) {
+    const fs::path work_dir = temp_dir / "bench_smoke";
+    const fs::path out_json = temp_dir / "bench_report.json";
+    const std::string cmd = shell_quote(BENCHMARK_CATALOG_EXECUTABLE) +
+        " --sizes 500 --lookups 200 --json-max-rows 500" +
+        " --work-dir " + shell_quote(work_dir.string()) +
+        " --output " + shell_quote(out_json.string()) + " >/dev/null";
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    json report;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(out_json, report, &err)) << err;
+    ASSERT_EQ(report.at("results").size(), 1u);
+    const auto& row = report.at("results")[0];
+    EXPECT_EQ(row.at("rows"), 500u);
+    EXPECT_TRUE(row.at("lmdb").at("integrity_ok").get<bool>());
+    EXPECT_TRUE(row.at("json").is_object());
+    EXPECT_GT(row.at("lmdb").at("lookup_peak_rss_mib").get<double>(), 0.0);
+    EXPECT_FALSE(fs::exists(work_dir));
+}
 #endif
 
 }  // namespace

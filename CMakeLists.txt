@@ -128,6 +128,9 @@ if(HAVE_CATALOG_STORE)
 
     add_executable(json_to_db tools/json_to_db.cpp)
     target_link_libraries(json_to_db PRIVATE catalog_store filededup_foundation)
+
+    add_executable(benchmark_catalog tools/benchmark_catalog.cpp)
+    target_link_libraries(benchmark_catalog PRIVATE catalog_store filededup_foundation filededup_hashing)
 endif()
 set(HAVE_METADATA_EXTRACTOR TRUE)
 
@@ -173,6 +176,7 @@ if(BUILD_TESTING)
         target_compile_definitions(filededup_tests PRIVATE
             FILEDEDUP_HAVE_CATALOG_STORE=1
             JSON_TO_DB_EXECUTABLE="$<TARGET_FILE:json_to_db>"
+            BENCHMARK_CATALOG_EXECUTABLE="$<TARGET_FILE:benchmark_catalog>"
             DUPLICATE_DETECTOR_EXECUTABLE="$<TARGET_FILE:duplicate_detector>"
             DUPLICATE_EVALUATOR_EXECUTABLE="$<TARGET_FILE:duplicate_evaluator>"
             FILE_ORGANIZER_EXECUTABLE="$<TARGET_FILE:file_organizer>"
@@ -181,6 +185,7 @@ if(BUILD_TESTING)
         )
         add_dependencies(filededup_tests
             json_to_db
+            benchmark_catalog
             duplicate_detector
             duplicate_evaluator
             file_organizer

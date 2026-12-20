@@ -161,6 +161,7 @@ void print_usage() {
     std::cout
         << "Usage: filededup [roots...] [options]\n"
         << "       filededup catalog init [--db filededup.lmdb]\n"
+        << "       filededup catalog check [--db filededup.lmdb] [--json]\n"
         << "\n"
         << "Options:\n"
         << "  --storage <lmdb|json>    Storage backend (default: lmdb)\n"
@@ -188,11 +189,68 @@ int main(int argc, char** argv) {
         return 2;
 #else
         if (argc < 3 || std::string(argv[2]) == "--help" || std::string(argv[2]) == "-h") {
-            std::cout << "Usage: filededup catalog init [--db filededup.lmdb]\n";
+            std::cout << "Usage: filededup catalog init [--db filededup.lmdb]\n"
+                      << "       filededup catalog check [--db filededup.lmdb] [--json]\n";
             return argc < 3 ? 2 : 0;
         }
-        if (std::string(argv[2]) != "init") {
-            std::cerr << "Unknown catalog command. Use 'filededup catalog init --db <path>'.\n";
+        const std::string subcmd = argv[2];
+        if (subcmd == "check") {
+            std::string db = "filededup.lmdb";
+            bool json_output = false;
+            for (int i = 3; i < argc; ++i) {
+                const std::string arg = argv[i];
+                if (arg == "--db" && i + 1 < argc) {
+                    db = argv[++i];
+                } else if (arg == "--json") {
+                    json_output = true;
+                } else if (arg == "--help" || arg == "-h") {
+                    std::cout << "Usage: filededup catalog check [--db filededup.lmdb] [--json]\n";
+                    return 0;
+                } else {
+                    std::cerr << "Unknown or incomplete catalog check argument: " << arg << "\n";
+                    return 2;
+                }
+            }
+            filededup::CatalogConfig config;
+            config.open_mode = filededup::CatalogOpenMode::OpenExisting;
+            config.read_only = true;
+            filededup::CatalogStore store;
+            std::string error;
+            if (!store.open(db, config, &error)) {
+                std::cerr << "Cannot open LMDB catalog '" << db << "': " << error
+                          << ". Initialize it explicitly with: filededup catalog init --db "
+                          << db << "\n";
+                return 1;
+            }
+            const auto report = store.check_integrity();
+            if (json_output) {
+                json out_json = {
+                    {"db", db},
+                    {"ok", report.ok},
+                    {"file_count", report.file_count},
+                    {"metadata_count", report.metadata_count},
+                    {"operation_count", report.operation_count},
+                    {"error_count", report.error_count},
+                    {"issues", report.issues},
+                };
+                std::cout << out_json.dump(2) << "\n";
+            } else {
+                std::cout << "Catalog integrity: " << (report.ok ? "OK" : "FAILED")
+                          << " (" << db << ")\n"
+                          << "  files:      " << report.file_count << "\n"
+                          << "  metadata:   " << report.metadata_count << "\n"
+                          << "  operations: " << report.operation_count << "\n"
+                          << "  errors:     " << report.error_count << "\n";
+                for (const auto& issue : report.issues) {
+                    std::cout << "  issue: " << issue << "\n";
+                }
+            }
+            return report.ok ? 0 : 1;
+        }
+        if (subcmd != "init") {
+            std::cerr << "Unknown catalog command '" << subcmd
+                      << "'. Use 'filededup catalog init --db <path>' or "
+                      << "'filededup catalog check --db <path>'.\n";
             return 2;
         }
         std::string db = "filededup.lmdb";

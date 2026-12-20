@@ -2,7 +2,7 @@
 
 Modular C++20 CLI tools for scanning, extracting metadata, detecting exact/similar duplicates, scoring, organizing, renaming, and reporting.
 
-> **Storage migration status:** **Phases M0–M3 are complete.** All 7 C++ tools (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`) and `tools/display_metadata.py` now default to `--storage lmdb` (`--db filededup.lmdb`, opening existing catalogs only) with `--storage json` retained for legacy manifests, plus `json_to_db` for migrating existing JSON files into LMDB. **M4** covers benchmarks and verification (see `plan/Intelligent_File_Deduplication_Development_Plan.md`, Section 13).
+> **Storage migration status:** **Phases M0–M4 are complete.** All 7 C++ tools (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`) and `tools/display_metadata.py` now default to `--storage lmdb` (`--db filededup.lmdb`, opening existing catalogs only) with `--storage json` retained for legacy manifests, plus `json_to_db`, `filededup catalog check`, `benchmark_catalog`, CI (`.github/workflows/ci.yml`), and measured 10k/100k/1M benchmarks (`reports/m4_benchmark_report.md`).
 
 ## Prerequisites & Setup
 
@@ -83,6 +83,7 @@ mdb_copy -c filededup.lmdb filededup_backup.lmdb
 
 ```bash
 ./build/filededup catalog init [--db filededup.lmdb]
+./build/filededup catalog check [--db filededup.lmdb] [--json]
 ./build/filededup [roots...] [options]
 ```
 
@@ -126,6 +127,14 @@ Full SHA-256 hashing is mandatory for every completed metadata record (there is 
 ```bash
 ./build/json_to_db --db filededup.lmdb [--inventory file_inventory.json] [--metadata file_metadata.json] [--create] [--store-raw-metadata] [--batch-size N]
 ```
+
+### Benchmark Harness (`build/benchmark_catalog`)
+
+```bash
+./build/benchmark_catalog --sizes 10000,100000,1000000 --lookups 10000 --json-max-rows 100000 --markdown reports/m4_benchmark_report.md
+```
+
+See [reports/m4_benchmark_report.md](reports/m4_benchmark_report.md) for measured cold/warm latency, disk usage, and isolated RSS results on ext4 storage. CI configuration lives in [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
 ### 3. Duplicate Detector (`build/duplicate_detector`)
 
