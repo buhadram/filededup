@@ -99,7 +99,7 @@ void print_usage() {
         << "  --groups <path>         Duplicate groups manifest for JSON mode\n"
         << "  --inventory <path>      Inventory manifest for JSON mode\n"
         << "  --metadata <path>       Metadata manifest for JSON mode\n"
-        << "  --config <path>         Scoring rules JSON (default: config/scoring_rules.json)\n"
+        << "  --config <path>         Scoring rules JSON (default: config/scoring_rules.json, then installed config or built-in defaults)\n"
         << "  --output <path>         Output recommendations manifest for JSON mode\n"
         << "  -h, --help              Show this help message\n";
 }
@@ -113,6 +113,7 @@ int main(int argc, char** argv) {
     std::string inv = "file_inventory.json";
     std::string meta = "file_metadata.json";
     std::string cfg = "config/scoring_rules.json";
+    bool cfg_explicit = false;
     std::string out = "duplicate_recommendations.json";
 
     for (int i = 1; i < argc; ++i) {
@@ -138,12 +139,22 @@ int main(int argc, char** argv) {
             meta = argv[++i];
         } else if (a == "--config" && i + 1 < argc) {
             cfg = argv[++i];
+            cfg_explicit = true;
         } else if (a == "--output" && i + 1 < argc) {
             out = argv[++i];
         } else {
             std::cerr << "Unknown or incomplete argument: " << a << "\n";
             return 2;
         }
+    }
+
+    if (!cfg_explicit && !fs::exists(cfg)) {
+#ifdef FILEDEDUP_DEFAULT_SYSCONFDIR
+        const fs::path installed_cfg = fs::path(FILEDEDUP_DEFAULT_SYSCONFDIR) / "scoring_rules.json";
+        if (fs::exists(installed_cfg)) {
+            cfg = installed_cfg.string();
+        }
+#endif
     }
 
     const ScoringWeights sw = load_weights(cfg);

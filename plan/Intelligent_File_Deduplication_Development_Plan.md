@@ -794,3 +794,76 @@ Keep existing JSON tests and CLI workflows working throughout migration until cu
 - **No silent data loss:** `tools/db_to_json` will export a complete, versioned catalog snapshot to `file_catalog.json`, and `tools/json_to_db --catalog` will recreate LMDB from that document with validated records and rebuilt indexes. Existing `tools/json_to_db --inventory/--metadata` imports remain available for legacy manifests, but are not considered lossless catalog round trips. The canonical JSON remains usable with standard tools such as `jq` and Python.
 - **Safe default:** Raw EXIF/ffprobe blobs are excluded by default to keep `data.mdb` compact (~200–350 MiB per 1M files with full `path` + `sha256` indexes, vs. multi-GB raw JSON), with `--store-raw-metadata` available when full provenance is needed.
 - **Backup/copy caveat:** Copy LMDB catalogs with `mdb_copy` (or while no writer is active) rather than naive live copying during writes, so sparse `data.mdb` stays consistent and compact.
+
+## 14. Linux Local Installation & Directory Layout
+
+Because the tools target Linux, installation follows standard Linux filesystem hierarchy conventions under `/usr/local` via CMake `GNUInstallDirs`.
+
+### 14.1 Standard Installation Commands
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+sudo cmake --install build
+```
+
+- **User-local install (no `sudo`):** pass `-DCMAKE_INSTALL_PREFIX="$HOME/.local"` during configure and ensure `$HOME/.local/bin` is in `PATH`.
+- **Staged install (packaging):** run `DESTDIR=/path/to/stage cmake --install build`.
+
+### 14.2 Installed Directory Layout (`/usr/local`)
+
+```text
+/usr/local/
+├── bin/
+│   ├── filededup
+│   ├── metadata_extractor
+│   ├── duplicate_detector
+│   ├── duplicate_evaluator
+│   ├── file_organizer
+│   ├── file_renamer
+│   ├── reporter
+│   ├── json_to_db
+│   ├── db_to_json
+│   ├── benchmark_catalog
+│   └── display_metadata.py
+├── etc/
+│   └── filededup/
+│       ├── settings.json
+│       ├── scoring_rules.json
+│       └── file_types.json
+└── share/
+    └── filededup/
+        └── schemas/
+            ├── inventory.schema.json
+            ├── duplicates.schema.json
+            └── catalog.schema.json
+```
+
+| CMake Variable | Default Path | Contents |
+| --- | --- | --- |
+| `CMAKE_INSTALL_BINDIR` | `/usr/local/bin` | All compiled CLI executables (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, plus LMDB utilities `json_to_db`, `db_to_json`, `benchmark_catalog`) and executable Python helper `display_metadata.py` |
+| `CMAKE_INSTALL_SYSCONFDIR/filededup` | `/usr/local/etc/filededup` | Default JSON configuration files (`settings.json`, `scoring_rules.json`, `file_types.json`) |
+| `CMAKE_INSTALL_DATADIR/filededup/schemas` | `/usr/local/share/filededup/schemas` | JSON Schema definitions (`inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json`) |
+
+### 14.3 Packaging Hygiene & Runtime Behavior
+
+- Internal static libraries (`libfilededup_*.a`, `libcatalog_store.a`, `libcatalog_interchange.a`, `liboperation_journal.a`, `libduplicate_detector_core.a`), unit/integration test binaries, and fetched dependencies (GoogleTest configured with `INSTALL_GTEST=OFF`) are excluded from installation.
+- `duplicate_evaluator` searches `./config/scoring_rules.json` first when `--config` is not explicitly provided, then falls back to `${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup/scoring_rules.json` (compiled in via `FILEDEDUP_DEFAULT_SYSCONFDIR`), and finally to built-in default weights.
+- Installed tools can be invoked by name from any directory without `./build/` prefixes.
+
+### 14.4 Verification & Uninstall
+
+Verify the installation from any working directory:
+
+```bash
+which filededup
+filededup --help
+display_metadata.py --help
+```
+
+To uninstall files installed via CMake, remove entries listed in `build/install_manifest.txt`:
+
+```bash
+sudo xargs rm -f < build/install_manifest.txt
+sudo rmdir /usr/local/etc/filededup /usr/local/share/filededup/schemas /usr/local/share/filededup 2>/dev/null || true
+```

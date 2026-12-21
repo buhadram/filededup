@@ -77,7 +77,66 @@ mdb_copy -c filededup.lmdb filededup_backup.lmdb
 ./build/filededup catalog init --db filededup_backup.lmdb
 ```
 
+## Installation (Linux)
+
+The project uses CMake `GNUInstallDirs` to install into standard Linux directories under `/usr/local` by default (`CMAKE_INSTALL_PREFIX=/usr/local`):
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+sudo cmake --install build
+```
+
+*(Internal static libraries, test executables, and fetched dependencies such as GoogleTest are not installed.)*
+
+### Installed Directory Layout
+
+| Path | Contents |
+| --- | --- |
+| `/usr/local/bin/` | All CLI tools: `filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, `json_to_db`, `db_to_json`, `benchmark_catalog`, and `display_metadata.py` |
+| `/usr/local/etc/filededup/` | Default configuration files: `settings.json`, `scoring_rules.json`, `file_types.json` |
+| `/usr/local/share/filededup/schemas/` | JSON Schema definitions: `inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json` |
+
+### Verify Installation
+
+After installing, run the tools directly by name from any directory without `./build/`:
+
+```bash
+which filededup
+filededup --help
+display_metadata.py --help
+```
+
+When run outside the repository without `--config`, `duplicate_evaluator` automatically falls back to `/usr/local/etc/filededup/scoring_rules.json` if `./config/scoring_rules.json` does not exist (and then to built-in defaults if neither is present).
+
+### Custom Prefix & Staged Install
+
+To install into a user-local directory without `sudo` (ensure `$HOME/.local/bin` is on your `PATH`):
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake --build build -j
+cmake --install build
+```
+
+To stage files into a packaging root without modifying `/usr/local`:
+
+```bash
+DESTDIR=/path/to/stage cmake --install build
+```
+
+### Uninstall
+
+CMake writes the list of installed files to `build/install_manifest.txt`:
+
+```bash
+sudo xargs rm -f < build/install_manifest.txt
+sudo rmdir /usr/local/etc/filededup /usr/local/share/filededup/schemas /usr/local/share/filededup 2>/dev/null || true
+```
+
 ## Tools and Parameters
+
+Commands below use `./build/<tool>` for running directly from the build tree. After installing to `/usr/local/bin`, invoke `<tool>` directly (and run `display_metadata.py` directly instead of `python3 tools/display_metadata.py`).
 
 ### 1. File Scanner (`build/filededup`)
 

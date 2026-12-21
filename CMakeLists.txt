@@ -4,6 +4,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(CTest)
+include(GNUInstallDirs)
 find_package(Threads REQUIRED)
 find_package(OpenSSL QUIET)
 find_package(PkgConfig QUIET)
@@ -91,6 +92,9 @@ target_link_libraries(duplicate_detector PRIVATE duplicate_detector_core)
 
 add_executable(duplicate_evaluator tools/duplicate_evaluator.cpp)
 target_include_directories(duplicate_evaluator PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(duplicate_evaluator PRIVATE
+    FILEDEDUP_DEFAULT_SYSCONFDIR="${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup"
+)
 add_executable(file_organizer tools/file_organizer.cpp)
 target_include_directories(file_organizer PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(file_organizer PRIVATE filededup_foundation)
@@ -153,6 +157,7 @@ if(BUILD_TESTING)
     if(NOT GTest_FOUND)
         include(FetchContent)
         set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+        set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
         FetchContent_Declare(
             googletest
             URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.zip
@@ -229,3 +234,38 @@ if(BUILD_TESTING)
         gtest_discover_tests(test_reporter_listing)
     endif()
 endif()
+
+install(TARGETS
+    filededup
+    metadata_extractor
+    duplicate_detector
+    duplicate_evaluator
+    file_organizer
+    file_renamer
+    reporter
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+if(HAVE_CATALOG_STORE)
+    install(TARGETS
+        json_to_db
+        db_to_json
+        benchmark_catalog
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+endif()
+install(PROGRAMS
+    tools/display_metadata.py
+    DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(FILES
+    config/settings.json
+    config/scoring_rules.json
+    config/file_types.json
+    DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/filededup
+)
+install(FILES
+    schemas/inventory.schema.json
+    schemas/duplicates.schema.json
+    schemas/catalog.schema.json
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/schemas
+)
