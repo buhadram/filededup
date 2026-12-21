@@ -30,6 +30,7 @@ The system consists of independent tools connected through a shared LMDB catalog
 | Tool 5 — File Organizer | Move duplicate candidates and zero-byte files to review folders. |
 | Tool 6 — File Renamer | Rename files using embedded creation dates; optionally lowercase names via an argument. |
 | Tool 7 — Audit / Reporter | Generate reports and operation history. |
+| Tool 8 — Catalog Interchange | Export LMDB catalogs to versioned JSON and import interchange JSON back into LMDB without losing scanner or metadata records. |
 
 LMDB is the default inter-tool contract, accessed through the shared catalog API. Select `--storage json` to use the retained JSON manifest workflow. Modules should not depend on one another's internal C++ classes. JSON/NDJSON remain available for configuration, imports, exports, reports, and standalone interchange.
 
@@ -281,6 +282,44 @@ Manual review required:            37
 Operation errors:                   0
 ```
 
+### 3.8 Tool 8 — LMDB ↔ JSON Catalog Interchange
+
+Purpose: add a standalone `db_to_json` utility that exports the LMDB catalog populated by the scanner and metadata extractor, and extend the existing `json_to_db` utility so the exported JSON can recreate an equivalent LMDB catalog. The interchange format must support backup, migration, inspection, and lossless LMDB → JSON → LMDB round trips rather than being a display-only report.
+
+```bash
+# Export a consistent snapshot of an existing catalog.
+./build/db_to_json --db filededup.lmdb --output file_catalog.json
+
+# Recreate a catalog from the interchange document.
+./build/json_to_db --db restored.lmdb --catalog file_catalog.json --create
+
+# Existing legacy imports remain supported.
+./build/json_to_db --db filededup.lmdb --inventory file_inventory.json --metadata file_metadata.json
+```
+
+#### Interchange contract
+
+- Add `schemas/catalog.schema.json` with its own `schema_version`, plus the source LMDB `catalog_schema_version`, export timestamp, tool version, record counts, and primary catalog records. Keep this canonical interchange document distinct from the legacy inventory and metadata manifests.
+- Export stable `file_id` values, complete scanner/file records, normalized metadata, raw ExifTool/FFprobe metadata when present, fingerprints, duplicate groups, recommendations, operation/error journals, and ID counters. Do not silently omit a populated record type.
+- Export primary records only; do not export derived secondary-index entries (`by_path`, `by_sha256`, `by_size`, and similar DBIs). Rebuild those indexes through `core/catalog_store` during import so the existing index-maintenance invariants remain enforced.
+- Preserve values unambiguously: encode 64-bit IDs and nanosecond timestamps as decimal strings, SHA-256 values as lowercase hex, and arbitrary binary/compressed payloads as Base64 with explicit codec/compression fields. Distinguish missing, null, zero, and empty values, and preserve timestamp timezone status and metadata/error states.
+- Produce deterministic records ordered by stable numeric IDs so repeated exports of an unchanged catalog are comparable. The export timestamp is informational and excluded from semantic round-trip comparisons.
+- Stream records with bounded memory instead of constructing a full JSON DOM for large catalogs. Validate JSON Schema and catalog-version compatibility during import; reject unsupported versions, malformed values, duplicate primary IDs, invalid references, and truncated input with clear nonzero failures.
+- Put shared JSON record encoding/decoding in a core interchange module used by both tools, rather than maintaining independent field mappings in the exporter and importer.
+
+#### Safety and consistency
+
+- `db_to_json` opens only an existing valid catalog, reads from one consistent LMDB snapshot, never creates or modifies the source, writes to a temporary output, and atomically publishes the JSON only after a successful export.
+- Canonical `--catalog` imports require explicit `--create` and a new destination. Build a temporary catalog, validate all records and references, rebuild indexes, run the equivalent of `filededup catalog check`, and publish the destination only after success. Never overwrite or partially update an existing non-empty catalog; any future merge mode must be a separate explicit operation.
+- Preserve the existing `json_to_db --inventory/--metadata` behavior for legacy manifests. The new `--catalog` option is the required path for lossless round trips.
+- Report exported/imported counts by record type and the destination path. Failures must not leave a seemingly valid partial JSON file or destination catalog.
+
+#### Verification
+
+Add automated tests for scanner-created inventory plus extracted metadata, empty catalogs, Unicode and paths longer than 511 bytes, missing optional fields, binary/raw metadata, duplicate hashes, journals, and counter preservation. Verify LMDB → JSON → LMDB record equivalence, path/hash lookups, rebuilt-index integrity, and semantic equality after a second export. Also test malformed JSON, unsupported versions, interrupted import/export, existing-destination protection, and bounded-memory operation on a large synthetic catalog.
+
+Output: `file_catalog.json`; import produces a validated LMDB catalog equivalent to the exported source.
+
 ## 4. JSON Intermediate File Architecture
 
 JSON is the system's communication contract. Every tool should use versioned manifests with stable file identifiers, workflow identifiers, timestamps, explicit status and error fields, and references to upstream records. Validate manifests with JSON Schema.
@@ -439,12 +478,15 @@ file_manager/
 ├── schemas/
 │   ├── inventory.schema.json
 │   ├── metadata.schema.json
+│   ├── catalog.schema.json
 │   ├── duplicates.schema.json
 │   ├── recommendations.schema.json
 │   └── operations.schema.json
 ├── tools/
 │   ├── scanner.cpp
 │   ├── metadata_extractor.cpp
+│   ├── db_to_json.cpp
+│   ├── json_to_db.cpp
 │   ├── duplicate_detector.cpp
 │   ├── duplicate_evaluator.cpp
 │   ├── file_organizer.cpp
@@ -452,6 +494,7 @@ file_manager/
 │   └── reporter.cpp
 ├── core/
 │   ├── json_interface.cpp
+│   ├── catalog_interchange.cpp
 │   ├── file_identity.cpp
 │   ├── hashing.cpp
 │   ├── metadata_rules.cpp
@@ -464,6 +507,7 @@ file_manager/
 ├── tests/
 │   ├── test_scanner.cpp
 │   ├── test_metadata.cpp
+│   ├── test_catalog_interchange.cpp
 │   ├── test_duplicates.cpp
 │   ├── test_scoring.cpp
 │   ├── test_organizer.cpp
@@ -549,6 +593,7 @@ Embedded dates may not contain timezone information. Preserve the original date 
 - Audio fingerprinting.
 - More advanced scoring.
 - Metadata-based date renaming by default, with explicit alternate date sources and a missing-date suggestion log.
+- Lossless bidirectional LMDB ↔ JSON catalog interchange using `db_to_json` and `json_to_db --catalog`.
 - Optional `--lowercase` filename option.
 - Qt6 review interface.
 ## 11. Architectural Recommendations
@@ -613,8 +658,9 @@ The current JSON-manifest contract (`nlohmann::json` DOM trees) works for small 
 
 **Decision:** Adopt an **LMDB environment directory** (default: `filededup.lmdb/`, containing `data.mdb` and `lock.mdb`) as the default shared inter-tool storage contract, keeping JSON as an explicit alternative and for:
 - Configuration (`config/scoring_rules.json`)
-- Human-readable summaries, schemas, and `--export-json` / `--export-jsonl` output
-- Backward-compatible `--import-json` during the transition period
+- Human-readable summaries and schemas
+- Lossless catalog interchange through `db_to_json` (LMDB → JSON) and `json_to_db --catalog` (JSON → LMDB)
+- Backward-compatible legacy inventory/metadata import through `json_to_db`
 
 #### 13.3 Target Architecture & Data Flow
 
@@ -637,7 +683,7 @@ reporter ─────────┘       │  ├── fingerprints  (uint
                           │  ├── recs          (uint64 group_id -> recommendation + scores)
                           │  ├── operations    (uint64 op_id -> audit / rollback entry)
                           │  └── errors        (uint64 err_id -> structured error record)
-                          └──► optional --export-json / --export-jsonl
+                          └──► db_to_json → versioned JSON → json_to_db --catalog → LMDB
 ```
 
 Key design rules:
@@ -720,6 +766,7 @@ Keep existing JSON tests and CLI workflows working throughout migration until cu
 - [x] **M2 — Duplicate Detector** (completed)
 - [x] **M3 — Evaluator, Organizer, Renamer, Reporter** (completed)
 - [x] **M4 — Verification & Benchmarks** (completed)
+- [ ] **M5 — Bidirectional JSON Catalog Interchange**
 
 | Phase | Scope | Key Deliverables | Exit Criteria |
 | --- | --- | --- | --- |
@@ -728,10 +775,11 @@ Keep existing JSON tests and CLI workflows working throughout migration until cu
 | **M2 — Duplicate Detector (completed)** | Add `DuplicateDetectorEngine::run(CatalogStore&, DetectorConfig)` alongside existing JSON overload. Reuse/persist `by_size`, `by_partial`, `by_sha256`, `phash`/`dhash`, and `fingerprints`. Add multi-index hashing for images and `by_duration` range-window matching for video/audio. | DB-backed `duplicate_detector` | Matches exact/similar group output of existing `test_duplicates`; measurable speedup & bounded RAM on 10k–100k synthetic dataset |
 | **M3 — Evaluator, Organizer, Renamer, Reporter (completed)** | Make LMDB the default for all remaining tools and preserve JSON execution via `--storage json`. Every LMDB tool opens existing catalogs only, using indexed lookups and recoverable operation journaling. Update `tools/display_metadata.py` with the same default, missing-catalog failure behavior, pagination, and JSON compatibility. | All 7 C++ tools + Python helper support both modes | End-to-end default LMDB workflow and selectable JSON workflow; missing catalogs fail clearly without creation; interrupted operations reconcile and missing/conflicting entries are logged |
 | **M4 — Verification & Benchmarks (completed)** | Benchmark synthetic catalogs (10k, 100k, 1M rows) on documented hardware/storage, cold and warm cache, comparing wall time, peak RSS, and disk size. Verify index integrity and both storage modes. | Benchmark report (`reports/m4_benchmark_report.md`) + integrity checker (`filededup catalog check`) + `benchmark_catalog` + updated docs and CI workflow (`.github/workflows/ci.yml`) | Correct output parity on shared fixtures; no unbounded application heap growth; measured ext4 performance published in `reports/m4_benchmark_report.md` |
+| **M5 — Bidirectional JSON Catalog Interchange (planned)** | Add `tools/db_to_json.cpp`, shared core catalog JSON codecs, `schemas/catalog.schema.json`, and canonical `json_to_db --catalog` import while retaining legacy import flags. Export/import all primary records with deterministic, bounded-memory streaming and rebuild secondary indexes through `CatalogStore`. Update CMake, CLI documentation, and CI. | `db_to_json` + extended `json_to_db` + interchange schema + round-trip tests | Scanner and metadata catalogs survive LMDB → JSON → LMDB → JSON round trips semantically unchanged; all primary records and counters are preserved; indexes pass `catalog check`; malformed/incomplete imports and existing destinations fail safely without partial output |
 
 #### 13.7 Compatibility & Rollback Plan
 
 - **Dual-mode operation:** Every tool defaults to `--storage lmdb` with `--db <catalog.lmdb>` (default `filededup.lmdb`), opens only an existing catalog, and fails clearly if it is missing or invalid. Use the explicit `filededup catalog init --db <path>` command to create one. Every tool supports `--storage json` with the existing JSON flags; JSON code remains supported after LMDB becomes the default.
-- **No silent data loss:** `tools/json_to_db` converts legacy `file_inventory.json` / `file_metadata.json` manifests into `filededup.lmdb`. Conversely, `--export-json` / `--export-jsonl` lets users inspect or archive results with standard JSON tools (`jq`, Python).
+- **No silent data loss:** `tools/db_to_json` will export a complete, versioned catalog snapshot to `file_catalog.json`, and `tools/json_to_db --catalog` will recreate LMDB from that document with validated records and rebuilt indexes. Existing `tools/json_to_db --inventory/--metadata` imports remain available for legacy manifests, but are not considered lossless catalog round trips. The canonical JSON remains usable with standard tools such as `jq` and Python.
 - **Safe default:** Raw EXIF/ffprobe blobs are excluded by default to keep `data.mdb` compact (~200–350 MiB per 1M files with full `path` + `sha256` indexes, vs. multi-GB raw JSON), with `--store-raw-metadata` available when full provenance is needed.
 - **Backup/copy caveat:** Copy LMDB catalogs with `mdb_copy` (or while no writer is active) rather than naive live copying during writes, so sparse `data.mdb` stays consistent and compact.
