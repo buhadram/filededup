@@ -29,7 +29,7 @@ The system consists of independent tools connected through a shared LMDB catalog
 | Tool 4 — Duplicate Evaluator | Score duplicate candidates and recommend files to keep. |
 | Tool 5 — File Organizer | Move duplicate candidates and zero-byte files to review folders. |
 | Tool 6 — File Renamer | Rename files using embedded creation dates; optionally lowercase names via an argument. |
-| Tool 7 — Audit / Reporter | Generate reports and operation history. |
+| Tool 7 — Audit / Reporter | Generate reports, operation history, and per-file listings. |
 | Tool 8 — Catalog Interchange | Export LMDB catalogs to versioned JSON and import interchange JSON back into LMDB without losing scanner or metadata records. |
 
 LMDB is the default inter-tool contract, accessed through the shared catalog API. Select `--storage json` to use the retained JSON manifest workflow. Modules should not depend on one another's internal C++ classes. JSON/NDJSON remain available for configuration, imports, exports, reports, and standalone interchange.
@@ -281,6 +281,17 @@ Files moved to review:            765
 Manual review required:            37
 Operation errors:                   0
 ```
+
+#### Per-file listing (`reporter --list-files`)
+
+`reporter --list-files` replaces the summary with one row per catalog file, in ascending `file_id` order. All rows come from one LMDB read snapshot, so the listing stays consistent even if the catalog changes while it runs. LMDB storage only.
+
+- Columns: `file_id`; `path` (full path, never truncated); `created` (UTC ISO 8601 from `ctime_ns`, blank when the catalog holds no timestamp); `sha256` (first 12 hex characters of the full SHA-256, blank when the file has no full hash, so partial hashes never appear in this column).
+- `--format table` (default): an aligned table with ASCII borders. A first pass over the snapshot measures column widths and a second pass prints, so memory does not grow with the number of files. Widths count UTF-8 code points, not terminal columns. Control characters and malformed bytes print as `?` so each file stays on one line.
+- `--format csv`: RFC 4180 CSV with a header row and LF line endings. A field containing a comma, quote, CR, or LF is quoted, with embedded quotes doubled. Paths are written exactly as stored.
+- Output goes to stdout in place of the summary. Exit codes: 0 success; 2 usage error (`--format` without `--list-files`, an unknown format, or `--storage json`); 1 the catalog cannot be opened or read. If a read fails partway through CSV output, the output stops and the exit code is 1.
+- `created` comes from `ctime_ns`, which the scanner fills with the birth time when the filesystem reports it and otherwise with the inode change time. The catalog does not record which one it holds, so on filesystems without birth time `created` is a change time.
+- JSON storage is not listed. The JSON inventory records only birth time (null when unavailable), so the same file would show a different `created` value than in LMDB output.
 
 ### 3.8 Tool 8 — LMDB ↔ JSON Catalog Interchange
 

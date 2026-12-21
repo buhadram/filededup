@@ -1,12 +1,20 @@
 #include "json.hpp"
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 #include "catalog_store.hpp"
+#include "json_interface.hpp"
 #endif
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
+#include <optional>
+#include <ostream>
 #include <string>
 
 using json = nlohmann::json;
@@ -23,6 +31,186 @@ std::size_t arrsize(const json& j, const char* k) {
     return 0;
 }
 
+enum class OutputFormat {
+    Table,
+    Csv,
+};
+
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+// One row of --list-files. Every field is display-ready text.
+struct ListingRow {
+    std::string file_id;
+    std::string path;     // full path exactly as stored
+    std::string created;  // UTC ISO 8601 from ctime_ns; empty when the catalog holds no timestamp
+    std::string sha256;   // first kShortHashChars hex digits of the full SHA-256; empty when absent
+};
+
+constexpr std::size_t kShortHashChars = 12;
+
+using RowVisitor = std::function<bool(const ListingRow&)>;
+// Calls the visitor once per row, in order. Returns false and sets *err if rows cannot be read.
+using RowSource = std::function<bool(const RowVisitor&, std::string*)>;
+
+// Length of the UTF-8 sequence starting at s[i], or 0 when it is malformed: bad continuation
+// byte, overlong form, surrogate, beyond U+10FFFF, or truncated. cp receives the code point.
+std::size_t utf8_sequence_at(const std::string& s, std::size_t i, uint32_t& cp) {
+    const auto lead = static_cast<unsigned char>(s[i]);
+    if (lead < 0x80) {
+        cp = lead;
+        return 1;
+    }
+    std::size_t len = 0;
+    uint32_t min_cp = 0;
+    if ((lead & 0xE0) == 0xC0) {
+        len = 2;
+        cp = lead & 0x1Fu;
+        min_cp = 0x80;
+    } else if ((lead & 0xF0) == 0xE0) {
+        len = 3;
+        cp = lead & 0x0Fu;
+        min_cp = 0x800;
+    } else if ((lead & 0xF8) == 0xF0) {
+        len = 4;
+        cp = lead & 0x07u;
+        min_cp = 0x10000;
+    } else {
+        return 0;
+    }
+    if (i + len > s.size()) return 0;
+    for (std::size_t k = 1; k < len; ++k) {
+        const auto b = static_cast<unsigned char>(s[i + k]);
+        if ((b & 0xC0) != 0x80) return 0;
+        cp = (cp << 6) | (b & 0x3Fu);
+    }
+    if (cp < min_cp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+    return len;
+}
+
+// Makes text safe for one table cell. Control characters and malformed bytes become '?', so a
+// file never spans several lines and each valid character occupies one column.
+std::string table_safe(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size();) {
+        uint32_t cp = 0;
+        const std::size_t len = utf8_sequence_at(s, i, cp);
+        if (len == 0) {
+            out += '?';
+            ++i;
+            continue;
+        }
+        const bool control = cp < 0x20 || (cp >= 0x7F && cp <= 0x9F);
+        if (control) out += '?';
+        else out.append(s, i, len);
+        i += len;
+    }
+    return out;
+}
+
+// Number of code points in UTF-8 text (continuation bytes do not count).
+std::size_t code_points(const std::string& s) {
+    std::size_t n = 0;
+    for (const char c : s) {
+        if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) ++n;
+    }
+    return n;
+}
+
+std::string padded(const std::string& text, std::size_t width, bool right_align) {
+    const std::size_t used = code_points(text);
+    const std::string fill(used < width ? width - used : 0, ' ');
+    return right_align ? fill + text : text + fill;
+}
+
+// Quotes a CSV field per RFC 4180 when it contains a comma, quote, CR, or LF.
+std::string csv_field(const std::string& value) {
+    if (value.find_first_of(",\"\r\n") == std::string::npos) return value;
+    std::string quoted = "\"";
+    for (const char c : value) {
+        if (c == '"') quoted += '"';
+        quoted += c;
+    }
+    return quoted + '"';
+}
+
+// Table cells in column order: file_id, path, created, sha256.
+std::array<std::string, 4> table_cells(const ListingRow& row) {
+    return {row.file_id, table_safe(row.path), row.created, row.sha256};
+}
+
+// Two passes over the same row source: the first measures column widths, the second prints.
+// Nothing is buffered, so memory does not grow with the number of files.
+bool write_table(const RowSource& rows, std::ostream& out, std::string* err) {
+    const std::array<std::string, 4> headers{"file_id", "path", "created", "sha256"};
+    constexpr std::array<bool, 4> right_align{true, false, false, false};
+
+    std::array<std::size_t, 4> width{};
+    for (std::size_t c = 0; c < headers.size(); ++c) width[c] = headers[c].size();
+
+    const bool measured = rows(
+        [&](const ListingRow& row) {
+            const auto cells = table_cells(row);
+            for (std::size_t c = 0; c < cells.size(); ++c) {
+                width[c] = std::max(width[c], code_points(cells[c]));
+            }
+            return true;
+        },
+        err);
+    if (!measured) return false;
+
+    const auto rule = [&] {
+        out << '+';
+        for (const std::size_t w : width) out << std::string(w + 2, '-') << '+';
+        out << '\n';
+    };
+    const auto line = [&](const std::array<std::string, 4>& cells) {
+        out << '|';
+        for (std::size_t c = 0; c < cells.size(); ++c) {
+            out << ' ' << padded(cells[c], width[c], right_align[c]) << " |";
+        }
+        out << '\n';
+    };
+
+    rule();
+    line(headers);
+    rule();
+    const bool printed = rows(
+        [&](const ListingRow& row) {
+            line(table_cells(row));
+            return true;
+        },
+        err);
+    if (!printed) return false;
+    rule();
+    return true;
+}
+
+bool write_csv(const RowSource& rows, std::ostream& out, std::string* err) {
+    out << "file_id,path,created,sha256\n";
+    return rows(
+        [&](const ListingRow& row) {
+            out << csv_field(row.file_id) << ',' << csv_field(row.path) << ',' << csv_field(row.created) << ','
+                << csv_field(row.sha256) << '\n';
+            return true;
+        },
+        err);
+}
+
+ListingRow listing_row(const filededup::CatalogFileRecord& rec) {
+    ListingRow row;
+    row.file_id = std::to_string(rec.file_id);
+    row.path = rec.path;
+    // ctime_ns is the birth time when the filesystem reports it, otherwise the inode change time.
+    if (rec.ctime_ns > 0) {
+        row.created = filededup::format_utc_iso8601(static_cast<std::time_t>(rec.ctime_ns / 1000000000));
+    }
+    if (rec.has_full_sha256) {
+        row.sha256 = filededup::sha256_raw_to_hex(rec.full_sha256).substr(0, kShortHashChars);
+    }
+    return row;
+}
+#endif
+
 void print_usage() {
     std::cout
         << "Usage: reporter [options]\n"
@@ -36,6 +224,8 @@ void print_usage() {
         << "  --recommendations <path>  Recommendations manifest for JSON mode\n"
         << "  --operations <path>       Organizer operations manifest for JSON mode\n"
         << "  --renames <path>          Renamer operations manifest for JSON mode\n"
+        << "  --list-files              List every catalog file (LMDB only) instead of the summary\n"
+        << "  --format <table|csv>      Output format for --list-files (default: table)\n"
         << "  -h, --help                Show this help message\n";
 }
 
@@ -46,6 +236,8 @@ int main(int argc, char** argv) {
     std::string db_path = "filededup.lmdb";
     std::string inv = "file_inventory.json", meta = "file_metadata.json", groups = "duplicate_groups.json";
     std::string recs = "duplicate_recommendations.json", ops = "file_operations.json", ren = "rename_operations.json";
+    bool list_files = false;
+    std::optional<OutputFormat> format_arg;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -74,10 +266,29 @@ int main(int argc, char** argv) {
             ops = argv[++i];
         } else if (a == "--renames" && i + 1 < argc) {
             ren = argv[++i];
+        } else if (a == "--list-files") {
+            list_files = true;
+        } else if (a == "--format" && i + 1 < argc) {
+            const std::string val = argv[++i];
+            if (val == "table") format_arg = OutputFormat::Table;
+            else if (val == "csv") format_arg = OutputFormat::Csv;
+            else {
+                std::cerr << "Invalid --format value: " << val << " (expected table|csv)\n";
+                return 2;
+            }
         } else {
             std::cerr << "Unknown or incomplete argument: " << a << "\n";
             return 2;
         }
+    }
+
+    if (format_arg && !list_files) {
+        std::cerr << "--format requires --list-files\n";
+        return 2;
+    }
+    if (list_files && storage == StorageMode::Json) {
+        std::cerr << "--list-files requires --storage lmdb\n";
+        return 2;
     }
 
     if (storage == StorageMode::Lmdb) {
@@ -95,6 +306,28 @@ int main(int argc, char** argv) {
                       << ". Initialize it explicitly with: filededup catalog init --db "
                       << db_path << "\n";
             return 1;
+        }
+
+        if (list_files) {
+            const OutputFormat format = format_arg.value_or(OutputFormat::Table);
+            std::string read_err;
+            auto snapshot = store.begin_read(&read_err);
+            if (!snapshot) {
+                std::cerr << "Cannot read LMDB catalog '" << db_path << "': " << read_err << "\n";
+                return 1;
+            }
+            // Both passes of the table writer read through this one snapshot.
+            const RowSource rows = [&](const RowVisitor& visit, std::string* err) {
+                return snapshot->for_each_file(
+                    [&](const filededup::CatalogFileRecord& rec) { return visit(listing_row(rec)); }, err);
+            };
+            const bool ok = format == OutputFormat::Csv ? write_csv(rows, std::cout, &read_err)
+                                                        : write_table(rows, std::cout, &read_err);
+            if (!ok) {
+                std::cerr << "Cannot list files in LMDB catalog '" << db_path << "': " << read_err << "\n";
+                return 1;
+            }
+            return 0;
         }
 
         const std::size_t files_scanned = static_cast<std::size_t>(store.count_files());
