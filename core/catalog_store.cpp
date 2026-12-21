@@ -20,11 +20,11 @@ namespace {
 
 constexpr uint16_t kCodecMagicVersion = 1;
 
-constexpr const char* kMetaSchemaVersion = "schema_version";
-constexpr const char* kMetaNextFileId = "next_file_id";
-constexpr const char* kMetaNextGroupId = "next_group_id";
-constexpr const char* kMetaNextOpId = "next_op_id";
-constexpr const char* kMetaNextErrId = "next_err_id";
+constexpr const char* kMetaSchemaVersion = kCatalogMetaSchemaVersion;
+constexpr const char* kMetaNextFileId = kCatalogMetaNextFileId;
+constexpr const char* kMetaNextGroupId = kCatalogMetaNextGroupId;
+constexpr const char* kMetaNextOpId = kCatalogMetaNextOpId;
+constexpr const char* kMetaNextErrId = kCatalogMetaNextErrId;
 
 constexpr unsigned int kDupIntFlags = MDB_DUPSORT | MDB_DUPFIXED | MDB_INTEGERDUP;
 constexpr unsigned int kIntDupIntFlags = MDB_INTEGERKEY | kDupIntFlags;
@@ -601,6 +601,23 @@ int next_id(MDB_txn* txn, unsigned int meta_dbi, const char* key_str, uint64_t& 
     return write_u64_meta(txn, meta_dbi, key_str, cur + 1);
 }
 
+// Keeps an allocator ahead of an ID that was stored with an explicit value, so the allocator can
+// never hand that ID out again. Auto-assigned IDs advance the allocator through next_id().
+bool advance_allocator_past(MDB_txn* txn, unsigned int meta_dbi, const char* key_str, uint64_t id,
+                            std::string* error_out) {
+    if (id == std::numeric_limits<uint64_t>::max()) {
+        set_err(error_out, "ID " + std::to_string(id) + " leaves no successor for " + key_str);
+        return false;
+    }
+    if (read_u64_meta(txn, meta_dbi, key_str, 1) > id) return true;
+    const int rc = write_u64_meta(txn, meta_dbi, key_str, id + 1);
+    if (rc != MDB_SUCCESS) {
+        set_lmdb_err(error_out, key_str, rc);
+        return false;
+    }
+    return true;
+}
+
 std::optional<CatalogFileRecord> get_file_in_txn(MDB_txn* txn, unsigned int files_dbi, uint64_t file_id) {
     MDB_val k{sizeof(uint64_t), &file_id};
     MDB_val v{};
@@ -1111,6 +1128,7 @@ uint64_t CatalogStore::WriteBatch::upsert_file(const CatalogFileRecord& input, s
             return 0;
         }
     }
+    if (!advance_allocator_past(txn_, d.meta, kMetaNextFileId, rec.file_id, error_out)) return 0;
 
     if (auto old_rec = get_file_in_txn(txn_, d.files, rec.file_id)) {
         int rc = remove_file_secondary_indexes(txn_, d.by_path, d.by_sha256, d.by_partial,
@@ -1347,6 +1365,7 @@ uint64_t CatalogStore::WriteBatch::put_duplicate_group(const CatalogDuplicateGro
             return 0;
         }
     }
+    if (!advance_allocator_past(txn_, store_->dbis_.meta, kMetaNextGroupId, g.group_id, error_out)) return 0;
     auto encoded = encode_dup_group(g);
     MDB_val k{sizeof(uint64_t), &g.group_id};
     MDB_val v{encoded.size(), encoded.data()};
@@ -1439,6 +1458,7 @@ uint64_t CatalogStore::WriteBatch::append_operation(const CatalogOperation& inpu
             return 0;
         }
     }
+    if (!advance_allocator_past(txn_, store_->dbis_.meta, kMetaNextOpId, op.op_id, error_out)) return 0;
     auto encoded = encode_operation(op);
     MDB_val k{sizeof(uint64_t), &op.op_id};
     MDB_val v{encoded.size(), encoded.data()};
@@ -1504,6 +1524,7 @@ uint64_t CatalogStore::WriteBatch::append_error(const CatalogErrorRecord& input,
             return 0;
         }
     }
+    if (!advance_allocator_past(txn_, store_->dbis_.meta, kMetaNextErrId, err.err_id, error_out)) return 0;
     auto encoded = encode_error(err);
     MDB_val k{sizeof(uint64_t), &err.err_id};
     MDB_val v{encoded.size(), encoded.data()};
@@ -1530,6 +1551,41 @@ bool CatalogStore::WriteBatch::set_meta_string(std::string_view key, std::string
         return false;
     }
     return true;
+}
+
+bool CatalogStore::WriteBatch::set_meta_u64(std::string_view key, uint64_t value, std::string* error_out) {
+    if (!active_ || !txn_) {
+        set_err(error_out, "WriteBatch is not active");
+        return false;
+    }
+    MDB_val k{key.size(), const_cast<char*>(key.data())};
+    MDB_val v{sizeof(uint64_t), &value};
+    int rc = mdb_put(txn_, store_->dbis_.meta, &k, &v, 0);
+    if (rc != MDB_SUCCESS) {
+        last_rc_ = rc;
+        set_lmdb_err(error_out, "put meta u64", rc);
+        return false;
+    }
+    return true;
+}
+
+bool CatalogStore::WriteBatch::contains(CatalogTable table, uint64_t id) const {
+    if (!active_ || !txn_ || id == 0) return false;
+    const auto& d = store_->dbis_;
+    unsigned int dbi = 0;
+    switch (table) {
+        case CatalogTable::Files: dbi = d.files; break;
+        case CatalogTable::Metadata: dbi = d.metadata; break;
+        case CatalogTable::RawMetadata: dbi = d.metadata_raw; break;
+        case CatalogTable::Fingerprints: dbi = d.fingerprints; break;
+        case CatalogTable::DuplicateGroups: dbi = d.dup_groups; break;
+        case CatalogTable::Recommendations: dbi = d.recs; break;
+        case CatalogTable::Operations: dbi = d.operations; break;
+        case CatalogTable::Errors: dbi = d.errors; break;
+    }
+    MDB_val k{sizeof(uint64_t), &id};
+    MDB_val v{};
+    return mdb_get(txn_, dbi, &k, &v) == MDB_SUCCESS;
 }
 
 // --- Transaction orchestration ---
@@ -1791,6 +1847,155 @@ std::optional<CatalogFileRecord> CatalogStore::ReadSnapshot::find_file_by_path(s
 std::vector<uint64_t> CatalogStore::ReadSnapshot::find_files_by_sha256(const Sha256Digest& digest) const {
     if (!txn_) return {};
     return store_->find_files_by_sha256_in_txn(txn_, digest);
+}
+
+namespace {
+
+// Scans every entry of `dbi` in key order within `txn`. Stops when `fn` returns false; fails
+// (without invoking `fn` on the bad entry) when a stored value cannot be decoded.
+template <typename Decode, typename Fn>
+bool snapshot_scan(MDB_txn* txn, unsigned int dbi, const char* table_name, Decode decode, Fn&& fn,
+                   std::string* error_out) {
+    MDB_cursor* cur = nullptr;
+    int rc = mdb_cursor_open(txn, dbi, &cur);
+    if (rc != MDB_SUCCESS) {
+        set_lmdb_err(error_out, (std::string("open cursor on ") + table_name).c_str(), rc);
+        return false;
+    }
+    bool ok = true;
+    MDB_val k{}, v{};
+    for (rc = mdb_cursor_get(cur, &k, &v, MDB_FIRST); rc == MDB_SUCCESS;
+         rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT)) {
+        auto rec = decode(v);
+        if (!rec) {
+            set_err(error_out, std::string("Corrupt record in ") + table_name + " DBI");
+            ok = false;
+            break;
+        }
+        if (!fn(*rec)) break;
+    }
+    mdb_cursor_close(cur);
+    return ok;
+}
+
+}  // namespace
+
+bool CatalogStore::ReadSnapshot::for_each_file(const std::function<bool(const CatalogFileRecord&)>& fn,
+                                               std::string* error_out) const {
+    if (!txn_) { set_err(error_out, "ReadSnapshot is not active"); return false; }
+    if (!fn) return true;
+    return snapshot_scan(txn_, store_->dbis_.files, "files", decode_file_record, fn, error_out);
+}
+
+bool CatalogStore::ReadSnapshot::for_each_metadata(const std::function<bool(const CatalogMediaMetadata&)>& fn,
+                                                   std::string* error_out) const {
+    if (!txn_) { set_err(error_out, "ReadSnapshot is not active"); return false; }
+    if (!fn) return true;
+    return snapshot_scan(txn_, store_->dbis_.metadata, "metadata", decode_media_metadata, fn, error_out);
+}
+
+bool CatalogStore::ReadSnapshot::for_each_raw_metadata(const std::function<bool(const CatalogRawMetadata&)>& fn,
+                                                       std::string* error_out) const {
+    if (!txn_) { set_err(error_out, "ReadSnapshot is not active"); return false; }
+    if (!fn) return true;
+    return snapshot_scan(txn_, store_->dbis_.metadata_raw, "metadata_raw", decode_raw_metadata, fn, error_out);
+}
+
+bool CatalogStore::ReadSnapshot::for_each_fingerprints(
+    const std::function<bool(const CatalogFingerprints&)>& fn, std::string* error_out) const {
+    if (!txn_) { set_err(error_out, "ReadSnapshot is not active"); return false; }
+    if (!fn) return true;
+    return snapshot_scan(txn_, store_->dbis_.fingerprints, "fingerprints", decode_fingerprints, fn, error_out);
+}
+
+bool CatalogStore::ReadSnapshot::for_each_duplicate_group(
+    const std::function<bool(const CatalogDuplicateGroup&)>& fn, std::string* error_out) const {
+    if (!txn_) { set_err(error_out, "ReadSnapshot is not active"); return false; }
+    if (!fn) return true;
+    return snapshot_scan(txn_, store_->dbis_.dup_groups, "dup_groups", decode_dup_group, fn, error_out);
+}
+
+bool CatalogStore::ReadSnapshot::for_each_recommendation(
+    const std::function<bool(const CatalogRecommendation&)>& fn, std::string* error_out) const {
+    if (!txn_) { set_err(error_out, "ReadSnapshot is not active"); return false; }
+    if (!fn) return true;
+    return snapshot_scan(txn_, store_->dbis_.recs, "recs", decode_rec, fn, error_out);
+}
+
+bool CatalogStore::ReadSnapshot::for_each_operation(const std::function<bool(const CatalogOperation&)>& fn,
+                                                    std::string* error_out) const {
+    if (!txn_) { set_err(error_out, "ReadSnapshot is not active"); return false; }
+    if (!fn) return true;
+    return snapshot_scan(txn_, store_->dbis_.operations, "operations", decode_operation, fn, error_out);
+}
+
+bool CatalogStore::ReadSnapshot::for_each_error(const std::function<bool(const CatalogErrorRecord&)>& fn,
+                                                std::string* error_out) const {
+    if (!txn_) { set_err(error_out, "ReadSnapshot is not active"); return false; }
+    if (!fn) return true;
+    return snapshot_scan(txn_, store_->dbis_.errors, "errors", decode_error, fn, error_out);
+}
+
+bool CatalogStore::ReadSnapshot::for_each_meta(
+    const std::function<bool(std::string_view, std::string_view)>& fn, std::string* error_out) const {
+    if (!txn_) { set_err(error_out, "ReadSnapshot is not active"); return false; }
+    if (!fn) return true;
+    MDB_cursor* cur = nullptr;
+    int rc = mdb_cursor_open(txn_, store_->dbis_.meta, &cur);
+    if (rc != MDB_SUCCESS) {
+        set_lmdb_err(error_out, "open cursor on meta", rc);
+        return false;
+    }
+    MDB_val k{}, v{};
+    for (rc = mdb_cursor_get(cur, &k, &v, MDB_FIRST); rc == MDB_SUCCESS;
+         rc = mdb_cursor_get(cur, &k, &v, MDB_NEXT)) {
+        const std::string_view key(static_cast<const char*>(k.mv_data), k.mv_size);
+        const std::string_view value(static_cast<const char*>(v.mv_data), v.mv_size);
+        if (!fn(key, value)) break;
+    }
+    mdb_cursor_close(cur);
+    return true;
+}
+
+std::optional<uint64_t> CatalogStore::ReadSnapshot::get_meta_u64(std::string_view key) const {
+    if (!txn_) return std::nullopt;
+    MDB_val k{key.size(), const_cast<char*>(key.data())};
+    MDB_val v{};
+    if (mdb_get(txn_, store_->dbis_.meta, &k, &v) != MDB_SUCCESS || v.mv_size != sizeof(uint64_t)) {
+        return std::nullopt;
+    }
+    uint64_t out = 0;
+    std::memcpy(&out, v.mv_data, sizeof(out));
+    return out;
+}
+
+std::optional<uint64_t> CatalogStore::ReadSnapshot::largest_id(CatalogTable table) const {
+    if (!txn_) return std::nullopt;
+    const auto& d = store_->dbis_;
+    unsigned int dbi = 0;
+    switch (table) {
+        case CatalogTable::Files: dbi = d.files; break;
+        case CatalogTable::Metadata: dbi = d.metadata; break;
+        case CatalogTable::RawMetadata: dbi = d.metadata_raw; break;
+        case CatalogTable::Fingerprints: dbi = d.fingerprints; break;
+        case CatalogTable::DuplicateGroups: dbi = d.dup_groups; break;
+        case CatalogTable::Recommendations: dbi = d.recs; break;
+        case CatalogTable::Operations: dbi = d.operations; break;
+        case CatalogTable::Errors: dbi = d.errors; break;
+    }
+    // Primary tables are keyed by their integer ID (MDB_INTEGERKEY), so the last key is the largest.
+    MDB_cursor* cursor = nullptr;
+    if (mdb_cursor_open(txn_, dbi, &cursor) != MDB_SUCCESS) return std::nullopt;
+    MDB_val k{};
+    MDB_val v{};
+    std::optional<uint64_t> out;
+    if (mdb_cursor_get(cursor, &k, &v, MDB_LAST) == MDB_SUCCESS && k.mv_size == sizeof(uint64_t)) {
+        uint64_t id = 0;
+        std::memcpy(&id, k.mv_data, sizeof(id));
+        out = id;
+    }
+    mdb_cursor_close(cursor);
+    return out;
 }
 
 std::vector<uint64_t> CatalogStore::find_files_by_partial_sha256(const Sha256Digest& digest) const {

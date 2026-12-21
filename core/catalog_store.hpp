@@ -214,6 +214,26 @@ struct IntegrityReport {
     std::vector<std::string> issues;
 };
 
+// Primary tables addressed by stable numeric IDs (see WriteBatch::contains).
+enum class CatalogTable : uint8_t {
+    Files = 0,
+    Metadata = 1,
+    RawMetadata = 2,
+    Fingerprints = 3,
+    DuplicateGroups = 4,
+    Recommendations = 5,
+    Operations = 6,
+    Errors = 7,
+};
+
+// Reserved `meta` keys. Schema version and ID counters are 8-byte little-endian integers;
+// every other meta entry is a UTF-8 string.
+inline constexpr const char* kCatalogMetaSchemaVersion = "schema_version";
+inline constexpr const char* kCatalogMetaNextFileId = "next_file_id";
+inline constexpr const char* kCatalogMetaNextGroupId = "next_group_id";
+inline constexpr const char* kCatalogMetaNextOpId = "next_op_id";
+inline constexpr const char* kCatalogMetaNextErrId = "next_err_id";
+
 // Digest conversion helpers.
 Sha256Digest sha256_path_raw(std::string_view path);
 std::optional<Sha256Digest> sha256_hex_to_raw(std::string_view hex);
@@ -276,6 +296,10 @@ public:
         uint64_t append_error(const CatalogErrorRecord& err, std::string* error_out = nullptr);
 
         bool set_meta_string(std::string_view key, std::string_view value, std::string* error_out = nullptr);
+        bool set_meta_u64(std::string_view key, uint64_t value, std::string* error_out = nullptr);
+
+        // True when a primary record with this ID exists, including writes made earlier in this batch.
+        bool contains(CatalogTable table, uint64_t id) const;
 
         // Returns MDB_SUCCESS (0) or LMDB error code (e.g., MDB_MAP_FULL).
         int commit_raw();
@@ -333,6 +357,33 @@ public:
 
         std::optional<CatalogFileRecord> find_file_by_path(std::string_view path) const;
         std::vector<uint64_t> find_files_by_sha256(const Sha256Digest& digest) const;
+
+        // Ascending-ID iteration over the primary tables of this snapshot. A callback returning
+        // false stops the scan. Returns false (and sets error_out) if a stored record cannot be
+        // decoded, so callers never silently skip data.
+        bool for_each_file(const std::function<bool(const CatalogFileRecord&)>& fn,
+                           std::string* error_out = nullptr) const;
+        bool for_each_metadata(const std::function<bool(const CatalogMediaMetadata&)>& fn,
+                               std::string* error_out = nullptr) const;
+        bool for_each_raw_metadata(const std::function<bool(const CatalogRawMetadata&)>& fn,
+                                   std::string* error_out = nullptr) const;
+        bool for_each_fingerprints(const std::function<bool(const CatalogFingerprints&)>& fn,
+                                   std::string* error_out = nullptr) const;
+        bool for_each_duplicate_group(const std::function<bool(const CatalogDuplicateGroup&)>& fn,
+                                      std::string* error_out = nullptr) const;
+        bool for_each_recommendation(const std::function<bool(const CatalogRecommendation&)>& fn,
+                                     std::string* error_out = nullptr) const;
+        bool for_each_operation(const std::function<bool(const CatalogOperation&)>& fn,
+                                std::string* error_out = nullptr) const;
+        bool for_each_error(const std::function<bool(const CatalogErrorRecord&)>& fn,
+                            std::string* error_out = nullptr) const;
+        // Raw `meta` entries (keys and values as stored, including counters).
+        bool for_each_meta(const std::function<bool(std::string_view key, std::string_view value)>& fn,
+                           std::string* error_out = nullptr) const;
+        // Returns nullopt when the key is absent or is not an 8-byte integer.
+        std::optional<uint64_t> get_meta_u64(std::string_view key) const;
+        // Largest primary ID stored in `table`, or nullopt when the table is empty.
+        std::optional<uint64_t> largest_id(CatalogTable table) const;
 
     private:
         friend class CatalogStore;

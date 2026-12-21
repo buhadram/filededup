@@ -35,3 +35,15 @@ jobs:
 
       - name: Benchmark smoke check
         run: ./build/benchmark_catalog --sizes 1000 --lookups 500 --json-max-rows 1000
+
+      - name: Catalog interchange smoke check
+        run: |
+          set -euo pipefail
+          work=build/interchange_smoke
+          rm -rf "$work"
+          ./build/benchmark_catalog --sizes 1000 --work-dir "$work" --keep --lookups 500 --json-max-rows 0
+          ./build/db_to_json --db "$work/bench_1000.lmdb" --output "$work/file_catalog.json"
+          ./build/json_to_db --catalog "$work/file_catalog.json" --db "$work/restored.lmdb" --create
+          ./build/filededup catalog check --db "$work/restored.lmdb"
+          ./build/db_to_json --db "$work/restored.lmdb" --output "$work/reexport.json"
+          cmp <(grep -v '"exported_at"' "$work/file_catalog.json") <(grep -v '"exported_at"' "$work/reexport.json")

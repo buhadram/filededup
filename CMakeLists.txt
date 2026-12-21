@@ -107,6 +107,15 @@ if(HAVE_CATALOG_STORE)
     target_include_directories(operation_journal PUBLIC ${CMAKE_SOURCE_DIR}/core)
     target_link_libraries(operation_journal PUBLIC catalog_store filededup_hashing)
 
+    add_library(catalog_interchange STATIC
+        core/catalog_interchange.cpp
+    )
+    target_include_directories(catalog_interchange PUBLIC
+        ${CMAKE_SOURCE_DIR}/core
+        ${CMAKE_SOURCE_DIR}/include
+    )
+    target_link_libraries(catalog_interchange PUBLIC catalog_store filededup_foundation)
+
     target_link_libraries(duplicate_evaluator PRIVATE catalog_store filededup_foundation)
     target_compile_definitions(duplicate_evaluator PRIVATE FILEDEDUP_HAVE_CATALOG_STORE=1)
 
@@ -127,7 +136,12 @@ if(HAVE_CATALOG_STORE)
     target_compile_definitions(metadata_extractor PRIVATE FILEDEDUP_HAVE_CATALOG_STORE=1)
 
     add_executable(json_to_db tools/json_to_db.cpp)
-    target_link_libraries(json_to_db PRIVATE catalog_store filededup_foundation)
+    target_include_directories(json_to_db PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(json_to_db PRIVATE catalog_interchange catalog_store filededup_foundation)
+
+    add_executable(db_to_json tools/db_to_json.cpp)
+    target_include_directories(db_to_json PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(db_to_json PRIVATE catalog_interchange catalog_store filededup_foundation)
 
     add_executable(benchmark_catalog tools/benchmark_catalog.cpp)
     target_link_libraries(benchmark_catalog PRIVATE catalog_store filededup_foundation filededup_hashing)
@@ -195,5 +209,15 @@ if(BUILD_TESTING)
         add_executable(test_catalog_store tests/test_catalog_store.cpp)
         target_link_libraries(test_catalog_store PRIVATE catalog_store GTest::gtest_main)
         gtest_discover_tests(test_catalog_store)
+
+        add_executable(test_catalog_interchange tests/test_catalog_interchange.cpp)
+        target_link_libraries(test_catalog_interchange PRIVATE catalog_interchange catalog_store GTest::gtest_main)
+        target_compile_definitions(test_catalog_interchange PRIVATE
+            JSON_TO_DB_EXECUTABLE="$<TARGET_FILE:json_to_db>"
+            DB_TO_JSON_EXECUTABLE="$<TARGET_FILE:db_to_json>"
+            CATALOG_SCHEMA_PATH="${CMAKE_SOURCE_DIR}/schemas/catalog.schema.json"
+        )
+        add_dependencies(test_catalog_interchange json_to_db db_to_json)
+        gtest_discover_tests(test_catalog_interchange)
     endif()
 endif()

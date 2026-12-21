@@ -1,3 +1,4 @@
+#include "catalog_interchange.hpp"
 #include "catalog_store.hpp"
 #include "config.hpp"
 #include "json.hpp"
@@ -174,10 +175,34 @@ void print_usage() {
         << "  --db <path>              Target LMDB catalog directory (default: filededup.lmdb)\n"
         << "  --inventory <path>       Legacy inventory JSON manifest to import\n"
         << "  --metadata <path>        Legacy metadata JSON manifest to import\n"
+        << "  --catalog <path>         Canonical catalog interchange document from db_to_json.\n"
+        << "                           Requires --create and a new --db destination; builds and\n"
+        << "                           validates a temporary catalog, then publishes it atomically.\n"
+        << "                           Cannot be combined with --inventory, --metadata, or\n"
+        << "                           --store-raw-metadata.\n"
         << "  --create                 Create catalog if missing (default: open existing only)\n"
         << "  --store-raw-metadata     Persist raw exif/ffprobe blobs into metadata_raw DBI\n"
         << "  --batch-size <N>         Records per LMDB write transaction (default: 1000)\n"
         << "  -h, --help               Show this help message\n";
+}
+
+int run_catalog_import(const std::string& catalog_path, const std::string& db_path) {
+    filededup::CatalogRecordCounts counts;
+    std::string err;
+    if (!filededup::import_catalog_from_json(catalog_path, db_path, &counts, &err)) {
+        std::cerr << "Catalog import failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "Imported catalog " << catalog_path << " -> " << db_path << "\n"
+              << "  files=" << counts.files
+              << " metadata=" << counts.metadata
+              << " raw_metadata=" << counts.raw_metadata
+              << " fingerprints=" << counts.fingerprints << "\n"
+              << "  duplicate_groups=" << counts.duplicate_groups
+              << " recommendations=" << counts.recommendations
+              << " operations=" << counts.operations
+              << " errors=" << counts.errors << "\n";
+    return 0;
 }
 
 }  // namespace
@@ -186,6 +211,7 @@ int main(int argc, char** argv) {
     std::string db_path = "filededup.lmdb";
     std::string inventory_path;
     std::string metadata_path;
+    std::string catalog_path;
     bool create_if_missing = false;
     bool store_raw_metadata = false;
     std::size_t batch_size = 1000;
@@ -204,6 +230,9 @@ int main(int argc, char** argv) {
         } else if (arg == "--metadata") {
             if (i + 1 >= argc) { std::cerr << "Missing value for --metadata\n"; return 2; }
             metadata_path = argv[++i];
+        } else if (arg == "--catalog") {
+            if (i + 1 >= argc) { std::cerr << "Missing value for --catalog\n"; return 2; }
+            catalog_path = argv[++i];
         } else if (arg == "--create") {
             create_if_missing = true;
         } else if (arg == "--store-raw-metadata") {
@@ -220,8 +249,20 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!catalog_path.empty()) {
+        if (!inventory_path.empty() || !metadata_path.empty() || store_raw_metadata) {
+            std::cerr << "--catalog cannot be combined with --inventory, --metadata, or --store-raw-metadata\n";
+            return 2;
+        }
+        if (!create_if_missing) {
+            std::cerr << "--catalog builds a new catalog and requires --create\n";
+            return 2;
+        }
+        return run_catalog_import(catalog_path, db_path);
+    }
+
     if (inventory_path.empty() && metadata_path.empty()) {
-        std::cerr << "Specify at least one of --inventory or --metadata\n";
+        std::cerr << "Specify at least one of --inventory, --metadata, or --catalog\n";
         return 2;
     }
 

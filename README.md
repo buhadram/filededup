@@ -2,7 +2,7 @@
 
 Modular C++20 CLI tools for scanning, extracting metadata, detecting exact/similar duplicates, scoring, organizing, renaming, and reporting.
 
-> **Storage migration status:** **Phases M0–M4 are complete.** All 7 C++ tools (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`) and `tools/display_metadata.py` now default to `--storage lmdb` (`--db filededup.lmdb`, opening existing catalogs only) with `--storage json` retained for legacy manifests, plus `json_to_db`, `filededup catalog check`, `benchmark_catalog`, CI (`.github/workflows/ci.yml`), and measured 10k/100k/1M benchmarks (`reports/m4_benchmark_report.md`).
+> **Storage migration status:** **Phases M0–M5 are complete.** All 7 C++ tools (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`) and `tools/display_metadata.py` now default to `--storage lmdb` (`--db filededup.lmdb`, opening existing catalogs only) with `--storage json` retained for legacy manifests, plus `db_to_json` and `json_to_db` (legacy imports and the `--catalog` interchange import), `filededup catalog check`, `benchmark_catalog`, CI (`.github/workflows/ci.yml`), and measured 10k/100k/1M benchmarks (`reports/m4_benchmark_report.md`).
 
 ## Prerequisites & Setup
 
@@ -126,7 +126,22 @@ Full SHA-256 hashing is mandatory for every completed metadata record (there is 
 
 ```bash
 ./build/json_to_db --db filededup.lmdb [--inventory file_inventory.json] [--metadata file_metadata.json] [--create] [--store-raw-metadata] [--batch-size N]
+./build/json_to_db --catalog file_catalog.json --db restored.lmdb --create
 ```
+
+### Catalog Interchange (`build/db_to_json`, `build/json_to_db --catalog`)
+
+```bash
+./build/db_to_json --db filededup.lmdb --output file_catalog.json
+./build/json_to_db --catalog file_catalog.json --db restored.lmdb --create
+./build/filededup catalog check --db restored.lmdb
+```
+
+- `db_to_json` exports an existing catalog (`--db`, default `filededup.lmdb`) from one consistent read snapshot. It never creates or modifies the source. Output goes to a temporary file that is renamed to `--output` (default `file_catalog.json`) only after the export succeeds. Record counts by type are printed.
+- `json_to_db --catalog` is the lossless import. It requires `--create` and a destination that does not already exist, and it cannot be combined with `--inventory`, `--metadata`, or `--store-raw-metadata`. The catalog is built in a temporary directory through `CatalogStore`, which maintains the secondary indexes. The import then runs the same integrity check as `filededup catalog check` and publishes the destination only on success. A failed import leaves neither the destination nor the temporary directory.
+- Legacy `json_to_db --inventory/--metadata` imports are unchanged and are not lossless round trips.
+- The format is specified in [schemas/catalog.schema.json](schemas/catalog.schema.json). The document records `schema_version` (currently `1.0`), the source `catalog_schema_version`, `exported_at`, the tool version, ID counters, catalog metadata, and per-type record counts. It contains primary records only; secondary indexes are rebuilt on import. Records are written in primary-key order, so exporting an unchanged catalog twice differs only in `exported_at`. 64-bit IDs and nanosecond timestamps are decimal strings, SHA-256 values are lowercase hex, and binary payloads are Base64 with explicit codec and compression fields.
+- Import rejects unsupported schema or catalog versions, malformed or truncated JSON, duplicate primary IDs, references to missing files, invalid field values, out-of-order sections, count mismatches, and counters that do not exceed the largest ID in their table. Export never writes such a counter: when a stored counter is behind (catalogs written before explicit IDs advanced the allocators, such as those from older `duplicate_detector` runs), it is exported as one past the largest ID and `db_to_json` prints a note. Text must be valid UTF-8; export fails on anything else rather than writing lossy output.
 
 ### Benchmark Harness (`build/benchmark_catalog`)
 
