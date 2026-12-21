@@ -321,6 +321,29 @@ public:
                                  std::string_view reason = {}, std::string* error_out = nullptr);
     std::optional<uint64_t> append_error(const CatalogErrorRecord& err, std::string* error_out = nullptr);
 
+    // RAII read snapshot: one LMDB read transaction shared by many lookups, so per-lookup
+    // transaction setup/teardown is paid once. Must not outlive the CatalogStore.
+    class ReadSnapshot {
+    public:
+        ~ReadSnapshot();
+        ReadSnapshot(const ReadSnapshot&) = delete;
+        ReadSnapshot& operator=(const ReadSnapshot&) = delete;
+        ReadSnapshot(ReadSnapshot&& other) noexcept;
+        ReadSnapshot& operator=(ReadSnapshot&& other) noexcept;
+
+        std::optional<CatalogFileRecord> find_file_by_path(std::string_view path) const;
+        std::vector<uint64_t> find_files_by_sha256(const Sha256Digest& digest) const;
+
+    private:
+        friend class CatalogStore;
+        ReadSnapshot(const CatalogStore* store, MDB_txn* txn);
+        const CatalogStore* store_ = nullptr;
+        MDB_txn* txn_ = nullptr;
+    };
+
+    // Opens a read snapshot (MVCC; does not block writers).
+    std::optional<ReadSnapshot> begin_read(std::string* error_out = nullptr) const;
+
     // Primary and secondary lookups (lock-free MVCC read transactions).
     std::optional<std::string> get_meta_string(std::string_view key) const;
     std::optional<CatalogFileRecord> get_file_by_id(uint64_t file_id) const;
@@ -381,6 +404,8 @@ private:
 
     bool open_dbis(MDB_txn* txn, bool create, std::string* error_out);
     bool grow_map_locked(std::string* error_out);
+    std::optional<CatalogFileRecord> find_file_by_path_in_txn(MDB_txn* txn, std::string_view path) const;
+    std::vector<uint64_t> find_files_by_sha256_in_txn(MDB_txn* txn, const Sha256Digest& digest) const;
 
     MDB_env* env_ = nullptr;
     DbiHandles dbis_{};

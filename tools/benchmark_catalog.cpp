@@ -234,8 +234,40 @@ json benchmark_lmdb_lookups(const fs::path& db_path,
         return json{{"ok", false}, {"error", err}};
     }
 
+    // Same queries, but all sharing one read snapshot (one LMDB read txn for the whole phase).
+    auto run_snapshot_phase = [&]() {
+        std::size_t sink = 0;
+        std::string snap_err;
+        auto snap = store.begin_read(&snap_err);
+        if (!snap) return json{{"ok", false}, {"error", snap_err}};
+
+        auto t0 = SteadyClock::now();
+        for (const auto& p : normal_paths) {
+            if (snap->find_file_by_path(p).has_value()) ++sink;
+        }
+        auto t1 = SteadyClock::now();
+        for (const auto& p : long_paths) {
+            if (snap->find_file_by_path(p).has_value()) ++sink;
+        }
+        auto t2 = SteadyClock::now();
+        for (const auto& s : shas) {
+            sink += snap->find_files_by_sha256(s).size();
+        }
+        auto t3 = SteadyClock::now();
+
+        const double denom = std::max<std::size_t>(1, normal_paths.size());
+        return json{
+            {"ok", true},
+            {"path_normal_ms_per_op", elapsed_ms(t0, t1) / denom},
+            {"path_long_ms_per_op", elapsed_ms(t1, t2) / denom},
+            {"sha256_ms_per_op", elapsed_ms(t2, t3) / denom},
+            {"hits", static_cast<uint64_t>(sink)},
+        };
+    };
+
     const json cold = run_phase(store);
     const json warm = run_phase(store);
+    const json warm_snapshot = run_snapshot_phase();
 
     uint64_t scanned = 0;
     const auto scan_t0 = SteadyClock::now();
@@ -250,6 +282,7 @@ json benchmark_lmdb_lookups(const fs::path& db_path,
         {"open_ms", open_ms},
         {"cold", cold},
         {"warm", warm},
+        {"warm_snapshot", warm_snapshot},
         {"full_scan_ms", scan_ms},
         {"scanned_rows", scanned},
     };
@@ -368,6 +401,29 @@ std::string render_markdown_report(const json& report) {
            << " | " << fmt_double(lk.at("warm").at("sha256_ms_per_op").get<double>(), 4)
            << " | " << fmt_double(lk.at("full_scan_ms").get<double>(), 1)
            << " | " << fmt_double(l.at("lookup_peak_rss_mib").get<double>(), 1)
+           << " |\n";
+    }
+
+    md << "\n## LMDB Warm Lookups, Shared Read Snapshot (one read txn per phase)\n\n";
+    md << "Same queries as the table above, but every lookup in a phase shares one LMDB read "
+          "transaction. The difference from the per-call warm columns is the transaction "
+          "setup/teardown cost paid on each call.\n\n";
+    md << "| Rows | Per-call warm path (ms/op) | Snapshot warm path (ms/op) | "
+          "Per-call warm long >511B (ms/op) | Snapshot warm long >511B (ms/op) | "
+          "Per-call warm sha256 (ms/op) | Snapshot warm sha256 (ms/op) |\n";
+    md << "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n";
+    for (const auto& row : report.at("results")) {
+        const auto& lk = row.at("lmdb").at("lookups");
+        if (!lk.contains("warm_snapshot") || !lk.at("warm_snapshot").value("ok", false)) continue;
+        const auto& w = lk.at("warm");
+        const auto& s = lk.at("warm_snapshot");
+        md << "| " << row.at("rows").get<std::size_t>()
+           << " | " << fmt_double(w.at("path_normal_ms_per_op").get<double>(), 4)
+           << " | " << fmt_double(s.at("path_normal_ms_per_op").get<double>(), 4)
+           << " | " << fmt_double(w.at("path_long_ms_per_op").get<double>(), 4)
+           << " | " << fmt_double(s.at("path_long_ms_per_op").get<double>(), 4)
+           << " | " << fmt_double(w.at("sha256_ms_per_op").get<double>(), 4)
+           << " | " << fmt_double(s.at("sha256_ms_per_op").get<double>(), 4)
            << " |\n";
     }
 

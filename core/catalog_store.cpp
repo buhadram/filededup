@@ -1706,10 +1706,8 @@ std::optional<CatalogFileRecord> CatalogStore::get_file_by_id(uint64_t file_id) 
     return res;
 }
 
-std::optional<CatalogFileRecord> CatalogStore::find_file_by_path(std::string_view path) const {
-    if (!env_ || path.empty()) return std::nullopt;
-    MDB_txn* txn = nullptr;
-    if (mdb_txn_begin(env_, nullptr, MDB_RDONLY, &txn) != MDB_SUCCESS) return std::nullopt;
+std::optional<CatalogFileRecord> CatalogStore::find_file_by_path_in_txn(MDB_txn* txn,
+                                                                       std::string_view path) const {
     std::optional<CatalogFileRecord> res;
     Sha256Digest ph = sha256_path_raw(path);
     auto candidates = collect_dup_ids(txn, dbis_.by_path, {ph.size(), ph.data()});
@@ -1720,6 +1718,20 @@ std::optional<CatalogFileRecord> CatalogStore::find_file_by_path(std::string_vie
             break;
         }
     }
+    return res;
+}
+
+std::vector<uint64_t> CatalogStore::find_files_by_sha256_in_txn(MDB_txn* txn,
+                                                                const Sha256Digest& digest) const {
+    Sha256Digest copy = digest;
+    return collect_dup_ids(txn, dbis_.by_sha256, {copy.size(), copy.data()});
+}
+
+std::optional<CatalogFileRecord> CatalogStore::find_file_by_path(std::string_view path) const {
+    if (!env_ || path.empty()) return std::nullopt;
+    MDB_txn* txn = nullptr;
+    if (mdb_txn_begin(env_, nullptr, MDB_RDONLY, &txn) != MDB_SUCCESS) return std::nullopt;
+    auto res = find_file_by_path_in_txn(txn, path);
     mdb_txn_abort(txn);
     return res;
 }
@@ -1728,10 +1740,57 @@ std::vector<uint64_t> CatalogStore::find_files_by_sha256(const Sha256Digest& dig
     if (!env_) return {};
     MDB_txn* txn = nullptr;
     if (mdb_txn_begin(env_, nullptr, MDB_RDONLY, &txn) != MDB_SUCCESS) return {};
-    Sha256Digest copy = digest;
-    auto ids = collect_dup_ids(txn, dbis_.by_sha256, {copy.size(), copy.data()});
+    auto ids = find_files_by_sha256_in_txn(txn, digest);
     mdb_txn_abort(txn);
     return ids;
+}
+
+std::optional<CatalogStore::ReadSnapshot> CatalogStore::begin_read(std::string* error_out) const {
+    if (!env_) {
+        set_err(error_out, "CatalogStore is not open");
+        return std::nullopt;
+    }
+    MDB_txn* txn = nullptr;
+    int rc = mdb_txn_begin(env_, nullptr, MDB_RDONLY, &txn);
+    if (rc != MDB_SUCCESS) {
+        set_lmdb_err(error_out, "mdb_txn_begin (read)", rc);
+        return std::nullopt;
+    }
+    return ReadSnapshot(this, txn);
+}
+
+CatalogStore::ReadSnapshot::ReadSnapshot(const CatalogStore* store, MDB_txn* txn)
+    : store_(store), txn_(txn) {}
+
+CatalogStore::ReadSnapshot::~ReadSnapshot() {
+    if (txn_) mdb_txn_abort(txn_);
+}
+
+CatalogStore::ReadSnapshot::ReadSnapshot(ReadSnapshot&& other) noexcept
+    : store_(other.store_), txn_(other.txn_) {
+    other.txn_ = nullptr;
+    other.store_ = nullptr;
+}
+
+CatalogStore::ReadSnapshot& CatalogStore::ReadSnapshot::operator=(ReadSnapshot&& other) noexcept {
+    if (this != &other) {
+        if (txn_) mdb_txn_abort(txn_);
+        store_ = other.store_;
+        txn_ = other.txn_;
+        other.txn_ = nullptr;
+        other.store_ = nullptr;
+    }
+    return *this;
+}
+
+std::optional<CatalogFileRecord> CatalogStore::ReadSnapshot::find_file_by_path(std::string_view path) const {
+    if (!txn_ || path.empty()) return std::nullopt;
+    return store_->find_file_by_path_in_txn(txn_, path);
+}
+
+std::vector<uint64_t> CatalogStore::ReadSnapshot::find_files_by_sha256(const Sha256Digest& digest) const {
+    if (!txn_) return {};
+    return store_->find_files_by_sha256_in_txn(txn_, digest);
 }
 
 std::vector<uint64_t> CatalogStore::find_files_by_partial_sha256(const Sha256Digest& digest) const {
