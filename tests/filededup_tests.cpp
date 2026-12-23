@@ -1084,6 +1084,7 @@ TEST_F(FileDedupCliTest, M4BenchmarkCatalogSmokeTest) {
     const fs::path out_json = temp_dir / "bench_report.json";
     const std::string cmd = shell_quote(BENCHMARK_CATALOG_EXECUTABLE) +
         " --sizes 500 --lookups 200 --json-max-rows 500" +
+        " --detector-max-rows 500 --heap-iterations 2" +
         " --work-dir " + shell_quote(work_dir.string()) +
         " --output " + shell_quote(out_json.string()) + " >/dev/null";
     ASSERT_EQ(std::system(cmd.c_str()), 0);
@@ -1095,8 +1096,18 @@ TEST_F(FileDedupCliTest, M4BenchmarkCatalogSmokeTest) {
     const auto& row = report.at("results")[0];
     EXPECT_EQ(row.at("rows"), 500u);
     EXPECT_TRUE(row.at("lmdb").at("integrity_ok").get<bool>());
+    EXPECT_TRUE(row.at("lmdb").at("lookup_parity_ok").get<bool>());
     EXPECT_TRUE(row.at("json").is_object());
     EXPECT_GT(row.at("lmdb").at("lookup_peak_rss_mib").get<double>(), 0.0);
+    EXPECT_TRUE(row.at("lmdb").at("lookups").at("heap_stability").at("ok").get<bool>());
+    ASSERT_TRUE(row.at("detector").is_object());
+    EXPECT_TRUE(row.at("detector").at("parity_ok").get<bool>());
+    EXPECT_TRUE(row.at("detector").at("integrity_ok").get<bool>());
+    EXPECT_TRUE(row.at("detector").at("heap_stability").at("ok").get<bool>());
+    EXPECT_GT(row.at("detector").at("peak_rss_mib").get<double>(), 0.0);
+    EXPECT_FALSE(report.at("environment").at("cpu_model").get<std::string>().empty());
+    EXPECT_FALSE(report.at("environment").at("storage").at("filesystem").get<std::string>().empty());
+    EXPECT_TRUE(report.at("verification").at("overall_ok").get<bool>());
     EXPECT_FALSE(fs::exists(work_dir));
 }
 #endif

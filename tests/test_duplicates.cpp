@@ -877,6 +877,24 @@ TEST_F(DuplicateDetectorTest, LmdbParityWithJsonForExactImageVideoAndAudio) {
     EXPECT_EQ(lmdb_res.at("summary").at("similar_audio_groups"), json_res.at("summary").at("similar_audio_groups"));
     EXPECT_EQ(lmdb_res.at("summary").at("total_groups"), 4u);
 
+    auto canonical_groups = [](const json& manifest) {
+        json groups = json::array();
+        for (const auto& group : manifest.at("duplicate_groups")) {
+            groups.push_back({
+                {"detection_type", group.at("detection_type")},
+                {"matching_algorithm", group.at("matching_algorithm")},
+                {"confidence", group.at("confidence")},
+                {"auto_move_eligible", group.at("auto_move_eligible")},
+                {"files", group.at("files")},
+            });
+        }
+        std::sort(groups.begin(), groups.end(), [](const json& a, const json& b) {
+            return a.dump() < b.dump();
+        });
+        return groups;
+    };
+    EXPECT_EQ(canonical_groups(lmdb_res), canonical_groups(json_res));
+
     auto stored_img1 = store.get_file_by_id(id_img1);
     auto stored_img2 = store.get_file_by_id(id_img2);
     auto stored_img3 = store.get_file_by_id(id_img3);

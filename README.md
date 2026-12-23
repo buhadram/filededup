@@ -205,10 +205,18 @@ Full SHA-256 hashing is mandatory for every completed metadata record (there is 
 ### Benchmark Harness (`build/benchmark_catalog`)
 
 ```bash
-./build/benchmark_catalog --sizes 10000,100000,1000000 --lookups 10000 --json-max-rows 100000 --markdown reports/m4_benchmark_report.md
+./build/benchmark_catalog \
+  --sizes 10000,100000,1000000 \
+  --lookups 10000 \
+  --json-max-rows 100000 \
+  --detector-max-rows 100000 \
+  --heap-iterations 3 \
+  --markdown reports/m4_benchmark_report.md
 ```
 
-See [reports/m4_benchmark_report.md](reports/m4_benchmark_report.md) for measured cold/warm latency, disk usage, and isolated RSS results on ext4 storage. CI configuration lives in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+The harness records CPU, memory, kernel, compiler/build type, LMDB version, block-device model/class, filesystem, and mount options in the report. It verifies catalog integrity and LMDB/JSON lookup parity on the same deterministic records, measures cold/warm wall time plus disk and isolated peak RSS, and runs cached image-detector scaling checks through 100k rows. Repeated warm workloads check `VmData` and glibc allocated-heap growth; parity, detector integrity/repeatability, or heap-budget failures make the command exit nonzero. `--detector-max-rows 0` disables the detector phase, while `--json-max-rows` caps the intentionally DOM-based JSON baseline.
+
+See [reports/m4_benchmark_report.md](reports/m4_benchmark_report.md) for measured Release-build results on documented ext4 SSD storage. Cold measurements use `posix_fadvise(POSIX_FADV_DONTNEED)` and are best-effort rather than rebooted-system cache measurements. CI configuration lives in [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
 ### 3. Duplicate Detector (`build/duplicate_detector`)
 

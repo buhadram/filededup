@@ -34,7 +34,21 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
       - name: Benchmark smoke check
-        run: ./build/benchmark_catalog --sizes 1000 --lookups 500 --json-max-rows 1000
+        run: |
+          ./build/benchmark_catalog \
+            --sizes 1000 --lookups 500 --json-max-rows 1000 \
+            --detector-max-rows 1000 --heap-iterations 2 \
+            --output build/benchmark_smoke.json
+          python3 - <<'PY'
+          import json
+          with open('build/benchmark_smoke.json') as f:
+              report = json.load(f)
+          assert report['verification']['overall_ok'], report['verification']
+          assert report['environment']['storage']['filesystem']
+          row = report['results'][0]
+          assert row['lmdb']['lookup_parity_ok']
+          assert row['detector']['parity_ok'] and row['detector']['integrity_ok']
+          PY
 
       - name: Catalog interchange smoke check
         run: |

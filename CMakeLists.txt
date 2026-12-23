@@ -148,7 +148,15 @@ if(HAVE_CATALOG_STORE)
     target_link_libraries(db_to_json PRIVATE catalog_interchange catalog_store filededup_foundation)
 
     add_executable(benchmark_catalog tools/benchmark_catalog.cpp)
-    target_link_libraries(benchmark_catalog PRIVATE catalog_store filededup_foundation filededup_hashing)
+    target_link_libraries(benchmark_catalog PRIVATE
+        duplicate_detector_core
+        catalog_store
+        filededup_foundation
+        filededup_hashing
+    )
+    target_compile_definitions(benchmark_catalog PRIVATE
+        FILEDEDUP_BUILD_TYPE="${CMAKE_BUILD_TYPE}"
+    )
 endif()
 set(HAVE_METADATA_EXTRACTOR TRUE)
 
