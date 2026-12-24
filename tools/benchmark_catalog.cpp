@@ -157,16 +157,17 @@ json collect_environment(const fs::path& work_dir) {
         }
     }
 
+    std::string build_type;
 #ifdef FILEDEDUP_BUILD_TYPE
-    const std::string build_type = FILEDEDUP_BUILD_TYPE;
-#else
-    const std::string build_type =
+    build_type = FILEDEDUP_BUILD_TYPE;
+#endif
+    if (build_type.empty()) {
 #ifdef NDEBUG
-        "Release (NDEBUG)";
+        build_type = "unspecified (NDEBUG)";
 #else
-        "Debug (no NDEBUG)";
+        build_type = "unspecified (no NDEBUG)";
 #endif
-#endif
+    }
 
     return json{
         {"kernel", kernel},

@@ -155,7 +155,7 @@ if(HAVE_CATALOG_STORE)
         filededup_hashing
     )
     target_compile_definitions(benchmark_catalog PRIVATE
-        FILEDEDUP_BUILD_TYPE="${CMAKE_BUILD_TYPE}"
+        FILEDEDUP_BUILD_TYPE="$<CONFIG>"
     )
 endif()
 set(HAVE_METADATA_EXTRACTOR TRUE)
