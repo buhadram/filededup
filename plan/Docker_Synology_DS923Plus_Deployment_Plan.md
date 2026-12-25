@@ -70,7 +70,8 @@ Keep persistent application data outside the disposable Container Manager projec
 
 | NAS host path | Container path | Access | Purpose |
 | --- | --- | --- | --- |
-| `/volume1/docker/filededup/` | Not mounted | Host only | Compose file, `.env`, optional build context; disposable deployment configuration |
+| `/volume1/docker/filededup/` | Not mounted | Host only | Clean source checkout/build context; disposable deployment workspace |
+| `/volume1/docker/filededup/deployment/` | Not mounted | Host only | Dockerfile, Compose file, `.env`, ignore rules, helper scripts, and deployment documentation |
 | `/volume1/filededup/state/` | `/state/` | Read/write | Active LMDB catalog and operation state |
 | `/volume1/filededup/config/` | `/config/` | Read-only | Reviewed scanner, scoring, and file-type configuration |
 | `/volume1/filededup/logs/` | `/logs/` | Read/write | Application logs |
@@ -93,9 +94,26 @@ Catalog records and filesystem operations use absolute media paths. Changing `/v
 
 ## 4. Required repository additions
 
-### 4.1 Create `Dockerfile`
+All Docker deployment artifacts must be isolated in a repository-root **`deployment/`** subdirectory. Do not add a Dockerfile, Compose file, Docker ignore file, deployment `.env`, helper script, or deployment guide to the core repository root, `core/`, `tools/`, or `config/`.
 
-- [ ] Create a repository-root **`Dockerfile`** with separate build and runtime stages.
+Planned layout:
+
+```text
+deployment/
+├── Dockerfile
+├── Dockerfile.dockerignore
+├── compose.synology.yaml
+├── synology.env.example
+├── .gitignore                    # Ignore .env and generated local artifacts
+├── backup_catalog.sh
+└── Synology_DS923Plus_Docker.md
+```
+
+The Docker **build context** remains the repository root so the Dockerfile can read the source tree, but the deployment files themselves remain under `deployment/`. Use BuildKit's Dockerfile-specific `deployment/Dockerfile.dockerignore`; this avoids creating a root `.dockerignore`.
+
+### 4.1 Create `deployment/Dockerfile`
+
+- [ ] Create **`deployment/Dockerfile`** with separate build and runtime stages.
 - [ ] Install the C++20 compiler, CMake, pkg-config, `liblmdb-dev`, `libssl-dev`, and CA certificates only in the build stage.
 - [ ] Run the normal host test suite in CI before creating the production image; configure the production image with `BUILD_TESTING=OFF`.
 - [ ] Install through CMake into `/usr/local` so binaries, default configuration, schemas, and `display_metadata.py` follow the existing installation contract.
@@ -137,9 +155,9 @@ CMD ["filededup", "--help"]
 
 During implementation, pin the approved base-image digests, verify package names against the selected release, and run the smoke tests in §4.4.
 
-### 4.2 Create `compose.synology.yaml`
+### 4.2 Create `deployment/compose.synology.yaml`
 
-- [ ] Create a repository-root **`compose.synology.yaml`** for Container Manager Projects and `docker compose` CLI execution.
+- [ ] Create **`deployment/compose.synology.yaml`** for Container Manager Projects and `docker compose` CLI execution.
 - [ ] Define `cli` with read-only media and `mutate` with read/write media behind the `mutation` profile.
 - [ ] Use the immutable `filededup:${FILEDEDUP_VERSION}` image, numeric `PUID`/`PGID`, explicit host-path variables, and no published ports.
 - [ ] Set a read-only root filesystem, dropped capabilities, `no-new-privileges`, writable `/tmp` tmpfs, resource/process limits, log rotation, and `restart: "no"`.
@@ -153,8 +171,9 @@ name: filededup
 x-filededup-common: &filededup-common
   image: filededup:${FILEDEDUP_VERSION:?Set FILEDEDUP_VERSION in .env}
   build:
-    context: .
-    dockerfile: Dockerfile
+    # Compose resolves this relative to deployment/; the source tree is the context.
+    context: ..
+    dockerfile: deployment/Dockerfile
   user: "${PUID:?Set PUID in .env}:${PGID:?Set PGID in .env}"
   working_dir: /work
   init: true
@@ -202,10 +221,11 @@ services:
 
 ### 4.3 Supporting files
 
-- [ ] **`.dockerignore`** — exclude `.git`, build trees, LMDB catalogs, backups, reports, media fixtures, logs, editor files, and other local data from the build context.
-- [ ] **`docker/synology.env.example`** — document `FILEDEDUP_VERSION`, `PUID`, `PGID`, `TZ`, `APP_DIR`, `MEDIA_DIR`, `CPUS`, and `MEM_LIMIT` without embedding user-specific values in Compose.
-- [ ] **`docs/Synology_DS923Plus_Docker.md`** — convert the approved runbook into end-user installation and operating documentation.
-- [ ] **`docker/backup_catalog.sh`** — create a timestamped native LMDB snapshot with `mdb_copy -c`, initialize the snapshot lock file, run `catalog check`, and optionally create a `db_to_json` interchange export.
+- [ ] **`deployment/Dockerfile.dockerignore`** — exclude `.git`, build trees, LMDB catalogs, backups, reports, media fixtures, logs, editor files, `deployment/.env`, and other local data from the build context without adding a root `.dockerignore`.
+- [ ] **`deployment/synology.env.example`** — document `FILEDEDUP_VERSION`, `PUID`, `PGID`, `TZ`, `APP_DIR`, `MEDIA_DIR`, `CPUS`, and `MEM_LIMIT` without embedding user-specific values in Compose.
+- [ ] **`deployment/.gitignore`** — ignore the local `.env`, generated image archives, checksums, and other machine-specific deployment artifacts.
+- [ ] **`deployment/Synology_DS923Plus_Docker.md`** — convert the approved runbook into end-user installation and operating documentation.
+- [ ] **`deployment/backup_catalog.sh`** — create a timestamped native LMDB snapshot with `mdb_copy -c`, initialize the snapshot lock file, run `catalog check`, and optionally create a `db_to_json` interchange export.
 - [ ] **CI container job** — validate Compose, build the final image, inspect its architecture, run CLI/dependency smoke tests, and verify that no compiler or source tree is shipped.
 
 Pin base images and application image versions. Avoid an unversioned `latest` deployment.
@@ -251,10 +271,10 @@ Also verify that the compiled tools have catalog support and that `ldd` reports 
 
 Create and validate repository packaging:
 
-- [ ] Add the root `Dockerfile` from §4.1 and the root `compose.synology.yaml` from §4.2.
-- [ ] Add `.dockerignore`, `docker/synology.env.example`, and the planned backup script.
-- [ ] Create a local `.env` from the example and run `docker compose --env-file .env -f compose.synology.yaml config --quiet`.
-- [ ] Build the runtime image with `docker build --platform linux/amd64 --build-arg BUILD_JOBS=2 -t filededup:<version> .`.
+- [ ] Add `deployment/Dockerfile` from §4.1 and `deployment/compose.synology.yaml` from §4.2.
+- [ ] Add `deployment/Dockerfile.dockerignore`, `deployment/.gitignore`, `deployment/synology.env.example`, and the planned backup script under `deployment/`.
+- [ ] Create `deployment/.env` from the example and run `docker compose --env-file deployment/.env -f deployment/compose.synology.yaml config --quiet` from the repository root.
+- [ ] Build the runtime image from the repository root with `docker build --platform linux/amd64 --build-arg BUILD_JOBS=2 -f deployment/Dockerfile -t filededup:<version> .`.
 - [ ] Inspect the final image and run all dependency checks from §4.4 before transferring it to the NAS.
 
 Preferred workstation flow:
@@ -267,8 +287,8 @@ Preferred workstation flow:
 
 NAS build alternative:
 
-- [ ] Copy the clean source tree, `Dockerfile`, `.dockerignore`, and Compose file into `/volume1/docker/filededup/`.
-- [ ] In **Container Manager → Project**, create the `filededup` project and select/upload the Compose file.
+- [ ] Copy the clean source tree, including the complete `deployment/` subdirectory, into `/volume1/docker/filededup/`; do not scatter deployment files into the source root.
+- [ ] In **Container Manager → Project**, create the `filededup` project and select/upload `deployment/compose.synology.yaml`.
 - [ ] Use **Action → Build** and inspect the build log. Do not use **Delete** as a routine update mechanism.
 - [ ] Confirm that the build does not write a catalog into the image or source tree.
 
@@ -280,7 +300,7 @@ NAS build alternative:
 - [ ] Set scanner roots to the stable absolute container path, for example `/volume1/media`.
 - [ ] Set `threads` to `1`, exclude application/backup folders and irrelevant system directories, and keep symlink following disabled unless explicitly required.
 - [ ] Keep `/volume1/filededup/state/filededup.lmdb/` absent before first initialization; create only its parent directory.
-- [ ] Configure `.env` with the exact image tag, numeric IDs, timezone, and paths.
+- [ ] Configure `deployment/.env` with the exact image tag, numeric IDs, timezone, and paths.
 - [ ] Initialize and verify a new catalog using the one-shot commands in §6.
 - [ ] Confirm that `data.mdb` and `lock.mdb` are owned by the dedicated user and are stored on the intended NAS volume.
 
@@ -318,17 +338,17 @@ Set the project directory and Compose arguments consistently:
 
 ```bash
 cd /volume1/docker/filededup
-# Every command below uses:
-# docker compose --env-file .env -f compose.synology.yaml run --rm <service> <command>
+# Every command below uses the files isolated in deployment/:
+# docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm <service> <command>
 ```
 
 ### 6.1 Initialize and check the catalog
 
 ```bash
-docker compose --env-file .env -f compose.synology.yaml run --rm cli \
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
   filededup catalog init --db /state/filededup.lmdb
 
-docker compose --env-file .env -f compose.synology.yaml run --rm cli \
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
   filededup catalog check --db /state/filededup.lmdb
 ```
 
@@ -336,28 +356,28 @@ docker compose --env-file .env -f compose.synology.yaml run --rm cli \
 
 ```bash
 # 1. Scan; use the same absolute path stored in the catalog on every run.
-docker compose --env-file .env -f compose.synology.yaml run --rm cli \
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
   filededup /volume1/media --db /state/filededup.lmdb \
   --config /config/settings.json --threads 1
 
 # 2. Extract metadata and mandatory SHA-256 hashes; resume as needed.
-docker compose --env-file .env -f compose.synology.yaml run --rm cli \
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
   metadata_extractor --db /state/filededup.lmdb --threads 1 --batch-size 200
 
 # 3. Detect duplicates using persisted catalog features.
-docker compose --env-file .env -f compose.synology.yaml run --rm cli \
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
   duplicate_detector --db /state/filededup.lmdb --threads 1
 
 # 4. Evaluate recommendations.
-docker compose --env-file .env -f compose.synology.yaml run --rm cli \
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
   duplicate_evaluator --db /state/filededup.lmdb \
   --config /config/scoring_rules.json
 
 # 5. Inspect the catalog and reports.
-docker compose --env-file .env -f compose.synology.yaml run --rm cli \
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
   reporter --db /state/filededup.lmdb
 
-docker compose --env-file .env -f compose.synology.yaml run --rm cli \
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
   display_metadata.py --db /state/filededup.lmdb --limit 50
 ```
 
@@ -368,18 +388,18 @@ Do not add `--store-raw-metadata` to routine runs unless raw provenance is requi
 Always perform a dry run through the read-only service first:
 
 ```bash
-docker compose --env-file .env -f compose.synology.yaml run --rm cli \
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
   file_organizer --db /state/filededup.lmdb \
   --review-root /volume1/media/File_Review --dry-run
 
-docker compose --env-file .env -f compose.synology.yaml run --rm cli \
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
   file_renamer --db /state/filededup.lmdb --dry-run
 ```
 
 After reviewing the operations and completing a verified backup, run the intended command without `--dry-run` through the separate write-enabled profile:
 
 ```bash
-docker compose --env-file .env -f compose.synology.yaml \
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml \
   --profile mutation run --rm mutate \
   file_organizer --db /state/filededup.lmdb \
   --review-root /volume1/media/File_Review
@@ -389,7 +409,7 @@ Omitting `--dry-run` can change media files. Never expose the `mutate` service t
 
 ### 6.4 Backup, export, and restore validation
 
-- Use `docker/backup_catalog.sh` for native `mdb_copy -c` snapshots; do not copy an active `data.mdb` with File Station or a normal file-copy job.
+- Use `deployment/backup_catalog.sh` for native `mdb_copy -c` snapshots; do not copy an active `data.mdb` with File Station or a normal file-copy job.
 - Run `db_to_json --db /state/filededup.lmdb --output /backups/file_catalog.json` for portable interchange, not as a substitute for all native backup procedures.
 - Run `filededup catalog check` against every restored snapshot before it becomes active.
 - Restore into a new directory first. Never overwrite the only active catalog during a restore test.
@@ -401,7 +421,7 @@ Omitting `--dry-run` can change media files. Never expose the `mutate` service t
 
 Create separate scheduled tasks for scan/metadata, detection/evaluation, and backup:
 
-- Run tasks under the dedicated account and use the same Compose project and `.env` file as manual runs.
+- Run tasks under the dedicated account and use the same Compose project and `deployment/.env` file as manual runs.
 - Schedule them sequentially with sufficient separation, and add a shared lock or overlap guard in the eventual task wrapper.
 - Do not schedule organizer or renamer mutations automatically during initial deployment.
 - Capture stdout/stderr in `/logs`; retain Docker JSON logs with size/file rotation.
@@ -449,7 +469,8 @@ The Docker deployment is complete when:
 - [ ] Backup and restore are demonstrated on the NAS, including a successful `catalog check` on the restored copy.
 - [ ] Scheduled jobs cannot overlap and never perform unsupervised organizer/renamer mutations by default.
 - [ ] DS923+ resource measurements are published and schedules/limits are tuned to those results.
-- [ ] Installation, daily operation, backup, restore, upgrade, rollback, and troubleshooting documentation is available in `docs/Synology_DS923Plus_Docker.md`.
+- [ ] Installation, daily operation, backup, restore, upgrade, rollback, and troubleshooting documentation is available in `deployment/Synology_DS923Plus_Docker.md`.
+- [ ] All deployment-specific source files, local environment configuration, helper scripts, and documentation are contained under `deployment/`; the core repository root has no Dockerfile, Compose file, `.dockerignore`, or deployment `.env`.
 
 ## 10. Official references
 
