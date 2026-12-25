@@ -1,0 +1,20 @@
+# Dockerfile-specific ignore rules; selected by BuildKit with -f deployment/Dockerfile.
+.git
+.github
+build
+**/build
+plan
+reports
+**/*.lmdb
+**/*.mdb
+**/*.log
+**/__pycache__
+**/*.pyc
+deployment/.env
+deployment/*.tar
+deployment/*.tar.gz
+deployment/*.tar.zst
+deployment/*.tgz
+deployment/*.sha256
+**/.DS_Store
+**/*~

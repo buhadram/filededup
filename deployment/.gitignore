@@ -1,0 +1,6 @@
+.env
+*.tar
+*.tar.gz
+*.tar.zst
+*.tgz
+*.sha256

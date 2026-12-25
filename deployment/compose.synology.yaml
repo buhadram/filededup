@@ -1,0 +1,56 @@
+name: filededup
+
+x-filededup-common: &filededup-common
+  image: filededup:${FILEDEDUP_VERSION:?Set FILEDEDUP_VERSION in deployment/.env}
+  build:
+    # Compose resolves this relative to deployment/; the source tree is the context.
+    context: ..
+    dockerfile: deployment/Dockerfile
+  user: "${PUID:?Set PUID in deployment/.env}:${PGID:?Set PGID in deployment/.env}"
+  working_dir: /work
+  init: true
+  read_only: true
+  restart: "no"
+  network_mode: none
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  environment:
+    HOME: /tmp
+    PYTHONDONTWRITEBYTECODE: "1"
+    PYTHONUNBUFFERED: "1"
+    TMPDIR: /tmp
+    TZ: ${TZ:-Etc/UTC}
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=256m
+  cpus: "${CPUS:-2.0}"
+  mem_limit: ${MEM_LIMIT:-2g}
+  pids_limit: 256
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+services:
+  cli:
+    <<: *filededup-common
+    volumes:
+      - "${APP_DIR:-/volume1/filededup}/state:/state:rw"
+      - "${APP_DIR:-/volume1/filededup}/config:/config:ro"
+      - "${APP_DIR:-/volume1/filededup}/logs:/logs:rw"
+      - "${APP_DIR:-/volume1/filededup}/reports:/reports:rw"
+      - "${APP_DIR:-/volume1/filededup}/backups:/backups:rw"
+      - "${MEDIA_DIR:-/volume1/media}:${MEDIA_DIR:-/volume1/media}:ro"
+
+  mutate:
+    <<: *filededup-common
+    profiles: ["mutation"]
+    volumes:
+      - "${APP_DIR:-/volume1/filededup}/state:/state:rw"
+      - "${APP_DIR:-/volume1/filededup}/config:/config:ro"
+      - "${APP_DIR:-/volume1/filededup}/logs:/logs:rw"
+      - "${APP_DIR:-/volume1/filededup}/reports:/reports:rw"
+      - "${APP_DIR:-/volume1/filededup}/backups:/backups:rw"
+      - "${MEDIA_DIR:-/volume1/media}:${MEDIA_DIR:-/volume1/media}:rw"

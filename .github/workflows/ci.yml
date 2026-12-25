@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main, "phase_*" ]
+    branches: [ main, "phase_*", "docker_deployment" ]
   pull_request:
     branches: [ main ]
 
@@ -61,3 +61,37 @@ jobs:
           ./build/filededup catalog check --db "$work/restored.lmdb"
           ./build/db_to_json --db "$work/restored.lmdb" --output "$work/reexport.json"
           cmp <(grep -v '"exported_at"' "$work/file_catalog.json") <(grep -v '"exported_at"' "$work/reexport.json")
+
+  docker-deployment:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate deployment shell scripts
+        run: |
+          sh -n deployment/filededup-entrypoint.sh
+          sh -n deployment/backup_catalog.sh
+          sh -n deployment/container_smoke.sh
+
+      - name: Prepare Compose validation environment
+        run: cp deployment/synology.env.example deployment/.env
+
+      - name: Validate Synology Compose configuration
+        run: |
+          docker compose \
+            --env-file deployment/.env \
+            -f deployment/compose.synology.yaml \
+            config --quiet
+
+      - name: Build AMD64 deployment image
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --build-arg BUILD_JOBS=2 \
+            -f deployment/Dockerfile \
+            -t filededup:ci .
+
+      - name: Run container smoke checks
+        run: deployment/container_smoke.sh filededup:ci

@@ -109,6 +109,18 @@ display_metadata.py --help
 
 When run outside the repository without `--config`, `duplicate_evaluator` automatically falls back to `/usr/local/etc/filededup/scoring_rules.json` if `./config/scoring_rules.json` does not exist (and then to built-in defaults if neither is present).
 
+### Docker on Synology DS923+
+
+Docker/Container Manager deployment files are isolated in [`deployment/`](deployment/). The package includes an AMD64 multi-stage image, read-only and mutation-gated Compose services, LMDB backup tooling, and an automated container smoke test.
+
+See the [Synology DS923+ Docker guide](deployment/Synology_DS923Plus_Docker.md) for installation, configuration, scheduling, backup, and safe organizer/renamer operation.
+
+```bash
+docker build --platform linux/amd64 --build-arg BUILD_JOBS=2 \
+  -f deployment/Dockerfile -t filededup:local-test .
+deployment/container_smoke.sh filededup:local-test
+```
+
 ### Custom Prefix & Staged Install
 
 To install into a user-local directory without `sudo` (ensure `$HOME/.local/bin` is on your `PATH`):
