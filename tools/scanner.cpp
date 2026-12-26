@@ -172,6 +172,8 @@ void print_usage() {
         << "  --exclude <pattern>      Exclude files/directories matching glob (repeatable)\n"
         << "  --include <pattern>      Include only files matching glob (repeatable)\n"
         << "  --follow-symlinks        Follow symbolic links during traversal\n"
+        << "  --include-eadir          Include Synology @eaDir metadata directories (default: ignore)\n"
+        << "  --ignore-eadir           Ignore Synology @eaDir metadata directories (default)\n"
         << "  --hash                   Compute SHA-256 content hashes during scan\n"
         << "  --threads <N>            Worker threads for hashing (default: 1)\n"
         << "  --workflow-id <id>       Override generated workflow identifier\n"
@@ -309,6 +311,8 @@ int main(int argc, char** argv) {
     std::string db_path = "filededup.lmdb";
     std::size_t batch_size = 1000;
     std::vector<std::string> cli_roots;
+    bool saw_include_eadir = false;
+    bool saw_ignore_eadir = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -364,6 +368,12 @@ int main(int argc, char** argv) {
             config.include_patterns.push_back(argv[++i]);
         } else if (arg == "--follow-symlinks") {
             config.follow_symlinks = true;
+        } else if (arg == "--include-eadir") {
+            saw_include_eadir = true;
+            config.ignore_eadir = false;
+        } else if (arg == "--ignore-eadir") {
+            saw_ignore_eadir = true;
+            config.ignore_eadir = true;
         } else if (arg == "--hash") {
             config.compute_hash = true;
         } else if (arg == "--threads") {
@@ -407,6 +417,11 @@ int main(int argc, char** argv) {
         } else {
             cli_roots.push_back(arg);
         }
+    }
+
+    if (saw_include_eadir && saw_ignore_eadir) {
+        std::cerr << "Cannot combine --include-eadir and --ignore-eadir.\n";
+        return 2;
     }
 
     if (!cli_roots.empty()) {
@@ -454,7 +469,8 @@ int main(int argc, char** argv) {
                            " storage=" + (storage == StorageMode::Lmdb ? "lmdb" : "json") +
                            " roots=" + std::to_string(config.roots.size()) +
                            " hash=" + (config.compute_hash ? "true" : "false") +
-                           " threads=" + std::to_string(config.threads));
+                           " threads=" + std::to_string(config.threads) +
+                           " ignore_eadir=" + (config.ignore_eadir ? "true" : "false"));
 
     std::vector<ScannedEntry> entries;
     json errors = json::array();
@@ -468,6 +484,12 @@ int main(int argc, char** argv) {
 
     for (const auto& root : config.roots) {
         manifest_roots.push_back(root);
+        if (config.ignore_eadir && filededup::is_eadir_path(root)) {
+            logger.info("scanner", "Skipping root '" + root +
+                                   "': inside an ignored @eaDir directory "
+                                   "(pass --include-eadir to scan)");
+            continue;
+        }
         std::error_code root_ec;
         if (!fs::exists(root, root_ec) || root_ec) {
             const std::string msg = root_ec ? root_ec.message() : "Root path does not exist";
@@ -524,6 +546,11 @@ int main(int argc, char** argv) {
 
             std::error_code dir_ec;
             if (it->is_directory(dir_ec) && !dir_ec) {
+                if (config.ignore_eadir && p.filename() == "@eaDir") {
+                    it.disable_recursion_pending();
+                    logger.debug("scanner", "Skipping @eaDir directory: " + p.string());
+                    continue;
+                }
                 if (filededup::matches_any_pattern(config.exclude_patterns, filename, match_rel)) {
                     it.disable_recursion_pending();
                     logger.debug("scanner", "Excluding directory: " + p.string());

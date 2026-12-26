@@ -282,6 +282,7 @@ TEST_F(FileDedupCliTest, GlobMatchingAndConfigLoading) {
             {"exclude_patterns", {"*.tmp", "ignored_dir"}},
             {"include_patterns", {"*.txt"}},
             {"follow_symlinks", false},
+            {"ignore_eadir", false},
             {"compute_hash", true},
             {"threads", 2},
             {"log_level", "debug"},
@@ -290,12 +291,18 @@ TEST_F(FileDedupCliTest, GlobMatchingAndConfigLoading) {
     }
 
     filededup::ScannerConfig cfg;
+    EXPECT_TRUE(cfg.ignore_eadir);  // default
+    EXPECT_TRUE(filededup::is_eadir_path(fs::path("/photos/@eaDir/thumb.jpg")));
+    EXPECT_TRUE(filededup::is_eadir_path(fs::path("/photos/@eaDir")));
+    EXPECT_FALSE(filededup::is_eadir_path(fs::path("/photos/summer/IMG_0001.jpg")));
+
     std::string error;
     ASSERT_TRUE(filededup::load_scanner_config(cfg_path, cfg, &error)) << error;
     ASSERT_EQ(cfg.roots.size(), 1u);
     EXPECT_EQ(cfg.roots[0], "/tmp/a");
     ASSERT_EQ(cfg.exclude_patterns.size(), 2u);
     ASSERT_EQ(cfg.include_patterns.size(), 1u);
+    EXPECT_FALSE(cfg.ignore_eadir);
     EXPECT_TRUE(cfg.compute_hash);
     EXPECT_EQ(cfg.threads, 2u);
     EXPECT_EQ(cfg.log_level, filededup::LogLevel::Debug);
@@ -409,6 +416,48 @@ TEST_F(FileDedupCliTest, ScannerEmitsValidatedInventoryWithMetadataExcludeInclud
     const std::string log_text((std::istreambuf_iterator<char>(lfs)), {});
     EXPECT_NE(log_text.find("workflow_id=wf-phase1"), std::string::npos);
     EXPECT_NE(log_text.find("Scanned 1 files"), std::string::npos);
+}
+
+TEST_F(FileDedupCliTest, ScannerIgnoresEadirByDefaultAndHonorsIncludeEadirFlag) {
+    const fs::path root = temp_dir / "scan_root";
+    fs::create_directories(root / "keep" / "@eaDir");
+    {
+        std::ofstream(root / "keep" / "photo.jpg", std::ios::binary) << "img";
+        std::ofstream(root / "keep" / "@eaDir" / "meta.bin", std::ios::binary) << "meta";
+    }
+
+    const fs::path output = temp_dir / "inventory.json";
+    ASSERT_EQ(run_scanner(root, output), 0);
+
+    json manifest;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(output, manifest, &err)) << err;
+    ASSERT_EQ(manifest.at("files").size(), 1u);
+    EXPECT_EQ(manifest.at("files")[0].at("filename"), "photo.jpg");
+
+    // Explicit opt-in scans @eaDir contents.
+    const fs::path output2 = temp_dir / "inventory2.json";
+    const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " " + shell_quote(root.string()) +
+        " --storage json --include-eadir --output " + shell_quote(output2.string());
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    json manifest2;
+    ASSERT_TRUE(filededup::read_json_manifest(output2, manifest2, &err)) << err;
+    ASSERT_EQ(manifest2.at("files").size(), 2u);
+}
+
+TEST_F(FileDedupCliTest, ScannerRejectsCombiningIncludeAndIgnoreEadir) {
+    const fs::path root = temp_dir / "root";
+    fs::create_directories(root);
+    std::ofstream(root / "a.txt") << "a";
+
+    const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " " + shell_quote(root.string()) +
+        " --storage json --include-eadir --ignore-eadir" +
+        " --output " + shell_quote((temp_dir / "out.json").string()) +
+        " >/dev/null 2>&1";
+    EXPECT_EQ(std::system(cmd.c_str()) >> 8, 2);
 }
 
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE

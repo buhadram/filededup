@@ -167,6 +167,8 @@ Commands below use `./build/<tool>` for running directly from the build tree. Af
 - `--exclude <pattern>` — exclude files/directories matching glob (repeatable)
 - `--include <pattern>` — include only files matching glob (repeatable)
 - `--follow-symlinks` — follow symbolic links (default: skip)
+- `--include-eadir` — include Synology `@eaDir` metadata directories (default: ignored)
+- `--ignore-eadir` — ignore Synology `@eaDir` metadata directories (default); cannot be combined with `--include-eadir`
 - `--hash` — compute SHA-256 content hashes during scan
 - `--threads <N>` — worker threads for hashing (default: `1`)
 - `--workflow-id <id>` — override generated workflow identifier

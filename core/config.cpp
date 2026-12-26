@@ -73,6 +73,13 @@ bool load_scanner_config(const std::filesystem::path& path,
         }
         config.follow_symlinks = doc.at("follow_symlinks").get<bool>();
     }
+    if (doc.contains("ignore_eadir")) {
+        if (!doc.at("ignore_eadir").is_boolean()) {
+            if (error_out) *error_out = "Config field 'ignore_eadir' must be a boolean";
+            return false;
+        }
+        config.ignore_eadir = doc.at("ignore_eadir").get<bool>();
+    }
     if (doc.contains("compute_hash")) {
         if (!doc.at("compute_hash").is_boolean()) {
             if (error_out) *error_out = "Config field 'compute_hash' must be a boolean";
@@ -130,6 +137,15 @@ bool load_scanner_config(const std::filesystem::path& path,
     }
 
     return true;
+}
+
+bool is_eadir_path(const std::filesystem::path& path) {
+    for (const auto& part : path) {
+        if (part == "@eaDir") {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool matches_glob(std::string_view pattern, std::string_view text) {

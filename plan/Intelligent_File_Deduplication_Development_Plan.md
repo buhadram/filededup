@@ -49,6 +49,7 @@ Purpose: recursively scan configured directories and create a file inventory.
 - Support configurable exclusions and include patterns.
 - Avoid following symbolic links by default.
 - Ignore Synology NAS DSM `@eaDir` metadata directories by default (pruned before descending), with an explicit option to include them when needed.
+- Optimize traversal and recover cleanly from stale file handles or stalled mounts when scanning network-mounted filesystems (CIFS/SMB, NFS).
 - Allow incremental scanning in a future version.
 
 #### Synology `@eaDir` handling
@@ -62,6 +63,32 @@ Purpose: recursively scan configured directories and create a file inventory.
   - User-defined `--exclude` patterns still apply normally when `@eaDir` scanning is enabled.
 - **Shared traversal policy:** Any future tool or helper that walks filesystem directories directly should reuse this shared `ignore_eadir` setting from `core/config` rather than hardcoding separate directory-skip logic.
 - **Logging:** Record the effective `ignore_eadir` setting in the scanner startup log and log pruned `@eaDir` directories at `debug` level.
+
+#### Network-mounted filesystem optimization & stale-handle handling (CIFS/SMB, NFS)
+
+Scanning network shares over CIFS/SMB or NFS introduces high per-RPC latency, kernel attribute caching, remount-volatile device/inode IDs, and stale file handles (`ESTALE`) or dropped connections. The scanner should mitigate these issues as follows:
+
+- **Automatic detection & override:** Detect network filesystems per scan root on Linux via `statfs(2)` (`CIFS_SUPER_MAGIC`, `SMB2_SUPER_MAGIC`, `SMB_SUPER_MAGIC`, `NFS_SUPER_MAGIC`, etc.) and support an explicit override (`--network-fs auto|on|off` CLI flag and `"network_fs_mode": "auto"` in `config/settings.json`).
+- **Stale file-handle (`ESTALE`) & transient error recovery:**
+  - Prefer an explicit directory-stack walker (`openat`/`fdopendir`/`readdir` + `fstatat`/`statx`) over long-lived opaque `recursive_directory_iterator` handles so the scanner does not keep stale directory descriptors open across deep network trees.
+  - When `readdir`, `statx`, or `open` returns `ESTALE` or a transient network error (`EAGAIN`, `EINTR`, `ETIMEDOUT`, `ECONNRESET`), close the stale descriptor and retry from the resolved path with bounded retries and short exponential backoff (configurable via `--io-retries` and `--io-retry-delay-ms`).
+  - If a single entry remains stale or disappeared concurrently (`ESTALE` / `ENOENT`), record a structured error in `errors` (`stage: "scan"`) and continue scanning remaining entries rather than aborting the entire run.
+- **Mount-drop circuit breaker & protection against false deletions:**
+  - Distinguish isolated entry errors from mount-wide outages (`ENOTCONN`, `EHOSTDOWN`, `EHOSTUNREACH`, repeated consecutive `EIO`/`ETIMEDOUT`/`ESTALE` failures). After a configurable consecutive-error threshold, re-check root mount availability (`statfs`/root `stat`), abort the affected root cleanly with a clear error, and avoid hanging indefinitely.
+  - Never mark previously cataloged files as deleted/missing when a scan root is unreachable or aborted due to network/mount errors.
+- **Minimizing network RPCs and avoiding stale attribute caches:**
+  - Inspect `d_type` from `readdir` to skip excluded directories (such as `@eaDir`) and non-regular entries before issuing any `stat` call; fall back to `fstatat`/`statx` only when `d_type == DT_UNKNOWN` or for candidate files.
+  - Perform a single `statx(2)` call per candidate file instead of chaining `is_symlink`, `is_directory`, `is_regular_file`, and `stat`.
+  - Support configurable `statx` cache-sync modes on Linux (`AT_STATX_SYNC_AS_STAT` default, `AT_STATX_DONT_SYNC` for fast cached reads, or `AT_STATX_FORCE_SYNC` when strict freshness against server-side edits is needed) via `--stat-sync default|dont-sync|force-sync` (and `"stat_sync"` in config).
+- **Streaming batched commits for resumability:**
+  - Commit discovered and unchanged/updated records to LMDB in bounded batches (`--batch-size`) during traversal rather than buffering the entire directory tree in memory until the walk finishes, so a mid-scan network drop preserves completed progress.
+- **Remount-safe incremental diffing (avoiding stale `device_id` / synthetic `inode` invalidation):**
+  - On Linux, `st_dev` for CIFS and NFS mounts changes across remounts/reboots, and CIFS mounts without `serverino` synthesize ephemeral inodes. In network-FS mode, match unchanged files using `(path, size_bytes, mtime_ns)` (with optional configurable timestamp granularity tolerance for SMB/CIFS) instead of requiring `device_id` equality, and disable cross-remount `by_dev_inode` rename heuristics unless stable server inodes are explicitly confirmed. This avoids invalidating cached SHA-256 hashes and extracted metadata after every remount.
+- **I/O concurrency & buffer sizing:**
+  - Use large sequential read buffers (e.g., 1–4 MiB) during `--hash` to amortize network round-trips, and keep `--threads` conservative (default `1`, or low bounded concurrency) on network shares to avoid NAS disk thrashing or SMB/NFS connection timeouts.
+- **Catalog placement & recommended mount options:**
+  - Always keep the LMDB catalog (`filededup.lmdb`) on a **local** filesystem—never on CIFS or NFS—because LMDB requires local mmap coherence and POSIX lock semantics.
+  - Operational mount guidance: prefer SMB 3.0+ (`vers=3.0` or higher, `serverino` when supported, bounded `actimeo`) or NFSv4 (`noatime`, tuned `actimeo`, explicit timeout/retry settings) to reduce stale directory/attribute caches and prevent uninterruptible hangs on dead mounts.
 
 | Property | Description |
 | --- | --- |
@@ -603,6 +630,10 @@ Embedded dates may not contain timezone information. Preserve the original date 
 
 On Synology NAS DSM volumes, `@eaDir` subdirectories contain system-managed thumbnails and metadata rather than original user data. Directory-walking tools ignore `@eaDir` by default—independently of user-configured `exclude_patterns`, so custom exclusion lists cannot accidentally drop this protection—while still providing an explicit opt-in (`--include-eadir` or `"ignore_eadir": false`) when scanning inside `@eaDir` is intentionally required.
 
+### I. Handle network-mounted filesystems (CIFS/NFS) safely and avoid stale state
+
+When scanning CIFS/SMB or NFS mounts, keep the LMDB catalog on local storage, minimize per-file network RPCs (`d_type` filtering and single `statx` calls), recover from transient `ESTALE` errors by reopening paths with bounded retries, stream progress in batched LMDB commits, use remount-safe `(path, size_bytes, mtime_ns)` incremental diffing when `device_id`/inodes are not stable across remounts, and abort cleanly via a mount-outage circuit breaker without falsely marking unreachable files as deleted.
+
 ## 10. Recommended Initial Implementation Scope
 
 ### Version 1.0 — Minimum viable product
@@ -648,6 +679,7 @@ Settled implementation choices:
 | Metadata hash | Mandatory full SHA-256 for every successfully completed metadata record |
 | Concurrent writers | Multiple tools/processes may write the catalog; LMDB serializes write transactions while readers remain concurrent |
 | Synology `@eaDir` directories | Ignored by default during directory traversal (pruned before descent); opt-in via `--include-eadir` or `"ignore_eadir": false` |
+| Network-mounted roots (CIFS/NFS) | Auto-detected via `statfs` (overridable via `--network-fs`); retry `ESTALE`, batch-commit progress, ignore remount-volatile `device_id` in incremental diffing, and keep LMDB catalogs strictly on local storage |
 
 ### Recommended starting configuration
 

@@ -15,6 +15,7 @@ struct ScannerConfig {
     std::vector<std::string> exclude_patterns;
     std::vector<std::string> include_patterns;
     bool follow_symlinks = false;
+    bool ignore_eadir = true;
     bool compute_hash = false;
     std::size_t threads = 1;
     std::string output_path = "file_inventory.json";
@@ -28,6 +29,10 @@ struct ScannerConfig {
 bool load_scanner_config(const std::filesystem::path& path,
                          ScannerConfig& config,
                          std::string* error_out = nullptr);
+
+// Returns true if `path` has a component named exactly "@eaDir" (Synology DSM
+// system-metadata directory) at any depth, including the trailing component.
+bool is_eadir_path(const std::filesystem::path& path);
 
 // Glob matching supporting `*` (zero or more characters) and `?` (single character).
 bool matches_glob(std::string_view pattern, std::string_view text);
