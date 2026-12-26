@@ -48,7 +48,21 @@ Purpose: recursively scan configured directories and create a file inventory.
 - Collect file properties and file-system timestamps.
 - Support configurable exclusions and include patterns.
 - Avoid following symbolic links by default.
+- Ignore Synology NAS DSM `@eaDir` metadata directories by default (pruned before descending), with an explicit option to include them when needed.
 - Allow incremental scanning in a future version.
+
+#### Synology `@eaDir` handling
+
+- **Rationale:** On Synology DSM systems, `@eaDir` subdirectories store generated thumbnails, indexing artifacts, and extended-attribute metadata rather than original user binary data. Skipping them avoids unnecessary NAS disk I/O and prevents derivative thumbnails/metadata files from polluting the catalog, duplicate groups, organizer moves, or renamer operations.
+- **Default behavior:** Directory traversal ignores any directory named `@eaDir` (exact directory-name match at any depth) by pruning recursion before entering it (`disable_recursion_pending()`), and also skips scan roots that are named `@eaDir` or lie inside an `@eaDir` path component unless explicitly enabled. This default applies in both `--storage lmdb` and `--storage json` modes, even when `--config` is omitted or custom `exclude_patterns` are configured.
+- **Opt-in configuration and CLI parameters:**
+  - Config (`config/settings.json` / `ScannerConfig`): `"ignore_eadir": true` (default `true`).
+  - CLI flags: `--include-eadir` includes `@eaDir` directories in scanning (overriding the built-in default and `"ignore_eadir": true` in config); `--ignore-eadir` keeps `@eaDir` directories ignored (default, and can override `"ignore_eadir": false` in a config file).
+  - Passing both `--include-eadir` and `--ignore-eadir` on the same command line is rejected as a usage error (exit code `2`).
+  - User-defined `--exclude` patterns still apply normally when `@eaDir` scanning is enabled.
+- **Shared traversal policy:** Any future tool or helper that walks filesystem directories directly should reuse this shared `ignore_eadir` setting from `core/config` rather than hardcoding separate directory-skip logic.
+- **Logging:** Record the effective `ignore_eadir` setting in the scanner startup log and log pruned `@eaDir` directories at `debug` level.
+
 | Property | Description |
 | --- | --- |
 | file_id | Stable identifier within the workflow. |
@@ -585,6 +599,10 @@ Weights and media-specific priorities should be editable without changing source
 
 Embedded dates may not contain timezone information. Preserve the original date and timezone status instead of assuming UTC or converting camera-local timestamps.
 
+### H. Ignore NAS system metadata directories by default
+
+On Synology NAS DSM volumes, `@eaDir` subdirectories contain system-managed thumbnails and metadata rather than original user data. Directory-walking tools ignore `@eaDir` by default—independently of user-configured `exclude_patterns`, so custom exclusion lists cannot accidentally drop this protection—while still providing an explicit opt-in (`--include-eadir` or `"ignore_eadir": false`) when scanning inside `@eaDir` is intentionally required.
+
 ## 10. Recommended Initial Implementation Scope
 
 ### Version 1.0 — Minimum viable product
@@ -629,6 +647,7 @@ Settled implementation choices:
 | Missing LMDB catalog | Fail with a clear message; explicit initialization is required; normal tools never create it implicitly |
 | Metadata hash | Mandatory full SHA-256 for every successfully completed metadata record |
 | Concurrent writers | Multiple tools/processes may write the catalog; LMDB serializes write transactions while readers remain concurrent |
+| Synology `@eaDir` directories | Ignored by default during directory traversal (pruned before descent); opt-in via `--include-eadir` or `"ignore_eadir": false` |
 
 ### Recommended starting configuration
 
