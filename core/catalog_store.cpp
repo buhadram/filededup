@@ -1,10 +1,12 @@
 #include "catalog_store.hpp"
+#include "config.hpp"
 #include "hashing.hpp"
 
 #include <lmdb.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -806,6 +808,18 @@ bool CatalogStore::open(const fs::path& path, const CatalogConfig& config, std::
             set_err(error_out, "Failed to create LMDB directory " + path.string() + ": " + ec.message());
             return false;
         }
+    }
+
+    // LMDB relies on local mmap coherence and POSIX lock semantics, which network
+    // filesystems (CIFS/NFS) do not guarantee. Warn loudly rather than fail, so an
+    // explicitly misconfigured deployment still surfaces the risk without breaking.
+    if (filededup::is_network_filesystem(path)) {
+        std::fprintf(stderr,
+                     "WARNING: LMDB catalog '%s' resides on a network filesystem "
+                     "(CIFS/NFS). LMDB requires local mmap coherence and POSIX lock "
+                     "semantics; keep the catalog on local storage to avoid corruption "
+                     "and lock failures.\n",
+                     path.string().c_str());
     }
 
     int rc = mdb_env_create(&env_);

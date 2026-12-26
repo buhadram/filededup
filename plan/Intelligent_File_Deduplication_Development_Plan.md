@@ -85,9 +85,9 @@ Scanning network shares over CIFS/SMB or NFS introduces high per-RPC latency, ke
 - **Remount-safe incremental diffing (avoiding stale `device_id` / synthetic `inode` invalidation):**
   - On Linux, `st_dev` for CIFS and NFS mounts changes across remounts/reboots, and CIFS mounts without `serverino` synthesize ephemeral inodes. In network-FS mode, match unchanged files using `(path, size_bytes, mtime_ns)` (with optional configurable timestamp granularity tolerance for SMB/CIFS) instead of requiring `device_id` equality, and disable cross-remount `by_dev_inode` rename heuristics unless stable server inodes are explicitly confirmed. This avoids invalidating cached SHA-256 hashes and extracted metadata after every remount.
 - **I/O concurrency & buffer sizing:**
-  - Use large sequential read buffers (e.g., 1–4 MiB) during `--hash` to amortize network round-trips, and keep `--threads` conservative (default `1`, or low bounded concurrency) on network shares to avoid NAS disk thrashing or SMB/NFS connection timeouts.
+  - [x] Use large sequential read buffers (e.g., 1–4 MiB) during `--hash` to amortize network round-trips, and keep `--threads` conservative (default `1`, or low bounded concurrency) on network shares to avoid NAS disk thrashing or SMB/NFS connection timeouts. *(Implemented: `sha256_file_full` accepts a buffer size; the scanner uses `kNetworkHashBufferBytes` (4 MiB) when hashing files on detected network mounts.)*
 - **Catalog placement & recommended mount options:**
-  - Always keep the LMDB catalog (`filededup.lmdb`) on a **local** filesystem—never on CIFS or NFS—because LMDB requires local mmap coherence and POSIX lock semantics.
+  - [x] Always keep the LMDB catalog (`filededup.lmdb`) on a **local** filesystem—never on CIFS or NFS—because LMDB requires local mmap coherence and POSIX lock semantics. *(Implemented: `CatalogStore::open()` warns when the catalog path resolves to a network filesystem.)*
   - Operational mount guidance: prefer SMB 3.0+ (`vers=3.0` or higher, `serverino` when supported, bounded `actimeo`) or NFSv4 (`noatime`, tuned `actimeo`, explicit timeout/retry settings) to reduce stale directory/attribute caches and prevent uninterruptible hangs on dead mounts.
 
 | Property | Description |

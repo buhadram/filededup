@@ -7,6 +7,7 @@
 #include "catalog_store.hpp"
 #endif
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -29,6 +31,50 @@ using json = nlohmann::json;
 namespace fs = std::filesystem;
 
 namespace {
+
+// statx(2) attribute-cache synchronization flags (stable Linux UAPI values).
+// Declared here so the scanner builds against libc headers that do not ship
+// <linux/fcntl.h> definitions, while still honoring --stat-sync.
+#ifndef AT_STATX_SYNC_TYPE
+#define AT_STATX_SYNC_TYPE 0x6000
+#endif
+#ifndef AT_STATX_SYNC_AS_STAT
+#define AT_STATX_SYNC_AS_STAT 0x0000
+#endif
+#ifndef AT_STATX_DONT_SYNC
+#define AT_STATX_DONT_SYNC 0x2000
+#endif
+#ifndef AT_STATX_FORCE_SYNC
+#define AT_STATX_FORCE_SYNC 0x4000
+#endif
+
+// True for errors that commonly result from stale file handles or transient
+// network hiccups on CIFS/NFS and are worth retrying with backoff.
+bool is_transient_stat_error(int err) {
+    switch (err) {
+        case ESTALE:
+        case EAGAIN:
+        case EINTR:
+        case ETIMEDOUT:
+        case ECONNRESET:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// True for errors that indicate the whole mount may be gone, not just one entry.
+bool is_mount_outage_error(int err) {
+    switch (err) {
+        case ENOTCONN:
+        case EHOSTDOWN:
+        case EHOSTUNREACH:
+        case EIO:
+            return true;
+        default:
+            return false;
+    }
+}
 
 enum class StorageMode {
     Lmdb,
@@ -56,6 +102,7 @@ struct ScannedEntry {
     std::string filename;
     std::string extension;
     FileStatInfo stat_info;
+    bool network_fs = false;  // Resides on a CIFS/NFS mount (per-root network-FS mode).
     std::optional<std::string> sha256;
     std::string hash_error;
 };
@@ -84,63 +131,88 @@ filededup::FileCategory to_catalog_category(std::string_view cat) {
 
 bool read_file_stat(const fs::path& path,
                     bool follow_symlinks,
+                    filededup::StatSyncMode stat_sync,
+                    std::size_t io_retries,
+                    int io_retry_delay_ms,
                     FileStatInfo& out,
                     std::string& error_out) {
+    int delay_ms = io_retry_delay_ms;
+    for (std::size_t attempt = 0;; ++attempt) {
 #ifdef __linux__
-    struct statx stx{};
-    const int flags = follow_symlinks ? 0 : AT_SYMLINK_NOFOLLOW;
-    const unsigned int mask = STATX_BASIC_STATS | STATX_BTIME;
-    if (::statx(AT_FDCWD, path.c_str(), flags, mask, &stx) == 0) {
-        out.size_bytes = static_cast<uint64_t>(stx.stx_size);
-        out.permissions = static_cast<uint32_t>(stx.stx_mode & 07777U);
-        if (stx.stx_mask & STATX_INO) {
-            out.has_inode = true;
-            out.inode = static_cast<uint64_t>(stx.stx_ino);
+        unsigned int sync_flag = AT_STATX_SYNC_AS_STAT;
+        if (stat_sync == filededup::StatSyncMode::DontSync) {
+            sync_flag = AT_STATX_DONT_SYNC;
+        } else if (stat_sync == filededup::StatSyncMode::ForceSync) {
+            sync_flag = AT_STATX_FORCE_SYNC;
         }
-        out.has_device_id = true;
-        out.device_id = static_cast<uint64_t>(makedev(stx.stx_dev_major, stx.stx_dev_minor));
-        if ((stx.stx_mask & STATX_BTIME) && stx.stx_btime.tv_sec > 0) {
-            out.has_created_time = true;
-            out.created_time_sec = static_cast<std::time_t>(stx.stx_btime.tv_sec);
-            out.ctime_ns = static_cast<int64_t>(stx.stx_btime.tv_sec) * 1000000000LL +
-                           static_cast<int64_t>(stx.stx_btime.tv_nsec);
-        } else if (stx.stx_mask & STATX_CTIME) {
-            out.ctime_ns = static_cast<int64_t>(stx.stx_ctime.tv_sec) * 1000000000LL +
-                           static_cast<int64_t>(stx.stx_ctime.tv_nsec);
+        struct statx stx{};
+        const int flags = sync_flag | (follow_symlinks ? 0 : AT_SYMLINK_NOFOLLOW);
+        const unsigned int mask = STATX_BASIC_STATS | STATX_BTIME;
+        if (::statx(AT_FDCWD, path.c_str(), flags, mask, &stx) == 0) {
+            out.size_bytes = static_cast<uint64_t>(stx.stx_size);
+            out.permissions = static_cast<uint32_t>(stx.stx_mode & 07777U);
+            if (stx.stx_mask & STATX_INO) {
+                out.has_inode = true;
+                out.inode = static_cast<uint64_t>(stx.stx_ino);
+            }
+            out.has_device_id = true;
+            out.device_id = static_cast<uint64_t>(makedev(stx.stx_dev_major, stx.stx_dev_minor));
+            if ((stx.stx_mask & STATX_BTIME) && stx.stx_btime.tv_sec > 0) {
+                out.has_created_time = true;
+                out.created_time_sec = static_cast<std::time_t>(stx.stx_btime.tv_sec);
+                out.ctime_ns = static_cast<int64_t>(stx.stx_btime.tv_sec) * 1000000000LL +
+                               static_cast<int64_t>(stx.stx_btime.tv_nsec);
+            } else if (stx.stx_mask & STATX_CTIME) {
+                out.ctime_ns = static_cast<int64_t>(stx.stx_ctime.tv_sec) * 1000000000LL +
+                               static_cast<int64_t>(stx.stx_ctime.tv_nsec);
+            }
+            if (stx.stx_mask & STATX_MTIME) {
+                out.has_modified_time = true;
+                out.modified_time_sec = static_cast<std::time_t>(stx.stx_mtime.tv_sec);
+                out.mtime_ns = static_cast<int64_t>(stx.stx_mtime.tv_sec) * 1000000000LL +
+                               static_cast<int64_t>(stx.stx_mtime.tv_nsec);
+            }
+            return true;
         }
-        if (stx.stx_mask & STATX_MTIME) {
-            out.has_modified_time = true;
-            out.modified_time_sec = static_cast<std::time_t>(stx.stx_mtime.tv_sec);
-            out.mtime_ns = static_cast<int64_t>(stx.stx_mtime.tv_sec) * 1000000000LL +
-                           static_cast<int64_t>(stx.stx_mtime.tv_nsec);
+        const int statx_err = errno;
+        if (statx_err == ENOSYS || statx_err == EINVAL) {
+            // statx unavailable; fall through to the stat(2) fallback below.
+        } else if (is_transient_stat_error(statx_err) && attempt < io_retries) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            delay_ms *= 2;
+            continue;
+        } else {
+            error_out = std::string("statx failed: ") + std::strerror(statx_err);
+            return false;
         }
-        return true;
-    }
-    if (errno != ENOSYS && errno != EINVAL) {
-        error_out = std::string("statx failed: ") + std::strerror(errno);
-        return false;
-    }
 #endif
-    struct stat st{};
-    const int rc = follow_symlinks ? ::stat(path.c_str(), &st) : ::lstat(path.c_str(), &st);
-    if (rc != 0) {
-        error_out = std::string("stat failed: ") + std::strerror(errno);
+        struct stat st{};
+        const int rc = follow_symlinks ? ::stat(path.c_str(), &st) : ::lstat(path.c_str(), &st);
+        if (rc == 0) {
+            out.size_bytes = static_cast<uint64_t>(st.st_size);
+            out.permissions = static_cast<uint32_t>(st.st_mode & 07777U);
+            out.has_inode = true;
+            out.inode = static_cast<uint64_t>(st.st_ino);
+            out.has_device_id = true;
+            out.device_id = static_cast<uint64_t>(st.st_dev);
+            out.has_created_time = false;
+            out.has_modified_time = true;
+            out.modified_time_sec = st.st_mtime;
+            out.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+                           static_cast<int64_t>(st.st_mtim.tv_nsec);
+            out.ctime_ns = static_cast<int64_t>(st.st_ctim.tv_sec) * 1000000000LL +
+                           static_cast<int64_t>(st.st_ctim.tv_nsec);
+            return true;
+        }
+        const int stat_err = errno;
+        if (is_transient_stat_error(stat_err) && attempt < io_retries) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            delay_ms *= 2;
+            continue;
+        }
+        error_out = std::string("stat failed: ") + std::strerror(stat_err);
         return false;
     }
-    out.size_bytes = static_cast<uint64_t>(st.st_size);
-    out.permissions = static_cast<uint32_t>(st.st_mode & 07777U);
-    out.has_inode = true;
-    out.inode = static_cast<uint64_t>(st.st_ino);
-    out.has_device_id = true;
-    out.device_id = static_cast<uint64_t>(st.st_dev);
-    out.has_created_time = false;
-    out.has_modified_time = true;
-    out.modified_time_sec = st.st_mtime;
-    out.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
-                   static_cast<int64_t>(st.st_mtim.tv_nsec);
-    out.ctime_ns = static_cast<int64_t>(st.st_ctim.tv_sec) * 1000000000LL +
-                   static_cast<int64_t>(st.st_ctim.tv_nsec);
-    return true;
 }
 
 bool parse_positive_size(const std::string& val, std::size_t& out) {
@@ -155,6 +227,31 @@ bool parse_positive_size(const std::string& val, std::size_t& out) {
     } catch (const std::exception&) {
         return false;
     }
+}
+
+// Resolves the effective network-filesystem mode for a single scan root.
+bool root_is_network_fs(const std::string& root, filededup::NetworkFsMode mode) {
+    if (mode == filededup::NetworkFsMode::On) return true;
+    if (mode == filededup::NetworkFsMode::Off) return false;
+    return filededup::is_network_filesystem(root);
+}
+
+const char* network_fs_mode_name(filededup::NetworkFsMode mode) {
+    switch (mode) {
+        case filededup::NetworkFsMode::On: return "on";
+        case filededup::NetworkFsMode::Off: return "off";
+        case filededup::NetworkFsMode::Auto: return "auto";
+    }
+    return "auto";
+}
+
+const char* stat_sync_mode_name(filededup::StatSyncMode mode) {
+    switch (mode) {
+        case filededup::StatSyncMode::DontSync: return "dont-sync";
+        case filededup::StatSyncMode::ForceSync: return "force-sync";
+        case filededup::StatSyncMode::AsStat: return "default";
+    }
+    return "default";
 }
 
 void print_usage() {
@@ -174,6 +271,10 @@ void print_usage() {
         << "  --follow-symlinks        Follow symbolic links during traversal\n"
         << "  --include-eadir          Include Synology @eaDir metadata directories (default: ignore)\n"
         << "  --ignore-eadir           Ignore Synology @eaDir metadata directories (default)\n"
+        << "  --network-fs <mode>      Network filesystem mode: auto|on|off (default: auto)\n"
+        << "  --stat-sync <mode>       statx cache sync: default|dont-sync|force-sync (default: default)\n"
+        << "  --io-retries <N>         Retries for transient ESTALE/network errors (default: 3)\n"
+        << "  --io-retry-delay-ms <N>  Initial backoff delay between retries (default: 100)\n"
         << "  --hash                   Compute SHA-256 content hashes during scan\n"
         << "  --threads <N>            Worker threads for hashing (default: 1)\n"
         << "  --workflow-id <id>       Override generated workflow identifier\n"
@@ -374,6 +475,61 @@ int main(int argc, char** argv) {
         } else if (arg == "--ignore-eadir") {
             saw_ignore_eadir = true;
             config.ignore_eadir = true;
+        } else if (arg == "--network-fs") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --network-fs\n";
+                return 2;
+            }
+            const std::string val = argv[++i];
+            const auto parsed = filededup::parse_network_fs_mode(val);
+            if (!parsed.has_value()) {
+                std::cerr << "Invalid --network-fs value: " << val << " (expected auto|on|off)\n";
+                return 2;
+            }
+            config.network_fs = *parsed;
+        } else if (arg == "--stat-sync") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --stat-sync\n";
+                return 2;
+            }
+            const std::string val = argv[++i];
+            const auto parsed = filededup::parse_stat_sync_mode(val);
+            if (!parsed.has_value()) {
+                std::cerr << "Invalid --stat-sync value: " << val
+                          << " (expected default|dont-sync|force-sync)\n";
+                return 2;
+            }
+            config.stat_sync = *parsed;
+        } else if (arg == "--io-retries") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --io-retries\n";
+                return 2;
+            }
+            const std::string val = argv[++i];
+            if (!parse_positive_size(val, config.io_retries)) {
+                std::cerr << "Invalid --io-retries value: " << val << " (must be an integer >= 1)\n";
+                return 2;
+            }
+        } else if (arg == "--io-retry-delay-ms") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --io-retry-delay-ms\n";
+                return 2;
+            }
+            const std::string val = argv[++i];
+            try {
+                std::size_t idx = 0;
+                const long long parsed = std::stoll(val, &idx);
+                if (idx != val.size() || parsed < 0) {
+                    std::cerr << "Invalid --io-retry-delay-ms value: " << val
+                              << " (must be an integer >= 0)\n";
+                    return 2;
+                }
+                config.io_retry_delay_ms = static_cast<int>(parsed);
+            } catch (const std::exception&) {
+                std::cerr << "Invalid --io-retry-delay-ms value: " << val
+                          << " (must be an integer >= 0)\n";
+                return 2;
+            }
         } else if (arg == "--hash") {
             config.compute_hash = true;
         } else if (arg == "--threads") {
@@ -470,7 +626,10 @@ int main(int argc, char** argv) {
                            " roots=" + std::to_string(config.roots.size()) +
                            " hash=" + (config.compute_hash ? "true" : "false") +
                            " threads=" + std::to_string(config.threads) +
-                           " ignore_eadir=" + (config.ignore_eadir ? "true" : "false"));
+                           " ignore_eadir=" + (config.ignore_eadir ? "true" : "false") +
+                           " network_fs=" + network_fs_mode_name(config.network_fs) +
+                           " stat_sync=" + stat_sync_mode_name(config.stat_sync) +
+                           " io_retries=" + std::to_string(config.io_retries));
 
     std::vector<ScannedEntry> entries;
     json errors = json::array();
@@ -503,6 +662,12 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        const bool net_fs = root_is_network_fs(root, config.network_fs);
+        if (net_fs && config.network_fs == filededup::NetworkFsMode::Auto) {
+            logger.info("scanner", "Detected network filesystem (CIFS/NFS) for root '" + root +
+                                   "': enabling remount-safe diffing and stale-handle retries");
+        }
+
         std::error_code iter_ec;
         fs::recursive_directory_iterator it(root, dir_opts, iter_ec);
         if (iter_ec) {
@@ -516,19 +681,42 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        // Consecutive transient errors while walking one root suggest a mount outage.
+        std::size_t consecutive_transient = 0;
+        const std::size_t outage_threshold = std::max<std::size_t>(config.io_retries, 1);
+
         const fs::recursive_directory_iterator end;
         for (; it != end; it.increment(iter_ec)) {
             if (iter_ec) {
-                logger.warn("scanner", "Traversal error under '" + root + "': " + iter_ec.message());
+                const int e = iter_ec.value();
+                const std::string msg = iter_ec.message();
+                if (is_transient_stat_error(e) || is_mount_outage_error(e)) {
+                    ++consecutive_transient;
+                } else {
+                    consecutive_transient = 0;
+                }
+                if (consecutive_transient >= outage_threshold) {
+                    logger.error("scanner", "Aborting root '" + root +
+                                            "' after repeated network/mount errors: " + msg);
+                    errors.push_back({
+                        {"file_id", ""},
+                        {"path", root},
+                        {"stage", "scan"},
+                        {"message", "Aborted root after repeated network/mount errors: " + msg}
+                    });
+                    break;
+                }
+                logger.warn("scanner", "Traversal error under '" + root + "': " + msg);
                 errors.push_back({
                     {"file_id", ""},
                     {"path", root},
                     {"stage", "scan"},
-                    {"message", iter_ec.message()}
+                    {"message", msg}
                 });
                 iter_ec.clear();
                 continue;
             }
+            consecutive_transient = 0;
 
             const fs::path& p = it->path();
             const std::string filename = p.filename().string();
@@ -584,7 +772,8 @@ int main(int argc, char** argv) {
 
             FileStatInfo stat_info;
             std::string stat_err;
-            if (!read_file_stat(abs_path, config.follow_symlinks, stat_info, stat_err)) {
+            if (!read_file_stat(abs_path, config.follow_symlinks, config.stat_sync,
+                                config.io_retries, config.io_retry_delay_ms, stat_info, stat_err)) {
                 logger.warn("scanner", "Failed to stat '" + abs_path.string() + "': " + stat_err);
                 errors.push_back({
                     {"file_id", id_buf},
@@ -601,6 +790,7 @@ int main(int argc, char** argv) {
             entry.filename = filename;
             entry.extension = ext_of(filename);
             entry.stat_info = stat_info;
+            entry.network_fs = net_fs;
             entries.push_back(std::move(entry));
         }
     }
@@ -616,6 +806,7 @@ int main(int argc, char** argv) {
         struct PendingWrite {
             filededup::CatalogFileRecord record;
             bool needs_hash = false;
+            bool network_fs = false;  // On a CIFS/NFS mount: use a larger hash read buffer.
             std::string hash_error;
         };
         std::vector<PendingWrite> to_write;
@@ -635,8 +826,11 @@ int main(int argc, char** argv) {
                     (has_dev_ino && existing->has_dev_inode &&
                      existing->device_id == st.device_id &&
                      existing->inode == st.inode);
+                // On network mounts device_id/inode are remount-volatile, so match on
+                // (path, size_bytes, mtime_ns) alone to avoid invalidating cached hashes
+                // and metadata after every remount/reboot.
                 const bool unchanged_file =
-                    dev_ino_match &&
+                    (entry.network_fs || dev_ino_match) &&
                     existing->size_bytes == st.size_bytes &&
                     existing->mtime_ns == st.mtime_ns;
 
@@ -647,6 +841,7 @@ int main(int argc, char** argv) {
                         pw.record.permissions = st.permissions;
                         pw.record.category = cat;
                         pw.record.scan_status = filededup::ScanStatus::Active;
+                        pw.network_fs = entry.network_fs;
                         pw.needs_hash = true;
                         hash_indices.push_back(to_write.size());
                         to_write.push_back(std::move(pw));
@@ -674,6 +869,7 @@ int main(int argc, char** argv) {
                 rec.hash_state = filededup::HashState::Pending;
                 PendingWrite pw;
                 pw.record = std::move(rec);
+                pw.network_fs = entry.network_fs;
                 if (config.compute_hash) {
                     pw.needs_hash = true;
                     hash_indices.push_back(to_write.size());
@@ -684,8 +880,10 @@ int main(int argc, char** argv) {
             }
 
             // Not found by path: check if moved/renamed via (device_id, inode).
+            // Disabled on network mounts where device_id/inode are not stable across
+            // remounts and synthesized inodes can produce false matches.
             std::optional<filededup::CatalogFileRecord> moved_match;
-            if (has_dev_ino) {
+            if (has_dev_ino && !entry.network_fs) {
                 const auto candidates = store.find_files_by_dev_inode(st.device_id, st.inode);
                 for (uint64_t cid : candidates) {
                     if (claimed_moved_ids.count(cid) != 0) continue;
@@ -709,6 +907,7 @@ int main(int argc, char** argv) {
                 rec.scan_status = filededup::ScanStatus::Active;
                 PendingWrite pw;
                 pw.record = std::move(rec);
+                pw.network_fs = entry.network_fs;
                 if (config.compute_hash && !pw.record.has_full_sha256) {
                     pw.needs_hash = true;
                     hash_indices.push_back(to_write.size());
@@ -735,6 +934,7 @@ int main(int argc, char** argv) {
             rec.hash_state = filededup::HashState::Pending;
             PendingWrite pw;
             pw.record = std::move(rec);
+            pw.network_fs = entry.network_fs;
             if (config.compute_hash) {
                 pw.needs_hash = true;
                 hash_indices.push_back(to_write.size());
@@ -750,7 +950,10 @@ int main(int argc, char** argv) {
             filededup::parallel_for(hash_indices.size(), config.threads, [&](std::size_t k) {
                 PendingWrite& pw = to_write[hash_indices[k]];
                 std::string hash_err;
-                auto hex = filededup::sha256_file_full(pw.record.path, &hash_err);
+                auto hex = filededup::sha256_file_full(
+                    pw.record.path,
+                    pw.network_fs ? filededup::kNetworkHashBufferBytes : 0,
+                    &hash_err);
                 if (hex.has_value()) {
                     auto raw = filededup::sha256_hex_to_raw(*hex);
                     if (raw.has_value()) {
@@ -857,7 +1060,10 @@ int main(int argc, char** argv) {
                                std::to_string(config.threads) + " thread(s)");
         filededup::parallel_for(entries.size(), config.threads, [&](std::size_t idx) {
             std::string hash_err;
-            auto digest = filededup::sha256_file_full(entries[idx].abs_path, &hash_err);
+            auto digest = filededup::sha256_file_full(
+                entries[idx].abs_path,
+                entries[idx].network_fs ? filededup::kNetworkHashBufferBytes : 0,
+                &hash_err);
             if (digest.has_value()) {
                 entries[idx].sha256 = std::move(*digest);
             } else {

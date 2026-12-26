@@ -308,6 +308,56 @@ TEST_F(FileDedupCliTest, GlobMatchingAndConfigLoading) {
     EXPECT_EQ(cfg.log_level, filededup::LogLevel::Debug);
 }
 
+TEST_F(FileDedupCliTest, NetworkFsAndStatSyncConfigParsingAndDetection) {
+    // Defaults.
+    filededup::ScannerConfig cfg;
+    EXPECT_EQ(cfg.network_fs, filededup::NetworkFsMode::Auto);
+    EXPECT_EQ(cfg.stat_sync, filededup::StatSyncMode::AsStat);
+    EXPECT_EQ(cfg.io_retries, 3u);
+    EXPECT_EQ(cfg.io_retry_delay_ms, 100);
+
+    // Parse helpers accept canonical values and reject unknown ones.
+    EXPECT_EQ(filededup::parse_network_fs_mode("auto"), filededup::NetworkFsMode::Auto);
+    EXPECT_EQ(filededup::parse_network_fs_mode("on"), filededup::NetworkFsMode::On);
+    EXPECT_EQ(filededup::parse_network_fs_mode("off"), filededup::NetworkFsMode::Off);
+    EXPECT_FALSE(filededup::parse_network_fs_mode("bogus").has_value());
+
+    EXPECT_EQ(filededup::parse_stat_sync_mode("default"), filededup::StatSyncMode::AsStat);
+    EXPECT_EQ(filededup::parse_stat_sync_mode("dont-sync"), filededup::StatSyncMode::DontSync);
+    EXPECT_EQ(filededup::parse_stat_sync_mode("force-sync"), filededup::StatSyncMode::ForceSync);
+    EXPECT_FALSE(filededup::parse_stat_sync_mode("always").has_value());
+
+    // A local temp directory is not a network filesystem.
+    EXPECT_FALSE(filededup::is_network_filesystem(temp_dir));
+
+    // Config file round-trips the new fields.
+    const fs::path cfg_path = temp_dir / "netfs.json";
+    {
+        std::ofstream ofs(cfg_path);
+        ofs << json{
+            {"network_fs_mode", "on"},
+            {"stat_sync", "dont-sync"},
+            {"io_retries", 5},
+            {"io_retry_delay_ms", 250}
+        }.dump(2);
+    }
+    std::string error;
+    ASSERT_TRUE(filededup::load_scanner_config(cfg_path, cfg, &error)) << error;
+    EXPECT_EQ(cfg.network_fs, filededup::NetworkFsMode::On);
+    EXPECT_EQ(cfg.stat_sync, filededup::StatSyncMode::DontSync);
+    EXPECT_EQ(cfg.io_retries, 5u);
+    EXPECT_EQ(cfg.io_retry_delay_ms, 250);
+
+    // Invalid values are rejected.
+    {
+        std::ofstream ofs(cfg_path);
+        ofs << json{{"network_fs_mode", "sometimes"}}.dump(2);
+    }
+    error.clear();
+    EXPECT_FALSE(filededup::load_scanner_config(cfg_path, cfg, &error));
+    EXPECT_FALSE(error.empty());
+}
+
 TEST_F(FileDedupCliTest, ValidateInventoryManifestChecksRequiredFieldsAndFormats) {
     json valid = {
         {"schema_version", "1.0"},
@@ -563,6 +613,99 @@ TEST_F(FileDedupCliTest, LmdbScannerIncrementalDiffHandlesUnchangedModifiedAndMo
 
         EXPECT_TRUE(store.check_integrity().ok);
     }
+}
+
+TEST_F(FileDedupCliTest, LmdbScannerNetworkFsModeDisablesDevInodeRenameMatching) {
+    const fs::path root = temp_dir / "archive";
+    const fs::path db = temp_dir / "catalog.lmdb";
+    fs::create_directories(root);
+
+    const fs::path f_old = root / "old.txt";
+    const fs::path f_new = root / "new.txt";
+    {
+        std::ofstream(f_old, std::ios::binary) << "hello";
+    }
+
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog init --db " +
+                           shell_quote(db.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
+                           shell_quote(root.string()) + " --db " +
+                           shell_quote(db.string()) + " --hash").c_str()), 0);
+
+    // Rename preserves device_id/inode, so a default scan would match it as "moved".
+    fs::rename(f_old, f_new);
+
+    // In network-FS mode the (device_id, inode) rename heuristic is disabled, so the
+    // renamed path is treated as a new file instead of being matched to the old record.
+    const fs::path out = temp_dir / "scan.out";
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
+                           shell_quote(root.string()) + " --db " +
+                           shell_quote(db.string()) + " --network-fs on > " +
+                           shell_quote(out.string()) + " 2>&1").c_str()), 0);
+
+    std::ifstream ofs(out);
+    const std::string text((std::istreambuf_iterator<char>(ofs)), {});
+    EXPECT_NE(text.find("moved=0"), std::string::npos);
+    EXPECT_NE(text.find("added=1"), std::string::npos);
+}
+
+TEST_F(FileDedupCliTest, Sha256FileFullSupportsCustomReadBufferSize) {
+    const fs::path f = temp_dir / "payload.bin";
+    const std::string content = "The quick brown fox jumps over the lazy dog";
+    {
+        std::ofstream ofs(f, std::ios::binary);
+        ofs << content;
+    }
+
+    std::string err;
+    auto ref = filededup::sha256_file_full(f, &err);
+    ASSERT_TRUE(ref.has_value()) << err;
+
+    // A tiny buffer forces many read iterations and must still hash identically.
+    auto tiny = filededup::sha256_file_full(f, 1, &err);
+    ASSERT_TRUE(tiny.has_value()) << err;
+    EXPECT_EQ(*tiny, *ref);
+
+    // A large network-style buffer also matches.
+    auto big = filededup::sha256_file_full(f, 1u << 20, &err);
+    ASSERT_TRUE(big.has_value()) << err;
+    EXPECT_EQ(*big, *ref);
+}
+
+TEST_F(FileDedupCliTest, ScannerAcceptsNetworkFsFlagsAndRejectsInvalidValues) {
+    const fs::path root = temp_dir / "root";
+    fs::create_directories(root);
+    std::ofstream(root / "a.txt") << "a";
+
+    // Valid modes all scan successfully in JSON mode.
+    for (const char* mode : {"auto", "on", "off"}) {
+        const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+            " " + shell_quote(root.string()) + " --storage json --network-fs " + mode +
+            " --output " + shell_quote((temp_dir / ("netfs_" + std::string(mode) + ".json")).string()) +
+            " >/dev/null 2>&1";
+        EXPECT_EQ(std::system(cmd.c_str()), 0) << "mode=" << mode;
+    }
+
+    // Valid stat-sync modes.
+    for (const char* mode : {"default", "dont-sync", "force-sync"}) {
+        const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+            " " + shell_quote(root.string()) + " --storage json --stat-sync " + mode +
+            " --output " + shell_quote((temp_dir / ("sync_" + std::string(mode) + ".json")).string()) +
+            " >/dev/null 2>&1";
+        EXPECT_EQ(std::system(cmd.c_str()), 0) << "stat-sync=" << mode;
+    }
+
+    // Unknown network-fs mode is a usage error.
+    const std::string bad_nf = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " " + shell_quote(root.string()) + " --storage json --network-fs sometimes" +
+        " --output " + shell_quote((temp_dir / "bad.json").string()) + " >/dev/null 2>&1";
+    EXPECT_EQ(std::system(bad_nf.c_str()) >> 8, 2);
+
+    // Unknown stat-sync mode is a usage error.
+    const std::string bad_sync = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " " + shell_quote(root.string()) + " --storage json --stat-sync always" +
+        " --output " + shell_quote((temp_dir / "bad2.json").string()) + " >/dev/null 2>&1";
+    EXPECT_EQ(std::system(bad_sync.c_str()) >> 8, 2);
 }
 
 TEST_F(FileDedupCliTest, LmdbMetadataExtractorResumesHashesDualLookupRawOptInAndErrorHandling) {

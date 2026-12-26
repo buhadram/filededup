@@ -7,11 +7,24 @@
 #include <fstream>
 #include <sstream>
 
+#ifdef __linux__
+#include <sys/statfs.h>
+#endif
+
 namespace filededup {
 
 namespace {
 
 using json = nlohmann::json;
+
+#ifdef __linux__
+// Linux superblock magic numbers for network filesystems. Defined here to avoid
+// depending on <linux/magic.h>, which does not ship uniformly across libc/toolchains.
+constexpr long kCifsMagicNumber = 0xFF534D42L;  // cifs.ko
+constexpr long kSmb2MagicNumber = 0xFE534D42L;  // smb2/smb3.ko
+constexpr long kSmbSuperMagic = 0x517BL;        // legacy smbfs
+constexpr long kNfsSuperMagic = 0x6969L;        // nfs.ko
+#endif
 
 bool read_string_array(const json& obj,
                        const char* key,
@@ -80,6 +93,54 @@ bool load_scanner_config(const std::filesystem::path& path,
         }
         config.ignore_eadir = doc.at("ignore_eadir").get<bool>();
     }
+    if (doc.contains("network_fs_mode")) {
+        if (!doc.at("network_fs_mode").is_string()) {
+            if (error_out) *error_out = "Config field 'network_fs_mode' must be a string (auto|on|off)";
+            return false;
+        }
+        const auto parsed = parse_network_fs_mode(doc.at("network_fs_mode").get<std::string>());
+        if (!parsed.has_value()) {
+            if (error_out) *error_out = "Invalid 'network_fs_mode' value (expected auto|on|off)";
+            return false;
+        }
+        config.network_fs = *parsed;
+    }
+    if (doc.contains("stat_sync")) {
+        if (!doc.at("stat_sync").is_string()) {
+            if (error_out) *error_out = "Config field 'stat_sync' must be a string (default|dont-sync|force-sync)";
+            return false;
+        }
+        const auto parsed = parse_stat_sync_mode(doc.at("stat_sync").get<std::string>());
+        if (!parsed.has_value()) {
+            if (error_out) *error_out = "Invalid 'stat_sync' value (expected default|dont-sync|force-sync)";
+            return false;
+        }
+        config.stat_sync = *parsed;
+    }
+    if (doc.contains("io_retries")) {
+        if (!doc.at("io_retries").is_number_unsigned() && !doc.at("io_retries").is_number_integer()) {
+            if (error_out) *error_out = "Config field 'io_retries' must be an integer >= 0";
+            return false;
+        }
+        const long long r = doc.at("io_retries").get<long long>();
+        if (r < 0) {
+            if (error_out) *error_out = "Config field 'io_retries' must be >= 0";
+            return false;
+        }
+        config.io_retries = static_cast<std::size_t>(r);
+    }
+    if (doc.contains("io_retry_delay_ms")) {
+        if (!doc.at("io_retry_delay_ms").is_number_unsigned() && !doc.at("io_retry_delay_ms").is_number_integer()) {
+            if (error_out) *error_out = "Config field 'io_retry_delay_ms' must be an integer >= 0";
+            return false;
+        }
+        const long long d = doc.at("io_retry_delay_ms").get<long long>();
+        if (d < 0) {
+            if (error_out) *error_out = "Config field 'io_retry_delay_ms' must be >= 0";
+            return false;
+        }
+        config.io_retry_delay_ms = static_cast<int>(d);
+    }
     if (doc.contains("compute_hash")) {
         if (!doc.at("compute_hash").is_boolean()) {
             if (error_out) *error_out = "Config field 'compute_hash' must be a boolean";
@@ -146,6 +207,41 @@ bool is_eadir_path(const std::filesystem::path& path) {
         }
     }
     return false;
+}
+
+bool is_network_filesystem(const std::filesystem::path& path) {
+#ifdef __linux__
+    struct statfs sfs{};
+    if (::statfs(path.c_str(), &sfs) != 0) {
+        return false;  // Cannot determine; callers may still force via --network-fs on.
+    }
+    switch (sfs.f_type) {
+        case kCifsMagicNumber:
+        case kSmb2MagicNumber:
+        case kSmbSuperMagic:
+        case kNfsSuperMagic:
+            return true;
+        default:
+            return false;
+    }
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+std::optional<NetworkFsMode> parse_network_fs_mode(std::string_view value) {
+    if (value == "auto") return NetworkFsMode::Auto;
+    if (value == "on") return NetworkFsMode::On;
+    if (value == "off") return NetworkFsMode::Off;
+    return std::nullopt;
+}
+
+std::optional<StatSyncMode> parse_stat_sync_mode(std::string_view value) {
+    if (value == "default" || value == "as-stat") return StatSyncMode::AsStat;
+    if (value == "dont-sync") return StatSyncMode::DontSync;
+    if (value == "force-sync") return StatSyncMode::ForceSync;
+    return std::nullopt;
 }
 
 bool matches_glob(std::string_view pattern, std::string_view text) {

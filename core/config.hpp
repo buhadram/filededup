@@ -3,12 +3,28 @@
 #include "logger.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace filededup {
+
+// Controls how the scanner treats network-mounted filesystems (CIFS/SMB, NFS).
+enum class NetworkFsMode : uint8_t {
+    Auto = 0,  // Detect per-root via statfs(2); treat detected network mounts specially.
+    On = 1,    // Force network-filesystem behavior on every root.
+    Off = 2,   // Disable network-filesystem behavior.
+};
+
+// Controls the statx(2) attribute-cache synchronization strategy on Linux.
+enum class StatSyncMode : uint8_t {
+    AsStat = 0,    // AT_STATX_SYNC_AS_STAT (default; matches stat(2) semantics).
+    DontSync = 1,  // AT_STATX_DONT_SYNC (fast cached reads; tolerate stale attributes).
+    ForceSync = 2, // AT_STATX_FORCE_SYNC (strict freshness against server-side edits).
+};
 
 struct ScannerConfig {
     std::vector<std::string> roots;
@@ -18,6 +34,10 @@ struct ScannerConfig {
     bool ignore_eadir = true;
     bool compute_hash = false;
     std::size_t threads = 1;
+    NetworkFsMode network_fs = NetworkFsMode::Auto;
+    StatSyncMode stat_sync = StatSyncMode::AsStat;
+    std::size_t io_retries = 3;     // Bounded retries for transient ESTALE/network errors.
+    int io_retry_delay_ms = 100;    // Initial backoff delay between retries (ms).
     std::string output_path = "file_inventory.json";
     std::string workflow_id;
     LogLevel log_level = LogLevel::Info;
@@ -33,6 +53,15 @@ bool load_scanner_config(const std::filesystem::path& path,
 // Returns true if `path` has a component named exactly "@eaDir" (Synology DSM
 // system-metadata directory) at any depth, including the trailing component.
 bool is_eadir_path(const std::filesystem::path& path);
+
+// Returns true when `path` resides on a network-mounted filesystem (CIFS/SMB or
+// NFS) as reported by statfs(2). Returns false when the filesystem cannot be
+// determined, so callers may still force network behavior via --network-fs on.
+bool is_network_filesystem(const std::filesystem::path& path);
+
+// Parses a CLI/config string into its enum value; returns nullopt on invalid input.
+std::optional<NetworkFsMode> parse_network_fs_mode(std::string_view value);
+std::optional<StatSyncMode> parse_stat_sync_mode(std::string_view value);
 
 // Glob matching supporting `*` (zero or more characters) and `?` (single character).
 bool matches_glob(std::string_view pattern, std::string_view text);

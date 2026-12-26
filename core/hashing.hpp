@@ -25,7 +25,17 @@ void parallel_for(std::size_t count, std::size_t num_threads,
 // SHA-256 helpers (OpenSSL EVP when available, pure C++ FIPS 180-4 fallback otherwise).
 bool is_valid_sha256_hex(const std::string& hex);
 std::string sha256_bytes(const uint8_t* data, std::size_t len);
+
+// Sequential read-buffer size (bytes) recommended when hashing files on network
+// mounts (CIFS/NFS), to amortize per-read round-trips. Local files use a smaller
+// default buffer internally.
+inline constexpr std::size_t kNetworkHashBufferBytes = 4 * 1024 * 1024;
+
 std::optional<std::string> sha256_file_full(const std::filesystem::path& path,
+                                            std::string* error_out = nullptr);
+// As above, but with an explicit sequential read-buffer size (0 = internal default).
+std::optional<std::string> sha256_file_full(const std::filesystem::path& path,
+                                            std::size_t buffer_bytes,
                                             std::string* error_out = nullptr);
 std::optional<std::string> sha256_file_partial(const std::filesystem::path& path,
                                                std::uint64_t file_size,

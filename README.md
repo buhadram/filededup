@@ -169,6 +169,10 @@ Commands below use `./build/<tool>` for running directly from the build tree. Af
 - `--follow-symlinks` — follow symbolic links (default: skip)
 - `--include-eadir` — include Synology `@eaDir` metadata directories (default: ignored)
 - `--ignore-eadir` — ignore Synology `@eaDir` metadata directories (default); cannot be combined with `--include-eadir`
+- `--network-fs <auto|on|off>` — network filesystem handling mode (default: `auto`; detects CIFS/SMB/NFS via `statfs(2)`)
+- `--stat-sync <default|dont-sync|force-sync>` — `statx(2)` attribute-cache synchronization mode (default: `default`)
+- `--io-retries <N>` — bounded retries for transient `ESTALE`/network errors (default: `3`)
+- `--io-retry-delay-ms <N>` — initial backoff delay between retries (default: `100`)
 - `--hash` — compute SHA-256 content hashes during scan
 - `--threads <N>` — worker threads for hashing (default: `1`)
 - `--workflow-id <id>` — override generated workflow identifier
@@ -176,6 +180,8 @@ Commands below use `./build/<tool>` for running directly from the build tree. Af
 - `--log-file <path>` — append structured logs to file
 
 In LMDB mode, scans perform incremental `(device_id, inode, size_bytes, mtime_ns)` diffing to skip unchanged files, reset modified files to `pending`, and update moved/renamed paths while preserving `file_id`.
+
+On CIFS/SMB or NFS mounts, `device_id`/inode values are remount-volatile and CIFS mounts without `serverino` synthesize ephemeral inodes. In network filesystem mode the scanner matches unchanged files by `(path, size_bytes, mtime_ns)`, disables cross-remount `(device_id, inode)` rename heuristics, retries transient `ESTALE`/network errors with bounded backoff, and aborts a root cleanly on repeated mount-outage errors instead of hanging or falsely treating files as deleted. Keep the LMDB catalog on local storage (never on the network share).
 
 ### 2. Metadata Extractor (`build/metadata_extractor`)
 

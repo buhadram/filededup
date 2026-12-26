@@ -62,6 +62,7 @@ if(LMDB_FOUND)
         filededup_hashing
         ${LMDB_LIBRARIES}
     )
+    target_link_libraries(catalog_store PRIVATE filededup_foundation)
     target_link_libraries(filededup PRIVATE catalog_store)
     target_compile_definitions(filededup PRIVATE FILEDEDUP_HAVE_CATALOG_STORE=1)
     set(HAVE_CATALOG_STORE TRUE)

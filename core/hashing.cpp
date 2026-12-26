@@ -24,7 +24,7 @@ namespace filededup {
 
 namespace {
 
-constexpr std::size_t kFullReadBufferBytes = 256 * 1024;
+constexpr std::size_t kDefaultReadBufferBytes = 256 * 1024;
 
 std::string bytes_to_hex(const uint8_t* bytes, std::size_t len) {
     static constexpr char kHex[] = "0123456789abcdef";
@@ -551,7 +551,11 @@ std::string sha256_bytes(const uint8_t* data, std::size_t len) {
 }
 
 std::optional<std::string> sha256_file_full(const std::filesystem::path& path,
+                                            std::size_t buffer_bytes,
                                             std::string* error_out) {
+    if (buffer_bytes == 0) {
+        buffer_bytes = kDefaultReadBufferBytes;
+    }
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
         if (error_out) *error_out = "Failed to open file for SHA-256 hashing";
@@ -559,7 +563,7 @@ std::optional<std::string> sha256_file_full(const std::filesystem::path& path,
     }
 
     Sha256Hasher hasher;
-    std::vector<uint8_t> buf(kFullReadBufferBytes);
+    std::vector<uint8_t> buf(buffer_bytes);
     while (ifs) {
         ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
         const std::streamsize got = ifs.gcount();
@@ -578,6 +582,11 @@ std::optional<std::string> sha256_file_full(const std::filesystem::path& path,
     auto res = hasher.finalize();
     if (!res && error_out) *error_out = "SHA-256 finalization failed";
     return res;
+}
+
+std::optional<std::string> sha256_file_full(const std::filesystem::path& path,
+                                            std::string* error_out) {
+    return sha256_file_full(path, kDefaultReadBufferBytes, error_out);
 }
 
 std::optional<std::string> sha256_file_partial(const std::filesystem::path& path,
