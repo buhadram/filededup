@@ -1,5 +1,8 @@
 #include "duplicate_detector_engine.hpp"
 #include "json.hpp"
+#include "json_interface.hpp"
+#include "logger.hpp"
+#include "progress_writer.hpp"
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 #include "catalog_store.hpp"
 #endif
@@ -30,6 +33,7 @@ void print_usage() {
         << "  --inventory <path>                 Input inventory manifest for JSON mode (default: file_inventory.json)\n"
         << "  --metadata <path>                  Optional metadata manifest for JSON mode (default: file_metadata.json)\n"
         << "  --output <path>                    Output duplicate groups manifest for JSON mode (default: duplicate_groups.json)\n"
+        << "  --progress-file <path>             Atomically write live detection progress JSON for monitoring\n"
         << "  --threads <N>                      Worker threads (default: auto)\n"
         << "  --exact-only                       Run only exact SHA-256 duplicate detection\n"
         << "  --no-exact                         Disable exact duplicate detection\n"
@@ -57,6 +61,7 @@ int main(int argc, char** argv) {
     std::string inv_path = "file_inventory.json";
     std::string meta_path = "file_metadata.json";
     std::string out_path = "duplicate_groups.json";
+    std::string progress_path;
     bool metadata_explicitly_set = false;
     bool inventory_explicitly_set = false;
 
@@ -91,6 +96,8 @@ int main(int argc, char** argv) {
                 metadata_explicitly_set = true;
             } else if (arg == "--output") {
                 out_path = require_value(arg);
+            } else if (arg == "--progress-file") {
+                progress_path = require_value(arg);
             } else if (arg == "--threads") {
                 long v = std::stol(require_value(arg));
                 if (v < 0) throw std::invalid_argument("threads must be >= 0");
@@ -168,10 +175,52 @@ int main(int argc, char** argv) {
         }
     }
 
+    filededup::Logger logger;
+    filededup::ProgressWriter progress(progress_path, "duplicate_detector",
+                                       filededup::generate_workflow_id(), logger);
+    auto set_stage = [&](const std::string& status, const std::string& stage) {
+        progress.update({
+            {"status", status},
+            {"counter_label", "Detection Items Processed"},
+            {"items_done", 0},
+            {"items_total", nullptr},
+            {"current_label", "Current Stage"},
+            {"current_item", stage},
+        }, true);
+    };
+    auto fail = [&](const std::string& stage, std::size_t errors = 1,
+                    std::size_t groups_found = 0) {
+        progress.update({
+            {"status", "failed"},
+            {"current_item", stage},
+            {"errors", errors},
+            {"groups_found", groups_found},
+        }, true);
+    };
+    auto complete = [&](const json& manifest) {
+        const auto& summary = manifest["summary"];
+        const std::size_t groups_found = summary.value("total_groups", std::size_t{0});
+        const std::size_t error_count = summary.value("errors", std::size_t{0});
+        progress.update({
+            {"status", manifest.value("status", "completed")},
+            {"current_item", "Detection complete"},
+            {"errors", error_count},
+            {"groups_found", groups_found},
+        }, true);
+    };
+
+    set_stage("loading", "Loading inputs");
+    if (progress.enabled()) {
+        config.error_progress = [&](std::size_t error_count) {
+            progress.update({{"errors", error_count}}, false);
+        };
+    }
+
     if (storage == StorageMode::Lmdb) {
 #ifndef FILEDEDUP_HAVE_CATALOG_STORE
         std::cerr << "LMDB catalog support is unavailable: rebuild with LMDB installed, "
                   << "or pass --storage json.\n";
+        fail("LMDB support unavailable");
         return 2;
 #else
         filededup::CatalogStore store;
@@ -182,16 +231,20 @@ int main(int argc, char** argv) {
             std::cerr << "Cannot open LMDB catalog '" << db_path << "': " << open_err
                       << ". Initialize it explicitly with: filededup catalog init --db "
                       << db_path << "\n";
+            fail("Opening catalog");
             return 1;
         }
 
+        set_stage("detecting", "Detecting duplicates");
         std::string run_err;
         json manifest = filededup::DuplicateDetectorEngine::run(store, config, &run_err);
         if (manifest.value("status", "") == "failed") {
             std::cerr << "Duplicate detection failed: " << run_err << "\n";
+            fail("Saving detection results");
             return 1;
         }
 
+        complete(manifest);
         const auto& s = manifest["summary"];
         std::cout << "Found " << s["total_groups"].get<std::size_t>() << " duplicate groups ("
                   << s["exact_groups"].get<std::size_t>() << " exact, "
@@ -209,6 +262,7 @@ int main(int argc, char** argv) {
     std::ifstream ifs(inv_path);
     if (!ifs) {
         std::cerr << "Cannot open inventory file: " << inv_path << "\n";
+        fail("Loading inventory");
         return 1;
     }
 
@@ -217,6 +271,7 @@ int main(int argc, char** argv) {
         ifs >> inv_json;
     } catch (const std::exception& ex) {
         std::cerr << "Failed to parse inventory JSON (" << inv_path << "): " << ex.what() << "\n";
+        fail("Loading inventory");
         return 1;
     }
 
@@ -229,18 +284,24 @@ int main(int argc, char** argv) {
                 config.metadata_source = fs::absolute(meta_path).string();
             } catch (const std::exception& ex) {
                 std::cerr << "Failed to parse metadata JSON (" << meta_path << "): " << ex.what() << "\n";
-                if (metadata_explicitly_set) return 1;
+                if (metadata_explicitly_set) {
+                    fail("Loading metadata");
+                    return 1;
+                }
             }
         }
     } else if (metadata_explicitly_set) {
         std::cerr << "Cannot open metadata file: " << meta_path << "\n";
+        fail("Loading metadata");
         return 1;
     }
 
     config.inventory_source = fs::absolute(inv_path).string();
 
+    set_stage("detecting", "Detecting duplicates");
     json manifest = filededup::DuplicateDetectorEngine::run(inv_json, meta_json, config);
 
+    set_stage("saving", "Writing duplicate groups");
     fs::path out_p(out_path);
     if (out_p.has_parent_path()) {
         std::error_code ec;
@@ -250,10 +311,20 @@ int main(int argc, char** argv) {
     std::ofstream ofs(out_path);
     if (!ofs) {
         std::cerr << "Cannot write output file: " << out_path << "\n";
+        fail("Writing duplicate groups", manifest["summary"].value("errors", std::size_t{0}) + 1,
+             manifest["summary"].value("total_groups", std::size_t{0}));
         return 1;
     }
     ofs << manifest.dump(2) << "\n";
+    ofs.close();
+    if (!ofs) {
+        std::cerr << "Failed writing output file: " << out_path << "\n";
+        fail("Writing duplicate groups", manifest["summary"].value("errors", std::size_t{0}) + 1,
+             manifest["summary"].value("total_groups", std::size_t{0}));
+        return 1;
+    }
 
+    complete(manifest);
     const auto& s = manifest["summary"];
     std::cout << "Found " << s["total_groups"].get<std::size_t>() << " duplicate groups ("
               << s["exact_groups"].get<std::size_t>() << " exact, "

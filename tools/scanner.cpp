@@ -3,6 +3,7 @@
 #include "json.hpp"
 #include "json_interface.hpp"
 #include "logger.hpp"
+#include "progress_writer.hpp"
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 #include "catalog_store.hpp"
 #endif
@@ -257,14 +258,7 @@ const char* stat_sync_mode_name(filededup::StatSyncMode mode) {
 class ProgressReporter {
 public:
     ProgressReporter(std::string path, std::string workflow_id, filededup::Logger& logger)
-        : path_(std::move(path)),
-          workflow_id_(std::move(workflow_id)),
-          logger_(logger),
-          started_at_(filededup::utc_now_iso8601()),
-          start_steady_(std::chrono::steady_clock::now()),
-          last_write_(start_steady_) {}
-
-    bool enabled() const { return !path_.empty(); }
+        : writer_(std::move(path), "file_scanner", std::move(workflow_id), logger) {}
 
     void start() {
         status_ = "scanning";
@@ -306,53 +300,27 @@ public:
     }
 
 private:
-    static constexpr auto kMinInterval = std::chrono::milliseconds(250);
-
     void flush(bool force) {
-        if (!enabled()) {
-            return;
-        }
-        const auto now = std::chrono::steady_clock::now();
-        if (!force && (now - last_write_) < kMinInterval) {
-            return;
-        }
-        last_write_ = now;
-        const double elapsed_seconds =
-            std::chrono::duration<double>(now - start_steady_).count();
-
-        json doc = {
-            {"schema_version", "1.0"},
-            {"tool", "file_scanner"},
-            {"workflow_id", workflow_id_},
+        writer_.update({
             {"status", status_},
             {"files_scanned", files_scanned_},
             {"current_directory", current_directory_},
             {"current_root", current_root_},
             {"errors", errors_},
-            {"started_at", started_at_},
-            {"updated_at", filededup::utc_now_iso8601()},
-            {"elapsed_seconds", elapsed_seconds},
-        };
-
-        std::string err;
-        if (!filededup::write_json_atomic(path_, doc, &err) && !warned_) {
-            warned_ = true;
-            logger_.warn("scanner", "Failed to write progress file '" + path_ + "': " + err);
-        }
+            {"counter_label", "Files Scanned"},
+            {"items_done", files_scanned_},
+            {"items_total", nullptr},
+            {"current_label", "Current Subdirectory"},
+            {"current_item", current_directory_},
+        }, force);
     }
 
-    std::string path_;
-    std::string workflow_id_;
-    filededup::Logger& logger_;
-    std::string started_at_;
-    std::chrono::steady_clock::time_point start_steady_;
-    std::chrono::steady_clock::time_point last_write_;
+    filededup::ProgressWriter writer_;
     std::string status_ = "idle";
     std::string current_root_;
     std::string current_directory_;
     std::size_t files_scanned_ = 0;
     std::size_t errors_ = 0;
-    bool warned_ = false;
 };
 
 void print_usage() {

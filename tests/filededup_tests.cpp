@@ -4,6 +4,7 @@
 #include "json.hpp"
 #include "json_interface.hpp"
 #include "logger.hpp"
+#include "progress_writer.hpp"
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 #include "catalog_store.hpp"
 #include "operation_journal.hpp"
@@ -1401,6 +1402,36 @@ TEST_F(FileDedupCliTest, M4BenchmarkCatalogSmokeTest) {
 }
 #endif
 
+TEST_F(FileDedupCliTest, DuplicateEvaluatorReportsJsonOutputFlushFailure) {
+    const fs::path dev_full = "/dev/full";
+    if (!fs::exists(dev_full)) GTEST_SKIP() << "/dev/full is unavailable";
+
+    const fs::path groups = temp_dir / "empty_groups.json";
+    const fs::path inventory = temp_dir / "empty_inventory.json";
+    const fs::path metadata = temp_dir / "empty_metadata.json";
+    std::ofstream(groups) << json{{"duplicate_groups", json::array()}}.dump(2);
+    std::ofstream(inventory) << json{{"files", json::array()}}.dump(2);
+    std::ofstream(metadata) << json{{"files", json::array()}}.dump(2);
+
+    const fs::path stdout_path = temp_dir / "evaluator_stdout.txt";
+    const fs::path stderr_path = temp_dir / "evaluator_stderr.txt";
+    const std::string command = shell_quote(DUPLICATE_EVALUATOR_EXECUTABLE) +
+        " --storage json --groups " + shell_quote(groups.string()) +
+        " --inventory " + shell_quote(inventory.string()) +
+        " --metadata " + shell_quote(metadata.string()) +
+        " --output " + shell_quote(dev_full.string()) +
+        " > " + shell_quote(stdout_path.string()) +
+        " 2> " + shell_quote(stderr_path.string());
+    EXPECT_NE(std::system(command.c_str()), 0);
+
+    std::ifstream stdout_file(stdout_path);
+    const std::string stdout_text((std::istreambuf_iterator<char>(stdout_file)), {});
+    EXPECT_EQ(stdout_text.find("Evaluated"), std::string::npos);
+    std::ifstream stderr_file(stderr_path);
+    const std::string stderr_text((std::istreambuf_iterator<char>(stderr_file)), {});
+    EXPECT_NE(stderr_text.find("Failed writing output file"), std::string::npos);
+}
+
 TEST_F(FileDedupCliTest, WritesProgressFileDuringJsonScan) {
     const fs::path root = temp_dir / "progress_input";
     const fs::path subdir = root / "photos" / "2026";
@@ -1431,6 +1462,11 @@ TEST_F(FileDedupCliTest, WritesProgressFileDuringJsonScan) {
     EXPECT_EQ(progress.value("errors", std::size_t{99}), 0U);
     EXPECT_FALSE(progress.value("current_directory", "").empty());
     EXPECT_EQ(progress.value("current_root", ""), root.string());
+    EXPECT_EQ(progress.value("counter_label", ""), "Files Scanned");
+    EXPECT_EQ(progress.value("items_done", std::size_t{0}), 3U);
+    EXPECT_TRUE(progress.at("items_total").is_null());
+    EXPECT_EQ(progress.value("current_label", ""), "Current Subdirectory");
+    EXPECT_EQ(progress.value("current_item", ""), progress.value("current_directory", ""));
     EXPECT_TRUE(progress.contains("started_at"));
     EXPECT_TRUE(progress.contains("updated_at"));
     EXPECT_TRUE(progress.contains("elapsed_seconds"));
@@ -1495,6 +1531,46 @@ TEST_F(FileDedupCliTest, WriteJsonAtomicReplacesFileWithoutTempLeftovers) {
         ++entry_count;
     }
     EXPECT_EQ(entry_count, 1U);
+}
+
+TEST_F(FileDedupCliTest, ProgressWriterMergesStateAndThrottlesUpdates) {
+    const fs::path target = temp_dir / "writer_progress.json";
+    filededup::Logger logger;
+    logger.set_stderr_enabled(false);
+    filededup::ProgressWriter writer(target.string(), "duplicate_detector", "wf-writer", logger);
+
+    writer.update({
+        {"status", "detecting"},
+        {"counter_label", "Detection Items Processed"},
+        {"items_done", 1},
+        {"items_total", 3},
+        {"current_item", "exact_full_hash"},
+    }, true);
+
+    json loaded;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(target, loaded, &err)) << err;
+    EXPECT_EQ(loaded.value("tool", ""), "duplicate_detector");
+    EXPECT_EQ(loaded.value("workflow_id", ""), "wf-writer");
+    EXPECT_EQ(loaded.value("items_done", 0), 1);
+    const std::string started_at = loaded.value("started_at", "");
+
+    // This state is retained but should not be written within the throttle interval.
+    writer.update({{"items_done", 2}}, false);
+    ASSERT_TRUE(filededup::read_json_manifest(target, loaded, &err)) << err;
+    EXPECT_EQ(loaded.value("items_done", 0), 1);
+
+    writer.update({
+        {"status", "completed"},
+        {"groups_found", 2},
+    }, true);
+    ASSERT_TRUE(filededup::read_json_manifest(target, loaded, &err)) << err;
+    EXPECT_EQ(loaded.value("status", ""), "completed");
+    EXPECT_EQ(loaded.value("items_done", 0), 2);
+    EXPECT_EQ(loaded.value("items_total", 0), 3);
+    EXPECT_EQ(loaded.value("current_item", ""), "exact_full_hash");
+    EXPECT_EQ(loaded.value("groups_found", 0), 2);
+    EXPECT_EQ(loaded.value("started_at", ""), started_at);
 }
 
 }  // namespace

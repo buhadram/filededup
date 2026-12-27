@@ -3,6 +3,7 @@
 #include "json.hpp"
 
 #include <cstddef>
+#include <functional>
 #include <string>
 
 namespace filededup {
@@ -40,6 +41,11 @@ struct DetectorConfig {
     double audio_duration_tolerance_seconds = 2.0;
     double audio_duration_tolerance_ratio = 0.05;
     double audio_fp_threshold = 0.85;      // min normalized bitwise similarity (0..1)
+
+    // Optional live error notification, called after each error is appended.
+    // Calls are serialized by the engine's error mutex and receive the current
+    // cumulative error count. Monitoring callbacks must not affect detection.
+    std::function<void(std::size_t error_count)> error_progress;
 
     // Optional upstream paths recorded in output manifest
     std::string inventory_source;

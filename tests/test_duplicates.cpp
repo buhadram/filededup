@@ -17,6 +17,7 @@
 #include <functional>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -273,6 +274,34 @@ TEST_F(DuplicateDetectorTest, MissingFilesRecordErrorsAndAreNeverGrouped) {
     json out = filededup::DuplicateDetectorEngine::run(inv, nullptr);
     EXPECT_EQ(out.at("status"), "completed_with_errors");
     EXPECT_EQ(out.at("duplicate_groups").size(), 0);
+    EXPECT_EQ(out.at("errors").size(), 2);
+}
+
+TEST_F(DuplicateDetectorTest, JsonEngineReportsLiveErrorCountsWithoutAffectingDetection) {
+    const fs::path missing1 = temp_dir / "live_missing1.dat";
+    const fs::path missing2 = temp_dir / "live_missing2.dat";
+    const json inv = {
+        {"schema_version", "1.0"},
+        {"files", json::array({
+            {{"file_id", "file_000001"}, {"path", missing1.string()}, {"size_bytes", 1024}},
+            {{"file_id", "file_000002"}, {"path", missing2.string()}, {"size_bytes", 1024}}
+        })}
+    };
+
+    filededup::DetectorConfig cfg;
+    cfg.enable_image_similarity = false;
+    cfg.enable_video_similarity = false;
+    cfg.enable_audio_similarity = false;
+    std::vector<std::size_t> reported_counts;
+    cfg.error_progress = [&](std::size_t count) {
+        reported_counts.push_back(count);
+        if (count == 1) throw std::runtime_error("monitoring failure must be contained");
+    };
+
+    const json out = filededup::DuplicateDetectorEngine::run(inv, nullptr, cfg);
+    EXPECT_EQ(reported_counts, std::vector<std::size_t>({1, 2}));
+    EXPECT_EQ(out.at("status"), "completed_with_errors");
+    EXPECT_EQ(out.at("summary").at("errors"), 2);
     EXPECT_EQ(out.at("errors").size(), 2);
 }
 
@@ -758,6 +787,111 @@ TEST_F(DuplicateDetectorTest, CliEndToEndHelpExactOnlyAndFullRun) {
     }
 }
 
+TEST_F(DuplicateDetectorTest, CliWritesProgressFileInJsonMode) {
+    const fs::path file1 = temp_dir / "progress_a.txt";
+    const fs::path file2 = temp_dir / "progress_b.txt";
+    std::ofstream(file1) << "identical duplicate content";
+    std::ofstream(file2) << "identical duplicate content";
+
+    const fs::path inv_path = temp_dir / "progress_inventory.json";
+    const fs::path out_path = temp_dir / "progress_duplicates.json";
+    const fs::path progress_path = temp_dir / "detector_progress.json";
+    {
+        std::ofstream ofs(inv_path);
+        ofs << make_inventory({
+            {"file_000001", file1},
+            {"file_000002", file2},
+        }).dump(2);
+    }
+
+    const std::string cmd = shell_quote(DUPLICATE_DETECTOR_EXECUTABLE) +
+        " --storage json --exact-only" +
+        " --inventory " + shell_quote(inv_path.string()) +
+        " --output " + shell_quote(out_path.string()) +
+        " --progress-file " + shell_quote(progress_path.string());
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    std::ifstream ifs(progress_path);
+    ASSERT_TRUE(ifs.is_open());
+    const json progress = json::parse(ifs);
+    EXPECT_EQ(progress.at("schema_version"), "1.0");
+    EXPECT_EQ(progress.at("tool"), "duplicate_detector");
+    EXPECT_EQ(progress.at("status"), "completed");
+    EXPECT_EQ(progress.at("groups_found"), 1);
+    EXPECT_EQ(progress.at("errors"), 0);
+    EXPECT_EQ(progress.at("counter_label"), "Detection Items Processed");
+    EXPECT_TRUE(progress.at("items_total").is_null());
+    EXPECT_EQ(progress.at("current_item"), "Detection complete");
+    EXPECT_FALSE(progress.at("workflow_id").get<std::string>().empty());
+    EXPECT_TRUE(progress.contains("started_at"));
+    EXPECT_TRUE(progress.contains("updated_at"));
+    EXPECT_TRUE(progress.contains("elapsed_seconds"));
+}
+
+TEST_F(DuplicateDetectorTest, CliProgressPreservesFinalLiveErrorCount) {
+    const fs::path missing1 = temp_dir / "cli_missing1.dat";
+    const fs::path missing2 = temp_dir / "cli_missing2.dat";
+    const json inv = {
+        {"schema_version", "1.0"},
+        {"files", json::array({
+            {{"file_id", "file_000001"}, {"path", missing1.string()}, {"size_bytes", 1024}},
+            {{"file_id", "file_000002"}, {"path", missing2.string()}, {"size_bytes", 1024}}
+        })}
+    };
+    const fs::path inv_path = temp_dir / "error_inventory.json";
+    const fs::path out_path = temp_dir / "error_duplicates.json";
+    const fs::path progress_path = temp_dir / "error_detector_progress.json";
+    {
+        std::ofstream ofs(inv_path);
+        ofs << inv.dump(2);
+    }
+
+    const std::string cmd = shell_quote(DUPLICATE_DETECTOR_EXECUTABLE) +
+        " --storage json --exact-only" +
+        " --inventory " + shell_quote(inv_path.string()) +
+        " --output " + shell_quote(out_path.string()) +
+        " --progress-file " + shell_quote(progress_path.string());
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    std::ifstream ifs(progress_path);
+    ASSERT_TRUE(ifs.is_open());
+    const json progress = json::parse(ifs);
+    EXPECT_EQ(progress.at("status"), "completed_with_errors");
+    EXPECT_EQ(progress.at("errors"), 2);
+    EXPECT_EQ(progress.at("groups_found"), 0);
+}
+
+TEST_F(DuplicateDetectorTest, CliReportsFailedProgressWhenJsonOutputFlushFails) {
+    const fs::path dev_full = "/dev/full";
+    if (!fs::exists(dev_full)) GTEST_SKIP() << "/dev/full is unavailable";
+
+    const fs::path inv_path = temp_dir / "flush_failure_inventory.json";
+    std::ofstream(inv_path) << json{
+        {"schema_version", "1.0"},
+        {"files", json::array()},
+    }.dump(2);
+    const fs::path progress_path = temp_dir / "flush_failure_progress.json";
+    const fs::path stderr_path = temp_dir / "flush_failure_stderr.txt";
+    const std::string command = shell_quote(DUPLICATE_DETECTOR_EXECUTABLE) +
+        " --storage json --exact-only --inventory " + shell_quote(inv_path.string()) +
+        " --output " + shell_quote(dev_full.string()) +
+        " --progress-file " + shell_quote(progress_path.string()) +
+        " 2> " + shell_quote(stderr_path.string());
+    EXPECT_NE(std::system(command.c_str()), 0);
+
+    std::ifstream progress_file(progress_path);
+    ASSERT_TRUE(progress_file.is_open());
+    const json progress = json::parse(progress_file);
+    EXPECT_EQ(progress.at("status"), "failed");
+    EXPECT_EQ(progress.at("current_item"), "Writing duplicate groups");
+    EXPECT_EQ(progress.at("errors"), 1);
+    EXPECT_EQ(progress.at("groups_found"), 0);
+
+    std::ifstream stderr_file(stderr_path);
+    const std::string stderr_text((std::istreambuf_iterator<char>(stderr_file)), {});
+    EXPECT_NE(stderr_text.find("Failed writing output file"), std::string::npos);
+}
+
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 TEST_F(DuplicateDetectorTest, LmdbDefaultModeFailsClearlyWhenCatalogMissingWithoutCreatingIt) {
     const fs::path missing_db = temp_dir / "missing_dup.lmdb";
@@ -1057,6 +1191,41 @@ TEST_F(DuplicateDetectorTest, LmdbDurationRangeWindowMatchesVideosSubQuadratical
     EXPECT_TRUE(store.check_integrity().ok);
 }
 
+TEST_F(DuplicateDetectorTest, LmdbEngineReportsLiveErrorCounts) {
+    const fs::path missing1 = temp_dir / "lmdb_live_missing1.dat";
+    const fs::path missing2 = temp_dir / "lmdb_live_missing2.dat";
+    const fs::path db = temp_dir / "live_errors.lmdb";
+    {
+        filededup::CatalogConfig cat_cfg;
+        cat_cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+        filededup::CatalogStore store;
+        ASSERT_TRUE(store.open(db, cat_cfg));
+        for (const auto& p : {missing1, missing2}) {
+            filededup::CatalogFileRecord rec;
+            rec.path = p.string();
+            rec.size_bytes = 1024;
+            rec.category = filededup::FileCategory::Other;
+            ASSERT_TRUE(store.upsert_file(rec).has_value());
+        }
+    }
+
+    filededup::CatalogStore store;
+    ASSERT_TRUE(store.open(db));
+    filededup::DetectorConfig cfg;
+    cfg.enable_image_similarity = false;
+    cfg.enable_video_similarity = false;
+    cfg.enable_audio_similarity = false;
+    std::vector<std::size_t> reported_counts;
+    cfg.error_progress = [&](std::size_t count) { reported_counts.push_back(count); };
+    std::string err;
+    const json out = filededup::DuplicateDetectorEngine::run(store, cfg, &err);
+
+    EXPECT_EQ(reported_counts, std::vector<std::size_t>({1, 2}));
+    EXPECT_EQ(out.at("status"), "completed_with_errors");
+    EXPECT_EQ(out.at("summary").at("errors"), 2);
+    EXPECT_EQ(out.at("errors").size(), 2);
+}
+
 TEST_F(DuplicateDetectorTest, LmdbCliEndToEndRun) {
     const fs::path img1 = temp_dir / "c1.bmp";
     const fs::path img2 = temp_dir / "c2.bmp";
@@ -1096,6 +1265,44 @@ TEST_F(DuplicateDetectorTest, LmdbCliEndToEndRun) {
     EXPECT_EQ(exact, 1u);
     EXPECT_EQ(similar_img, 1u);
     EXPECT_TRUE(store.check_integrity().ok);
+}
+
+TEST_F(DuplicateDetectorTest, LmdbCliWritesProgressFile) {
+    const fs::path file1 = temp_dir / "lmdb_progress_a.txt";
+    const fs::path file2 = temp_dir / "lmdb_progress_b.txt";
+    std::ofstream(file1) << "identical LMDB duplicate content";
+    std::ofstream(file2) << "identical LMDB duplicate content";
+
+    const fs::path db = temp_dir / "progress_detector.lmdb";
+    {
+        filededup::CatalogConfig cat_cfg;
+        cat_cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+        filededup::CatalogStore store;
+        ASSERT_TRUE(store.open(db, cat_cfg));
+        for (const auto& p : {file1, file2}) {
+            filededup::CatalogFileRecord rec;
+            rec.path = p.string();
+            rec.size_bytes = fs::file_size(p);
+            rec.category = filededup::FileCategory::Other;
+            ASSERT_TRUE(store.upsert_file(rec).has_value());
+        }
+    }
+
+    const fs::path progress_path = temp_dir / "lmdb_detector_progress.json";
+    const std::string cmd = shell_quote(DUPLICATE_DETECTOR_EXECUTABLE) +
+        " --db " + shell_quote(db.string()) +
+        " --progress-file " + shell_quote(progress_path.string());
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    std::ifstream ifs(progress_path);
+    ASSERT_TRUE(ifs.is_open());
+    const json progress = json::parse(ifs);
+    EXPECT_EQ(progress.at("tool"), "duplicate_detector");
+    EXPECT_EQ(progress.at("status"), "completed");
+    EXPECT_EQ(progress.at("groups_found"), 1);
+    EXPECT_EQ(progress.at("errors"), 0);
+    EXPECT_EQ(progress.at("current_item"), "Detection complete");
+    EXPECT_TRUE(progress.at("items_total").is_null());
 }
 #endif
 

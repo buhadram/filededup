@@ -310,6 +310,13 @@ json DuplicateDetectorEngine::run(const json& inventory_manifest,
     auto record_error = [&](const FileRecord& rec, const std::string& stage, const std::string& msg) {
         std::lock_guard<std::mutex> lock(errors_mutex);
         errors.push_back(ErrorEntry{rec.file_id, rec.path, stage, msg});
+        if (config.error_progress) {
+            try {
+                config.error_progress(errors.size());
+            } catch (...) {
+                // Progress reporting must never change duplicate detection.
+            }
+        }
     };
 
     // Exact-content equivalence tracking so similarity passes avoid redundant work on byte-identical copies
@@ -1340,6 +1347,13 @@ json DuplicateDetectorEngine::run(CatalogStore& store,
     auto record_error = [&](const CatalogFileRecord& rec, const std::string& stage, const std::string& msg) {
         std::lock_guard<std::mutex> lock(errors_mutex);
         errors.push_back(ErrorEntry{lmdb_file_id_str(rec.file_id), rec.path, stage, msg});
+        if (config.error_progress) {
+            try {
+                config.error_progress(errors.size());
+            } catch (...) {
+                // Progress reporting must never change duplicate detection.
+            }
+        }
     };
 
     std::vector<std::size_t> exact_rep(files.size());
