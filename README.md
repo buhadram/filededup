@@ -93,7 +93,7 @@ sudo cmake --install build
 
 | Path | Contents |
 | --- | --- |
-| `/usr/local/bin/` | All CLI tools: `filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, `json_to_db`, `db_to_json`, `benchmark_catalog`, `display_metadata.py`, and `progress_server.py` |
+| `/usr/local/bin/` | All CLI tools: `filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, `json_to_db`, `db_to_json`, `benchmark_catalog`, `display_metadata.py`, `list_duplicates.py`, and `progress_server.py` |
 | `/usr/local/etc/filededup/` | Default configuration files: `settings.json`, `scoring_rules.json`, `file_types.json` |
 | `/usr/local/share/filededup/schemas/` | JSON Schema definitions: `inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json` |
 
@@ -146,6 +146,133 @@ sudo xargs rm -f < build/install_manifest.txt
 sudo rmdir /usr/local/etc/filededup /usr/local/share/filededup/schemas /usr/local/share/filededup 2>/dev/null || true
 ```
 
+## Step-by-Step for Beginners
+
+New to this project? This is the short version: follow the steps in order, and you will go from an empty folder to a cleaned-up photo/file collection. Each step links to the detailed section for its options and edge cases.
+
+Conventions used below:
+
+- Commands run **from the project root** (the folder containing `CMakeLists.txt`) and use `./build/<tool>`. If you [installed the tools](#installation-linux) instead, drop the `./build/` prefix and run `<tool>` directly.
+- `--db filededup.lmdb` is the default catalog path every tool shares, so you can omit it — the steps show it explicitly so it is clear which catalog you are using.
+- Keep the catalog (`filededup.lmdb`) on a **local disk**, never on the network share you are scanning.
+
+### Step 1: Install and build (one time)
+
+Install the prerequisites, then build the tools:
+
+```bash
+sudo apt install -y build-essential cmake pkg-config liblmdb-dev lmdb-utils \
+  python3-lmdb libssl-dev libimage-exiftool-perl ffmpeg python3-pil python3-tabulate
+cmake -S . -B build
+cmake --build build -j
+```
+
+Details: [Prerequisites & Setup](#prerequisites--setup) · [Build & Test](#build--test)
+
+### Step 2: Create the catalog (one time)
+
+The catalog is the database all tools share. Create it once; re-running this later is safe and will not erase anything:
+
+```bash
+./build/filededup catalog init --db filededup.lmdb
+```
+
+Details: [LMDB Catalog Notes](#lmdb-catalog-notes)
+
+### Step 3: Scan your folders
+
+Point the scanner at the folder(s) you want to check. It only records files — it never changes them — and re-running it later picks up only what changed:
+
+```bash
+./build/filededup /path/to/your/photos --db filededup.lmdb
+```
+
+Details: [1. File Scanner](#1-file-scanner-buildfilededup)
+
+> **Tip — watch long scans live:** start `python3 tools/progress_server.py --progress-file /tmp/scan-progress.json` in one terminal, add the *same* `--progress-file /tmp/scan-progress.json` to the scanner command, and open <http://127.0.0.1:8080/>. See [Live Progress Monitor](#live-progress-monitor).
+
+### Step 4: (Recommended) Extract metadata
+
+For photos and videos, extract EXIF/video details (dates, dimensions, camera). This improves keep/remove decisions later and enables rename-by-date. Builds full SHA-256 hashes too, so duplicate detection afterwards is faster:
+
+```bash
+./build/metadata_extractor --db filededup.lmdb
+```
+
+Details: [2. Metadata Extractor](#2-metadata-extractor-buildmetadata_extractor)
+
+### Step 5: Find duplicates
+
+First pass — exact copies only (identical bytes), which is the safe place to start:
+
+```bash
+./build/duplicate_detector --db filededup.lmdb --exact-only
+```
+
+Omit `--exact-only` to also look for *similar* images/videos/audio. Like the scanner, this changes nothing on disk. Modern runs can take a few minutes on large collections; the [progress dashboard tip](#step-3-scan-your-folders) above works here too (use its own `--progress-file` and port).
+
+Details: [3. Duplicate Detector](#3-duplicate-detector-buildduplicate_detector)
+
+### Step 6: Look at what was found
+
+Two views: a summary count, then the actual groups with every copy listed:
+
+```bash
+./build/reporter --db filededup.lmdb
+python3 tools/list_duplicates.py --db filededup.lmdb
+```
+
+`reporter` only prints totals (e.g. “Exact duplicate groups: 2255”); `list_duplicates.py` writes `duplicates.txt` with one header per group and every member path under it — this is what you review before touching anything.
+
+Details: [7. Reporter](#7-reporter-buildreporter) · [Listing duplicate groups](#listing-duplicate-groups-toolslist_duplicatespy)
+
+### Step 7: Decide which copy to keep
+
+The evaluator scores each copy (age, resolution, path, …) and recommends one to keep per group. It still changes nothing:
+
+```bash
+./build/duplicate_evaluator --db filededup.lmdb --config config/scoring_rules.json
+```
+
+Details: [4. Duplicate Evaluator](#4-duplicate-evaluator-buildduplicate_evaluator)
+
+### Step 8: Move the extra copies to a review folder ⚠️
+
+This is the first step that **moves your files** — but to a `File_Review` folder, never a deletion. Always preview with `--dry-run` first and check the output:
+
+```bash
+# Preview only: shows what would move, moves nothing
+./build/file_organizer --db filededup.lmdb --dry-run
+
+# Happy with the preview? Run it for real
+./build/file_organizer --db filededup.lmdb --review-root File_Review
+```
+
+Inspect `File_Review` yourself before deleting anything in it. If you see surprises (for example many copies under a Synology `#recycle` folder), stop and reconsider the scan roots or excludes in [Step 3](#step-3-scan-your-folders).
+
+Details: [5. File Organizer](#5-file-organizer-buildfile_organizer)
+
+### Step 9: (Optional) Rename files by date ⚠️
+
+Rename the kept files to a sortable `YYYY-MM-DD_HH-MM-SS_<original name>` scheme based on their embedded date. Same rule as Step 8: preview first:
+
+```bash
+./build/file_renamer --db filededup.lmdb --dry-run
+./build/file_renamer --db filededup.lmdb
+```
+
+Details: [6. File Renamer](#6-file-renamer-buildfile_renamer)
+
+### Safety checklist
+
+- **Steps 1–7 are safe:** they only read files and write to the catalog/reports. Steps 8–9 are the only ones that move/rename files — always `--dry-run` first, and always review `duplicates.txt` before them.
+- Nothing is ever deleted for you: the organizer only *moves* copies to `File_Review`.
+- Re-running the scan, detector, reporter, or evaluator is harmless; results are refreshed, not duplicated.
+- `catalog check` verifies catalog integrity at any time: `./build/filededup catalog check --db filededup.lmdb`
+- Unsure about a move/rename? Stop, and re-check `duplicates.txt` plus the [File Organizer](#5-file-organizer-buildfile_organizer) / [File Renamer](#6-file-renamer-buildfile_renamer) sections before re-running anything.
+
+That is the whole workflow. For every flag and edge case, follow the section links above — especially the [File Scanner](#1-file-scanner-buildfilededup) network-filesystem notes if your photos live on a NAS.
+
 ## Tools and Parameters
 
 Commands below use `./build/<tool>` for running directly from the build tree. After installing to `/usr/local/bin`, invoke `<tool>` directly (and run `display_metadata.py` directly instead of `python3 tools/display_metadata.py`).
@@ -165,6 +292,22 @@ Commands below use `./build/<tool>` for running directly from the build tree. Af
 | 7 | `file_renamer` | Renames files by date | **Yes** (use `--dry-run` first) |
 
 Steps 1–4 are safe to run at any time. Steps 6 and 7 are the only tools that change files, so run them only after reviewing the reports.
+
+### Optional: live progress monitoring
+
+The scanner and `duplicate_detector` can show live progress in a web dashboard while they run. The dashboard is a separate program that you start yourself, and a tool only writes progress if you pass `--progress-file` when you launch it — the flag cannot be added to a run that has already started.
+
+```bash
+# Terminal 1: start the dashboard first (http://127.0.0.1:8080/)
+python3 tools/progress_server.py \
+  --progress-file /tmp/filededup-progress.json
+
+# Terminal 2: run the tool with the SAME progress-file path
+./build/filededup /path/to/scan --db filededup.lmdb \
+  --progress-file /tmp/filededup-progress.json
+```
+
+Use the same path in both commands: the server only watches that file. Until the tool creates it, the dashboard shows an `idle` status. To monitor `duplicate_detector`, give it its own progress file and port with a second server — see [Monitor duplicate detection](#monitor-duplicate-detection).
 
 ### Optional short name: `filescanner`
 
@@ -280,7 +423,7 @@ See [reports/m4_benchmark_report.md](reports/m4_benchmark_report.md) for measure
 - `--inventory, --input` — input inventory for `--storage json` (default: `file_inventory.json`)
 - `--metadata` — metadata manifest for `--storage json` (default: `file_metadata.json`)
 - `--output` — output groups path for `--storage json` (default: `duplicate_groups.json`)
-- `--progress-file <path>` — atomically write live detection status and final results JSON for monitoring
+- `--progress-file <path>` — atomically write live detection status and final results JSON for monitoring; pass this flag at launch and start the dashboard yourself (see [Live Progress Monitor](#live-progress-monitor))
 - `--threads N`, `--exact-only`, `--no-exact`, `--no-images`, `--no-videos`, `--no-audio`
 - Run `./build/duplicate_detector --help` for perceptual/audio threshold flags.
 
@@ -315,6 +458,17 @@ In LMDB mode, `file_organizer` reconciles pending durable `intent` operations on
 
 `--list-files` replaces the summary with one row per catalog file, in `file_id` order: `file_id`, the full path, `created`, and the first 12 hex characters of the SHA-256 (blank when the file has no full hash). The default is an aligned table; `--format csv` writes CSV with a header row. It requires LMDB storage (the default). `created` is the file's birth time when the filesystem records it; otherwise it is the inode change time, and the catalog does not record which.
 
+### Listing duplicate groups (`tools/list_duplicates.py`)
+
+`reporter` prints only counts, so use `list_duplicates.py` to see the actual duplicate groups. It exports the catalog with `db_to_json` and joins each group's member IDs to file paths. With no arguments it uses the defaults (`--db filededup.lmdb`, `--catalog file_catalog.json`, `--output duplicates.txt`):
+
+```bash
+# From the directory containing filededup.lmdb
+python3 tools/list_duplicates.py
+```
+
+Override any path as needed; `--type` (repeatable) filters by detection type and `--limit N` stops after N groups. `db_to_json` is found on `PATH` when installed, otherwise in `build/db_to_json`; pass `--db-to-json <path>` to override. The catalog is opened read-only and is never modified.
+
 ## Metadata Display
 
 ```bash
@@ -322,8 +476,14 @@ python3 tools/display_metadata.py [--storage lmdb|json] [--db filededup.lmdb] [-
 ```
 
 ## Live Progress Monitor
-
 `tools/progress_server.py` provides an auto-refreshing web dashboard for people and a JSON API for other services. It reads progress files written by `filededup --progress-file` or `duplicate_detector --progress-file`. Each tool and server can run as separate processes, and the dashboard remains available after a run finishes. Python 3 is the only requirement—no web framework or additional packages are needed.
+
+Live monitoring requires both of these, in place before the tool run starts:
+
+1. **Start the dashboard yourself.** `tools/progress_server.py` is a separate program; the tools never start it for you.
+2. **Launch the tool with `--progress-file`.** A run started without this flag writes no progress file, so there is nothing to monitor, and the flag cannot be added once a run has started.
+
+Until the tool creates the progress file, the dashboard reports an `idle` status.
 
 ### Start the server and scanner
 
@@ -420,6 +580,9 @@ Scanner `status` can be `idle`, `scanning`, `hashing`, `writing`, `completed`, `
 --host ADDRESS       Bind address (default: 127.0.0.1)
 --port PORT          TCP port (default: 8080)
 --poll-ms N          Browser refresh interval, minimum 200 (default: 1000)
+--exit-on-complete   Exit automatically once a run started after the server reaches
+                     completed, completed_with_errors, or failed (off by default: the
+                     dashboard normally stays up so the final result remains visible)
 --quiet              Suppress per-request access logs
 ```
 
@@ -430,6 +593,8 @@ python3 tools/progress_server.py \
   --progress-file /tmp/filededup-progress.json \
   --port 9090 --poll-ms 2000
 ```
+
+By default the server keeps running after a tool finishes, so the final result stays visible on the dashboard and `/api/status`. Pass `--exit-on-complete` instead to have the server shut itself down once the watched run reaches a terminal status (`completed`, `completed_with_errors`, or `failed`). A stale terminal status left in the progress file by an earlier run does not by itself trigger an exit — the server waits for a run that starts (or changes) after it was launched.
 
 The default `127.0.0.1` binding is accessible only from the local machine. To allow other machines on a trusted network to connect, explicitly bind to all interfaces and use the server's LAN address:
 
