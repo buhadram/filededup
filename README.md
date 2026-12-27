@@ -580,6 +580,9 @@ Scanner `status` can be `idle`, `scanning`, `hashing`, `writing`, `completed`, `
 --host ADDRESS       Bind address (default: 127.0.0.1)
 --port PORT          TCP port (default: 8080)
 --poll-ms N          Browser refresh interval, minimum 200 (default: 1000)
+--exit-on-complete   Exit automatically once a run started after the server reaches
+                     completed, completed_with_errors, or failed (off by default: the
+                     dashboard normally stays up so the final result remains visible)
 --quiet              Suppress per-request access logs
 ```
 
@@ -590,6 +593,8 @@ python3 tools/progress_server.py \
   --progress-file /tmp/filededup-progress.json \
   --port 9090 --poll-ms 2000
 ```
+
+By default the server keeps running after a tool finishes, so the final result stays visible on the dashboard and `/api/status`. Pass `--exit-on-complete` instead to have the server shut itself down once the watched run reaches a terminal status (`completed`, `completed_with_errors`, or `failed`). A stale terminal status left in the progress file by an earlier run does not by itself trigger an exit — the server waits for a run that starts (or changes) after it was launched.
 
 The default `127.0.0.1` binding is accessible only from the local machine. To allow other machines on a trusted network to connect, explicitly bind to all interfaces and use the server's LAN address:
 

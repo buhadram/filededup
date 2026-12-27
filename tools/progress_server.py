@@ -7,7 +7,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sys
+import threading
+import time
 from urllib.parse import urlsplit
+
+
+TERMINAL_STATUSES = frozenset({"completed", "completed_with_errors", "failed"})
+EXIT_POLL_SECONDS = 0.5
 
 
 DEFAULT_IDLE_STATUS = {
@@ -556,6 +562,45 @@ def read_progress_status(progress_path: Path):
     return HTTPStatus.OK, payload
 
 
+def _status_identity(payload):
+    return (payload.get("workflow_id"), payload.get("updated_at"), payload.get("status"))
+
+
+def start_exit_watcher(progress_path: Path, server):
+    """Shut the server down once a post-startup run reaches a terminal status.
+
+    A terminal status already present when the server starts (stale progress
+    file from an earlier run) does not by itself trigger an exit: the watcher
+    waits until it has either seen an active status or observed the progress
+    file change to a different terminal state.
+    """
+
+    def watch():
+        _, initial = read_progress_status(progress_path)
+        initial_identity = _status_identity(initial)
+        seen_active = initial.get("status") not in TERMINAL_STATUSES | {"idle", "error", None}
+        while True:
+            time.sleep(EXIT_POLL_SECONDS)
+            http_status, payload = read_progress_status(progress_path)
+            if http_status != HTTPStatus.OK:
+                continue
+            status = payload.get("status")
+            if status in TERMINAL_STATUSES:
+                if seen_active or _status_identity(payload) != initial_identity:
+                    print(
+                        f"Progress status '{status}' reached; exiting (--exit-on-complete).",
+                        flush=True,
+                    )
+                    server.shutdown()
+                    return
+            elif status not in (None, "idle", "error"):
+                seen_active = True
+
+    thread = threading.Thread(target=watch, name="exit-on-complete-watcher", daemon=True)
+    thread.start()
+    return thread
+
+
 def make_handler(progress_path: Path, poll_ms: int, quiet: bool):
     html_bytes = HTML_TEMPLATE.replace("__POLL_MS__", str(poll_ms)).encode("utf-8")
 
@@ -627,6 +672,16 @@ def parse_args(argv):
         help="Browser polling interval in milliseconds (default: 1000, minimum: 200)",
     )
     parser.add_argument(
+        "--exit-on-complete",
+        action="store_true",
+        help=(
+            "Exit automatically once the progress file reports a terminal status "
+            "(completed, completed_with_errors, or failed) for a run that starts "
+            "after this server; a stale terminal status left by an earlier run "
+            "does not by itself cause an exit"
+        ),
+    )
+    parser.add_argument(
         "--quiet",
         action="store_true",
         help="Suppress per-request access logs",
@@ -639,10 +694,12 @@ def parse_args(argv):
     return args
 
 
-def create_server(progress_file: Path, host: str, port: int, poll_ms: int = 1000, quiet: bool = False):
+def create_server(progress_file: Path, host: str, port: int, poll_ms: int = 1000, quiet: bool = False, exit_on_complete: bool = False):
     handler = make_handler(progress_file, poll_ms, quiet)
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
+    if exit_on_complete:
+        start_exit_watcher(progress_file, server)
     return server
 
 
@@ -650,7 +707,7 @@ def main(argv=None):
     args = parse_args(argv if argv is not None else sys.argv[1:])
     progress_path = Path(args.progress_file)
     try:
-        server = create_server(progress_path, args.host, args.port, args.poll_ms, args.quiet)
+        server = create_server(progress_path, args.host, args.port, args.poll_ms, args.quiet, args.exit_on_complete)
     except OSError as exc:
         print(f"Failed to bind {args.host}:{args.port}: {exc}", file=sys.stderr)
         return 1
