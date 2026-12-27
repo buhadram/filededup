@@ -1,5 +1,7 @@
 ## Summary
 
+> **Status:** Implemented and merged. This is the original PR description, kept as a design record — figures from that time (test counts, benchmark numbers) are historical; the current suite has 102 tests (`ctest --test-dir build`).
+
 - `reporter --list-files` prints one row per file in an LMDB catalog: `file_id`, full path, `created` (UTC ISO 8601 from `ctime_ns`), and the first 12 hex characters of the full SHA-256.
 - The default output is an aligned table. `--format csv` writes RFC 4180 CSV with a header row.
 - The listing replaces the summary. All rows come from one read snapshot, in `file_id` order.

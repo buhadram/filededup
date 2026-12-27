@@ -23,6 +23,8 @@ Create a reproducible, non-root, AMD64 Docker deployment for all current tools:
 - `db_to_json`
 - `benchmark_catalog`
 - `display_metadata.py`
+- `list_duplicates.py` (installed in the image; not invoked by the Compose services)
+- `progress_server.py` (installed in the image; its web dashboard is not used by Compose — services run with networking disabled)
 
 Assumptions:
 
@@ -31,7 +33,7 @@ Assumptions:
 3. The media shares and the active LMDB catalog reside on local NAS storage, not on an SMB/NFS-mounted directory or a cloud-sync-only folder.
 4. The initial production catalog is new. Migrating an existing catalog requires special handling of stored absolute paths as described in §3.3.
 5. Normal scans and reports are read-only with respect to media. Organizer and renamer execution is a separate, explicitly authorized write-enabled workflow.
-6. No web interface, inbound network port, host networking, or privileged container is required.
+6. No web interface is used by the Compose services, and no inbound network port, host networking, or privileged container is required (services run with `network_mode: none`).
 
 ## 2. DS923+ platform constraints
 
@@ -79,7 +81,7 @@ Keep persistent application data outside the disposable Container Manager projec
 | `/volume1/filededup/backups/` | `/backups/` | Read/write | Consistent LMDB snapshots and interchange exports |
 | `/volume1/media/` | `/volume1/media/` | `cli`: read-only; `mutate`: read/write | Example media shared folder |
 
-Use additional explicit bind mounts for additional media shares. Do not mount all of `/volume1` merely to avoid declaring the required shares.
+The shipped Compose file mounts a single media share (`${MEDIA_DIR}`). Additional media shares require editing the Compose file or supplying an override — no additional-share example is provided. Do not mount all of `/volume1` merely to avoid declaring the required shares.
 
 Where possible, place `/state` on a local SSD/NVMe-backed volume for better LMDB latency. HDD-backed Btrfs/ext4 storage remains valid. Never place the active LMDB environment on SMB, NFS, or an eventually synchronized cloud folder.
 
@@ -118,35 +120,35 @@ The Docker **build context** remains the repository root so the Dockerfile can r
 - [x] Create **`deployment/Dockerfile`** with separate build and runtime stages.
 - [x] Install the C++20 compiler, CMake, pkg-config, `liblmdb-dev`, `libssl-dev`, and CA certificates only in the build stage.
 - [x] Run the normal host test suite in CI and configure the production image with `BUILD_TESTING=OFF`.
-- [x] Install through CMake into `/usr/local` so binaries, default configuration, schemas, and `display_metadata.py` follow the existing installation contract.
-- [x] Include LMDB/OpenSSL runtime libraries, `lmdb-utils`, ExifTool, FFmpeg/ffprobe, Python 3, `python3-lmdb`, Pillow, tabulate, timezone data, `flock`, and CA certificates in the runtime stage.
+- [x] Install through CMake into `/usr/local` so binaries, default configuration, schemas, and the installed Python helpers (`display_metadata.py`, `list_duplicates.py`, `progress_server.py`) follow the existing installation contract.
+- [x] Include LMDB/OpenSSL runtime libraries, `lmdb-utils`, ExifTool, FFmpeg/ffprobe, Python 3 with `python3-lmdb`, `python3-pil` (Pillow), `python3-tabulate`, `util-linux` (provides `flock`), timezone data, and CA certificates in the runtime stage.
 - [x] Remove compilers, package caches, test-only dependencies, and source from the final image. Default to a numeric non-root user even when run outside Compose.
 - [x] Review health-check needs; no `HEALTHCHECK` is installed because the deployment is CLI-only.
 
-Implemented artifact: [deployment/Dockerfile](../deployment/Dockerfile). The base image is pinned to a reviewed AMD64 Debian bookworm-slim manifest. An isolated `/tmp/filededup-build` tree prevents host CMake caches from leaking into builds, including on legacy builders that do not honor Dockerfile-specific ignore files. The runtime installs the shared-lock entrypoint and native backup utility.
+Implemented artifact: [deployment/Dockerfile](../deployment/Dockerfile). The base image is pinned to a reviewed AMD64 Debian bookworm-slim manifest. Overridable `DEBIAN_BASE`/`BUILD_JOBS` build args, a `--strip` install step, build-time `--help` self-checks, `WORKDIR /work`, `USER 65532:65532`, and a default `CMD ["filededup", "--help"]` are part of the implemented image. An isolated `/tmp/filededup-build` tree prevents host CMake caches from leaking into builds, including on legacy builders that do not honor Dockerfile-specific ignore files. The runtime installs the shared-lock entrypoint and native backup utility.
 
 ### 4.2 Create `deployment/compose.synology.yaml`
 
 - [x] Create **`deployment/compose.synology.yaml`** for Container Manager Projects and `docker compose` CLI execution.
 - [x] Define `cli` with read-only media and `mutate` with read/write media behind the `mutation` profile.
-- [x] Use the immutable `filededup:${FILEDEDUP_VERSION}` image, numeric `PUID`/`PGID`, explicit host-path variables, and no published ports.
-- [x] Set a read-only root filesystem, disabled container networking, dropped capabilities, `no-new-privileges`, writable `/tmp` tmpfs, resource/process limits, log rotation, and `restart: "no"`.
+- [x] Use the `filededup:${FILEDEDUP_VERSION}` image, numeric `PUID`/`PGID`, explicit host-path variables, and no published ports. Version pinning is by documented convention (guide and `.env`): Compose requires `FILEDEDUP_VERSION` to be set but does not validate it, so an unversioned tag must be avoided by the operator.
+- [x] Set a read-only root filesystem, disabled container networking, dropped capabilities, `no-new-privileges`, writable `/tmp` tmpfs (256 MiB), resource/process limits (CPU/memory defaults overridable via `CPUS`/`MEM_LIMIT`, `pids_limit: 256`), log rotation (10 MiB × 3), `working_dir: /work`, `init: true`, and `restart: "no"`. A Compose `build:` block (context = repo root) also enables Container Manager's Action → Build.
 - [x] Validate the rendered configuration with `docker compose config --quiet` and run the Compose CLI workflow against the local image.
 
 Implemented artifact: [deployment/compose.synology.yaml](../deployment/compose.synology.yaml).
 
 ### 4.3 Supporting files
 
-- [x] **`deployment/Dockerfile.dockerignore`** — exclude `.git`, build trees, LMDB catalogs, backups, reports, media fixtures, logs, editor files, `deployment/.env`, and other local data from the build context without adding a root `.dockerignore`.
-- [x] **`deployment/synology.env.example`** — document `FILEDEDUP_VERSION`, `PUID`, `PGID`, `TZ`, `APP_DIR`, `MEDIA_DIR`, `CPUS`, and `MEM_LIMIT` without embedding user-specific values in Compose.
+- [x] **`deployment/Dockerfile.dockerignore`** — exclude `.git`/`.github`, build trees, `plan/`, `reports/`, `**/*.lmdb`, `**/*.mdb`, `**/*.log`, Python caches, `deployment/.env`, and image archives/checksums from the build context without adding a root `.dockerignore`. (There are no `backups/`, `logs/`, or media-fixture patterns.)
+- [x] **`deployment/synology.env.example`** — document `FILEDEDUP_VERSION`, `PUID`, `PGID`, `TZ`, `APP_DIR`, `MEDIA_DIR`, `CPUS`, and `MEM_LIMIT`. Compose supplies host-path/resource defaults for `APP_DIR`/`MEDIA_DIR`/`TZ`/`CPUS`/`MEM_LIMIT`; `FILEDEDUP_VERSION`, `PUID`, and `PGID` are required-variable enforced.
 - [x] **`deployment/.gitignore`** — ignore the local `.env`, generated image archives, checksums, and other machine-specific deployment artifacts.
 - [x] **`deployment/Synology_DS923Plus_Docker.md`** — provide end-user installation and operating documentation.
-- [x] **`deployment/filededup-entrypoint.sh`** — hold a shared LMDB lock across each container command.
-- [x] **`deployment/backup_catalog.sh`** — create a timestamped native LMDB snapshot with `mdb_copy -c`, initialize the snapshot lock file, run `catalog check`, and optionally create a `db_to_json` interchange export.
-- [x] **`deployment/container_smoke.sh`** — verify dependencies, final-image contents, workflow parity, backup/restore, read-only media enforcement, and locking.
-- [x] **CI container job** — validate Compose, build the final image, inspect its architecture, run CLI/dependency smoke tests, and verify that no compiler or source tree is shipped.
+- [x] **`deployment/filededup-entrypoint.sh`** — default empty arguments to `filededup --help`; when a writable `/state` mount is present, hold the shared LMDB lock (fd 9) across `exec` so it is held until the tool exits.
+- [x] **`deployment/backup_catalog.sh`** (installed in the image as `filededup-backup-catalog`) — create a timestamped snapshot with `mdb_copy -c` into a staging directory (`umask 027`, mode `0750`), initialize the snapshot lock file, run `catalog check`, optionally export `file_catalog.json` with `--export-json`, write `SHA256SUMS`, and atomically publish the timestamped directory (never overwriting an existing backup). Flags: `--db`, `--backup-root`, `--export-json`. Verify with `sha256sum -c SHA256SUMS` inside the backup directory (see guide).
+- [x] **`deployment/container_smoke.sh`** — verify dependencies and final-image contents (architecture, non-root user, no source/compiler/CMake), `--help` for all installed tools, the container workflow, backup creation with `SHA256SUMS` and JSON counts, read-only media enforcement (a write attempt must fail), and cross-container locking. It does **not** compare against a native run or restore into a new catalog.
+- [x] **CI container job** — validate Compose, `sh -n` syntax-check all three shell scripts, build the final image, inspect its architecture, run CLI/dependency smoke tests, and verify that no compiler or source tree is shipped.
 
-Pin base images and application image versions. Avoid an unversioned `latest` deployment.
+Pin base images and application image versions by documented convention (guide/`.env`); Compose does not enforce digests or reject an unversioned `latest` tag.
 
 ### 4.4 Runtime dependency checks
 
@@ -160,6 +162,9 @@ duplicate_evaluator --help
 file_organizer --help
 file_renamer --help
 reporter --help
+json_to_db --help
+db_to_json --help
+benchmark_catalog --help
 display_metadata.py --help
 exiftool -ver
 ffmpeg -version
@@ -168,7 +173,7 @@ mdb_stat -V
 python3 -c "import lmdb; from PIL import Image; import tabulate"
 ```
 
-Also verify that the compiled tools have catalog support and that `ldd` reports no missing shared libraries.
+Also verify that the compiled tools have catalog support and that `ldd` reports no missing shared libraries. The implemented smoke script additionally checks the `linux/amd64` architecture and `65532:65532` user, the absence of `/src`, compilers, and CMake in the final image, a failed write attempt on the read-only media mount, and cross-container lock timing (a second container's start must wait for the first to finish).
 
 ## 5. Installation plan
 
@@ -195,7 +200,7 @@ Create and validate repository packaging:
 - [x] Build the local validation image with `docker build --platform linux/amd64 --build-arg BUILD_JOBS=2 -f deployment/Dockerfile -t filededup:local-test .`.
 - [x] Inspect the final image and run all dependency, workflow, backup, read-only, and locking checks from §4.4 before transferring it to the NAS.
 
-Preferred workstation flow:
+Preferred workstation flow (the local `filededup:local-test` build and smoke tests above already pass; only the release-tagged export/import remains):
 
 - [ ] Check out the exact release/commit and build a `linux/amd64` image tagged with that version.
 - [ ] Run all host tests and the container smoke tests before export.
@@ -210,7 +215,7 @@ NAS build alternative:
 - [ ] Use **Action → Build** and inspect the build log. Do not use **Delete** as a routine update mechanism.
 - [ ] Confirm that the build does not write a catalog into the image or source tree.
 
-**Exit criteria:** An immutable, tested AMD64 image is visible in Container Manager; all tools and media dependencies pass smoke tests.
+**Exit criteria:** A version-pinned (by documented convention), tested AMD64 image is visible in Container Manager; all tools and media dependencies pass smoke tests.
 
 ### D2 — Configure and bootstrap
 
@@ -229,7 +234,7 @@ NAS build alternative:
 - [ ] Create a small NAS fixture share containing harmless copies: unique files, exact duplicates, similar images, short audio/video samples, zero-byte files, Unicode names, spaces, and a path longer than 511 bytes.
 - [ ] Run scan → metadata → detect → evaluate → report using `cli` and read-only media.
 - [ ] Compare output with the equivalent native/Linux run on the same fixtures.
-- [ ] Verify incremental rescanning and interrupted metadata extraction/resume.
+- [ ] Verify incremental rescanning and interrupted metadata extraction/resume. *(Local container smoke already covers organizer/renamer dry-run behavior, read-only media enforcement, and cross-container locking; the NAS-fixture resume/interruption checks remain.)*
 - [ ] Stop a container during a write workload, restart it, and run `catalog check` plus the documented recovery behavior.
 - [ ] Run organizer and renamer with `--dry-run`; inspect all proposed operations.
 - [ ] Only after a backup, test actual organizer/renamer operations on the disposable fixture through `mutate`.
@@ -250,7 +255,7 @@ NAS build alternative:
 
 ## 6. Planned command runbook
 
-These commands define the intended Compose interface. They become executable after the packaging in §4 is implemented.
+These commands are implemented (§4 packaging is complete and locally smoke-tested); only the NAS-side `.env` and host-directory setup in §5 remains before they can run on the device.
 
 Set the project directory and Compose arguments consistently:
 
@@ -297,6 +302,11 @@ docker compose --env-file deployment/.env -f deployment/compose.synology.yaml ru
 
 docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
   display_metadata.py --db /state/filededup.lmdb --limit 50
+
+# 6. (Optional) List duplicate groups with member paths.
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
+  list_duplicates.py --db /state/filededup.lmdb \
+  --catalog /reports/file_catalog.json --output /reports/duplicates.txt
 ```
 
 Do not add `--store-raw-metadata` to routine runs unless raw provenance is required and its storage cost has been measured.
@@ -322,14 +332,26 @@ docker compose --env-file deployment/.env -f deployment/compose.synology.yaml \
   --profile mutation run --rm mutate \
   file_organizer --db /state/filededup.lmdb \
   --review-root /volume1/media/File_Review
+
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml \
+  --profile mutation run --rm mutate \
+  file_renamer --db /state/filededup.lmdb \
+  --suggestions /reports/rename_suggestions.json
 ```
 
 Omitting `--dry-run` can change media files. Never expose the `mutate` service to routine scan/report schedules.
 
 ### 6.4 Backup, export, and restore validation
 
-- Use `deployment/backup_catalog.sh` for native `mdb_copy -c` snapshots; do not copy an active `data.mdb` with File Station or a normal file-copy job.
-- Run `db_to_json --db /state/filededup.lmdb --output /backups/file_catalog.json` for portable interchange, not as a substitute for all native backup procedures.
+- Use the installed `filededup-backup-catalog` utility (source: `deployment/backup_catalog.sh`) for native `mdb_copy -c` snapshots; do not copy an active `data.mdb` with File Station or a normal file-copy job. Inside a container it is run like:
+
+  ```bash
+  docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
+    filededup-backup-catalog --db /state/filededup.lmdb --backup-root /backups --export-json
+  ```
+
+  This atomically publishes a UTC-timestamped directory (`/backups/filededup-<timestamp>/`) containing the snapshot, an optional `file_catalog.json` interchange export, and `SHA256SUMS`; it never overwrites an existing backup. Verify with `catalog check` on the snapshot and `sha256sum -c SHA256SUMS` inside its directory.
+- Run `db_to_json --db /state/filededup.lmdb --output /backups/file_catalog.json` only for a direct portable interchange export, not as a substitute for the native backup procedure above.
 - Run `filededup catalog check` against every restored snapshot before it becomes active.
 - Restore into a new directory first. Never overwrite the only active catalog during a restore test.
 - Back up media independently; a catalog backup does not restore moved, renamed, or lost media.
@@ -341,16 +363,16 @@ Omitting `--dry-run` can change media files. Never expose the `mutate` service t
 Create separate scheduled tasks for scan/metadata, detection/evaluation, and backup:
 
 - Run tasks under the dedicated account and use the same Compose project and `deployment/.env` file as manual runs.
-- Schedule them sequentially with sufficient separation. The implemented image entrypoint also holds `/state/.filededup-operation.lock` across each command, so an overlapping container waits for the active job to exit.
+- Schedule them sequentially with sufficient separation. When a writable `/state` mount is present, the implemented image entrypoint also holds `/state/.filededup-operation.lock` across each command, so an overlapping container waits for the active job to exit.
 - Do not schedule organizer or renamer mutations automatically during initial deployment.
-- Capture stdout/stderr in `/logs`; retain Docker JSON logs with size/file rotation.
+- Capture stdout/stderr by redirecting task output (or passing tool `--log-file`) into `/logs`; Compose mounts `/logs` but does not itself redirect output there. Docker's own json-file logs are separate and rotated per §4.2.
 - Alert on nonzero exit status, `catalog check` failure, extraction errors, low free space, and container OOM kills.
 
 ### 7.2 Backup and restore
 
 - Take a consistent native catalog snapshot before each mutation batch and before upgrades.
-- Keep timestamped snapshots with a documented retention policy and free-space guard.
-- Include catalog snapshots and configuration in Hyper Backup only after the native snapshot has been created; do not treat a live filesystem copy as a consistent LMDB backup.
+- Keep timestamped snapshots under a documented retention policy with a free-space guard. *(Not yet implemented: `backup_catalog.sh` has no retention/free-space logic — TODO; prune old timestamped directories manually/scripted until it lands.)*
+- Include catalog snapshots and configuration in Hyper Backup only after the native snapshot has been created; do not treat a live filesystem copy as a consistent LMDB backup. *(Hyper Backup procedure not yet documented in the guide — TODO.)*
 - Perform a restore drill that verifies catalog integrity, representative file lookups, and a read-only report.
 
 ### 7.3 Upgrade and rollback
@@ -367,10 +389,10 @@ Do not use Container Manager **Clean** or **Delete** as an upgrade shortcut. Syn
 ## 8. Performance and capacity validation
 
 - [ ] Start with one worker and conservative memory/CPU limits; observe Container Manager statistics and DSM Resource Monitor.
-- [ ] Measure a representative NAS fixture and publish `reports/synology_ds923plus_benchmark_report.md` without overwriting the existing desktop M4 report.
+- [ ] Measure a representative NAS fixture and publish the DS923+ benchmark report (the guide's capped command writes `/reports/synology_ds923plus_benchmark_report.md`, i.e. `/volume1/filededup/reports/` on the NAS; copy it into the repo's `reports/` directory if it is to be published there) without overwriting the existing desktop M4 report.
 - [ ] Record DSM, Container Manager, image digest, RAM, volume type/filesystem, HDD/SSD/NVMe placement, RAID/SHR layout, and concurrent NAS workload.
 - [ ] Measure cold/warm scans, metadata throughput, detector runtime, peak RSS, catalog disk size, and repeated-run heap behavior.
-- [ ] Cap the JSON benchmark to avoid DOM-driven OOM. A full 1M-row benchmark is optional and must have explicit disk/time/memory headroom.
+- [x] Cap the JSON benchmark to avoid DOM-driven OOM. *(Implemented: the guide specifies a capped command — `--json-max-rows 10000`, `--detector-max-rows 10000`, 10k/100k sizes — and CI smoke runs use caps as well.)* A full 1M-row benchmark is optional and must have explicit disk/time/memory headroom.
 - [ ] Compare HDD-only media with SSD/NVMe-backed catalog placement before recommending a storage layout.
 - [ ] Increase threads or memory limits only when measurements show that DSM remains responsive and no OOM or excessive swapping occurs.
 
@@ -378,18 +400,23 @@ Do not use Container Manager **Clean** or **Delete** as an upgrade shortcut. Syn
 
 The Docker deployment is complete when:
 
-- [ ] A pinned `linux/amd64` image builds reproducibly and contains every installed tool and required runtime dependency.
-- [ ] No container runs as root, in privileged mode, on the host network, or with published ports.
-- [ ] `cli` cannot modify media; `mutate` is profile-gated and documented as a separate safety decision.
-- [ ] Catalog, configuration, reports, logs, and backups persist outside the disposable project and image.
+Repository-verified (local build, Compose rendering, and container smoke tests — see §4/§5 D1):
+
+- [x] A version-pinned `linux/amd64` image builds reproducibly and contains every installed tool and required runtime dependency.
+- [x] No container runs as root, in privileged mode, on the host network, or with published ports.
+- [x] `cli` cannot modify media; `mutate` is profile-gated and documented as a separate safety decision.
+- [x] Catalog, configuration, reports, logs, and backups persist outside the disposable project and image.
+- [x] All deployment-specific source files, local environment configuration, helper scripts, and documentation are contained under `deployment/`; the core repository root has no Dockerfile, Compose file, `.dockerignore`, or deployment `.env`.
+
+Still to demonstrate on the NAS:
+
 - [ ] Media paths remain stable across native/container runs and container recreation.
 - [ ] The fixture pipeline matches native semantic output, including long paths, duplicate hashes, and media similarity.
 - [ ] Incremental resume, interruption recovery, catalog integrity, and JSON/LMDB interchange pass in the container.
 - [ ] Backup and restore are demonstrated on the NAS, including a successful `catalog check` on the restored copy.
 - [ ] Scheduled jobs cannot overlap and never perform unsupervised organizer/renamer mutations by default.
 - [ ] DS923+ resource measurements are published and schedules/limits are tuned to those results.
-- [ ] Installation, daily operation, backup, restore, upgrade, rollback, and troubleshooting documentation is available in `deployment/Synology_DS923Plus_Docker.md`.
-- [ ] All deployment-specific source files, local environment configuration, helper scripts, and documentation are contained under `deployment/`; the core repository root has no Dockerfile, Compose file, `.dockerignore`, or deployment `.env`.
+- [x] Installation, daily operation, backup, restore, upgrade, rollback, and troubleshooting documentation is available in `deployment/Synology_DS923Plus_Docker.md`. (Minor sync TODO: the guide's file-layout listing omits `deployment/.gitignore` and its storage table omits the `/volume1/docker/filededup/deployment/` host row from §3.2.)
 
 ## 10. Official references
 
