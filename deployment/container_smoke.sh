@@ -55,7 +55,7 @@ docker run --rm --entrypoint sh "$image" -c '
 for tool in \
   filededup metadata_extractor duplicate_detector duplicate_evaluator \
   file_organizer file_renamer reporter json_to_db db_to_json \
-  benchmark_catalog display_metadata.py; do
+  benchmark_catalog display_metadata.py list_duplicates.py progress_server.py; do
   docker run --rm "$image" "$tool" --help >/dev/null
 done
 
