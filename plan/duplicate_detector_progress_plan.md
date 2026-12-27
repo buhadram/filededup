@@ -171,6 +171,8 @@ The work is split into five phases. Each phase ends in a working, testable state
 **Decision recorded:** Phase 4 is deliberately **not implemented**. The user chose lifecycle monitoring plus live error reporting (Phase 5) without per-stage counters. Revisit this phase only if users need the current stage name, per-stage `done/total` counts, a moving stage progress bar, or more frequent proof that detection is advancing.
 
 **Future scope (unchanged):** Add a separate `progress` callback to `DetectorConfig`, the `StageProgress` helper with the RAII guard, and instrument every parallel stage in both engine forms. The existing `error_progress` callback implemented for Phase 5 is intentionally narrower and does **not** provide stage counters or constitute Phase 4.
+**Implemented:** both storage modes accept `--progress-file` and report loading/detection/final or failed states, with final groups and errors. New CLI tests cover both modes; a live LMDB run was also sampled through the web service. The engine was not changed.
+
 
 **What:** Add the `progress` callback to `DetectorConfig`, the `StageProgress` helper with the RAII guard, and instrument every parallel stage in both engine forms.
 
