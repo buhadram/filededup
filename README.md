@@ -349,7 +349,6 @@ python3 tools/display_metadata.py [--storage lmdb|json] [--db filededup.lmdb] [-
 ```
 
 ## Live Progress Monitor
-
 `tools/progress_server.py` provides an auto-refreshing web dashboard for people and a JSON API for other services. It reads progress files written by `filededup --progress-file` or `duplicate_detector --progress-file`. Each tool and server can run as separate processes, and the dashboard remains available after a run finishes. Python 3 is the only requirement—no web framework or additional packages are needed.
 
 Live monitoring requires both of these, in place before the tool run starts:
