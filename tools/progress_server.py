@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serve a live HTML dashboard and JSON API for filededup scan progress."""
+"""Serve a live HTML dashboard and JSON API for filededup tool progress."""
 
 import argparse
 from http import HTTPStatus
@@ -31,7 +31,7 @@ HTML_TEMPLATE = """<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>filededup Scan Progress</title>
+  <title>filededup Progress</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -179,7 +179,38 @@ HTML_TEMPLATE = """<!doctype html>
       font-weight: 700;
       line-height: 1.1;
       font-variant-numeric: tabular-nums;
+      margin: 0 0 16px 0;
+    }
+
+    .total-count {
+      font-size: 1.25rem;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    .progress-track {
+      height: 8px;
+      border-radius: 999px;
+      background: var(--mono-bg);
+      border: 1px solid var(--border);
+      overflow: hidden;
       margin: 0 0 24px 0;
+      display: none;
+    }
+
+    .progress-track.show {
+      display: block;
+    }
+
+    .progress-bar {
+      height: 100%;
+      width: 0;
+      background: var(--accent);
+      transition: width 0.2s ease;
+    }
+
+    .meta-section[hidden] {
+      display: none;
     }
 
     .dir-box {
@@ -273,23 +304,32 @@ HTML_TEMPLATE = """<!doctype html>
   <main>
     <div class="card">
       <header>
-        <h1>filededup Scan Progress</h1>
+        <h1 id="page-title">filededup Progress</h1>
         <span id="status-badge" class="badge">
           <span class="dot"></span>
           <span id="status-text">idle</span>
         </span>
       </header>
 
-      <div class="metric-label">Files Scanned</div>
-      <div id="files-scanned" class="files-count">0</div>
+      <div id="counter-label" class="metric-label">Files Scanned</div>
+      <div class="files-count"><span id="files-scanned">0</span><span id="total-count" class="total-count"></span></div>
+      <div id="progress-track" class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
 
-      <div class="metric-label">Current Subdirectory</div>
+      <div id="current-label" class="metric-label">Current Subdirectory</div>
       <div id="current-directory" class="dir-box">—</div>
 
       <div class="meta-grid">
         <div>
+          <div class="metric-label">Tool</div>
+          <div id="tool-name" class="meta-value">File Scanner</div>
+        </div>
+        <div id="root-section" class="meta-section">
           <div class="metric-label">Root</div>
           <div id="current-root" class="meta-value mono">—</div>
+        </div>
+        <div id="groups-section" class="meta-section" hidden>
+          <div class="metric-label">Duplicate Groups</div>
+          <div id="groups-found" class="meta-value">0</div>
         </div>
         <div>
           <div class="metric-label">Errors</div>
@@ -328,9 +368,19 @@ HTML_TEMPLATE = """<!doctype html>
 
     const statusBadge = document.getElementById("status-badge");
     const statusText = document.getElementById("status-text");
+    const pageTitleEl = document.getElementById("page-title");
+    const counterLabelEl = document.getElementById("counter-label");
     const filesScannedEl = document.getElementById("files-scanned");
+    const totalCountEl = document.getElementById("total-count");
+    const progressTrackEl = document.getElementById("progress-track");
+    const progressBarEl = document.getElementById("progress-bar");
+    const currentLabelEl = document.getElementById("current-label");
     const currentDirEl = document.getElementById("current-directory");
+    const toolNameEl = document.getElementById("tool-name");
+    const rootSectionEl = document.getElementById("root-section");
     const currentRootEl = document.getElementById("current-root");
+    const groupsSectionEl = document.getElementById("groups-section");
+    const groupsFoundEl = document.getElementById("groups-found");
     const errorCountEl = document.getElementById("error-count");
     const elapsedEl = document.getElementById("elapsed");
     const updatedAtEl = document.getElementById("updated-at");
@@ -342,11 +392,23 @@ HTML_TEMPLATE = """<!doctype html>
     const numFmt = new Intl.NumberFormat();
 
     function statusClass(status) {
-      if (status === "scanning" || status === "hashing" || status === "writing") return "active";
       if (status === "completed") return "ok";
       if (status === "completed_with_errors") return "warn";
       if (status === "failed" || status === "error") return "err";
-      return "";
+      if (status === "idle") return "";
+      return "active";
+    }
+
+    function toolLabel(tool) {
+      if (tool === "file_scanner") return "File Scanner";
+      if (tool === "duplicate_detector") return "Duplicate Detector";
+      return tool || "Tool";
+    }
+
+    function finiteNumber(value) {
+      if (value === null || value === undefined || value === "") return null;
+      const number = Number(value);
+      return Number.isFinite(number) ? number : null;
     }
 
     function formatElapsed(sec) {
@@ -376,12 +438,28 @@ HTML_TEMPLATE = """<!doctype html>
       statusBadge.className = "badge " + statusClass(status);
       statusText.textContent = status;
 
-      const count = Number(data.files_scanned);
-      filesScannedEl.textContent = Number.isFinite(count) ? numFmt.format(count) : "0";
-      currentDirEl.textContent = data.current_directory || "—";
-      currentRootEl.textContent = data.current_root || "—";
+      const count = finiteNumber(data.items_done) ?? finiteNumber(data.files_scanned) ?? 0;
+      const total = finiteNumber(data.items_total);
+      counterLabelEl.textContent = data.counter_label || "Files Scanned";
+      filesScannedEl.textContent = numFmt.format(count);
+      totalCountEl.textContent = total !== null && total > 0 ? " / " + numFmt.format(total) : "";
+      const showProgress = total !== null && total > 0;
+      progressTrackEl.classList.toggle("show", showProgress);
+      progressBarEl.style.width = showProgress ? Math.min(100, Math.max(0, count * 100 / total)) + "%" : "0";
 
-      const errs = Number(data.errors);
+      currentLabelEl.textContent = data.current_label || "Current Subdirectory";
+      currentDirEl.textContent = data.current_item || data.current_directory || "—";
+      const label = toolLabel(data.tool);
+      toolNameEl.textContent = label;
+      pageTitleEl.textContent = "filededup " + label + " Progress";
+      currentRootEl.textContent = data.current_root || "—";
+      rootSectionEl.hidden = !data.current_root;
+
+      const groups = finiteNumber(data.groups_found);
+      groupsSectionEl.hidden = groups === null;
+      groupsFoundEl.textContent = groups === null ? "0" : numFmt.format(groups);
+
+      const errs = finiteNumber(data.errors) ?? 0;
       errorCountEl.textContent = Number.isFinite(errs) ? numFmt.format(errs) : "0";
       elapsedEl.textContent = formatElapsed(data.elapsed_seconds);
       updatedAtEl.textContent = data.updated_at || "—";
@@ -524,12 +602,12 @@ def make_handler(progress_path: Path, poll_ms: int, quiet: bool):
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(
-        description="Serve a monitoring website and JSON API for filededup scan progress."
+        description="Serve a monitoring website and JSON API for filededup tool progress."
     )
     parser.add_argument(
         "--progress-file",
         default="scan_progress.json",
-        help="Path to the JSON progress file written by 'filededup --progress-file' (default: scan_progress.json)",
+        help="Path to a JSON progress file written by 'filededup' or 'duplicate_detector' (default: scan_progress.json)",
     )
     parser.add_argument(
         "--host",

@@ -1,6 +1,6 @@
 # Plan: Live Progress Reporting for `duplicate_detector`
 
-**Status:** Planned (not implemented yet).
+**Status:** Phases 1–3 implemented and verified; Phases 4–5 remain planned.
 **Date:** 2026-12-27.
 
 ## Goal
@@ -144,6 +144,8 @@ The work is split into five phases. Each phase ends in a working, testable state
 
 **Gate:** scanner progress tests pass, and the scanner's progress file is unchanged in shape apart from added keys.
 
+**Implemented:** `core/progress_writer.{hpp,cpp}` now owns retained state, throttling, timestamps, atomic writes, and warning-once behavior. The scanner wrapper writes both legacy and generic fields. Scanner regression tests and `ProgressWriterMergesStateAndThrottlesUpdates` pass.
+
 ### Phase 2 — Web service updates — LOW RISK
 
 **What:** Teach the dashboard to read the generic fields with fallback to the scanner's legacy keys, and add the tool name and per-stage progress display.
@@ -157,9 +159,11 @@ The work is split into five phases. Each phase ends in a working, testable state
 
 **Gate:** dashboard renders correctly for scanner, detector, idle, and error progress files.
 
+**Implemented:** the dashboard displays the tool, dynamic counter/current-item labels, optional totals and progress bar, and detector `groups_found`, with legacy scanner fallbacks. Live detector API/dashboard checks and JavaScript syntax validation pass.
+
 ### Phase 3 — Detector CLI wiring without engine changes — LOW RISK
 
-**What:** Add `--progress-file` to `duplicate_detector`, create the writer, and report `loading`, then a single `detecting` state with an unknown total, then `saving`, then the final status with `groups_found` and `errors`.
+**What:** Add `--progress-file` to `duplicate_detector`, create the writer, and report `loading`, then a single `detecting` state with an unknown total, then `saving`, then the final status with `groups_found` and `errors`. In the low-risk CLI-only implementation, `saving` is visible in JSON mode; LMDB saving happens inside the uninstrumented engine and therefore remains part of `detecting`.
 
 **Why low risk:**
 - The engine is not touched. Only the CLI writes progress, around the existing `run(...)` call.
@@ -169,6 +173,8 @@ The work is split into five phases. Each phase ends in a working, testable state
 **What could still go wrong:** `detecting` shows no counter, which is a worse experience than the scanner's. That is accepted for this phase and fixed in Phase 4.
 
 **Gate:** both LMDB and JSON runs produce a progress file with the correct final status, `groups_found`, and `errors`.
+
+**Implemented:** both storage modes accept `--progress-file` and report loading/detection/final or failed states, with final groups and errors. New CLI tests cover both modes; a live LMDB run was also sampled through the web service. The engine was not changed.
 
 ### Phase 4 — Engine stage instrumentation — HIGH RISK
 

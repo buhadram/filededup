@@ -280,6 +280,7 @@ See [reports/m4_benchmark_report.md](reports/m4_benchmark_report.md) for measure
 - `--inventory, --input` — input inventory for `--storage json` (default: `file_inventory.json`)
 - `--metadata` — metadata manifest for `--storage json` (default: `file_metadata.json`)
 - `--output` — output groups path for `--storage json` (default: `duplicate_groups.json`)
+- `--progress-file <path>` — atomically write live detection status and final results JSON for monitoring
 - `--threads N`, `--exact-only`, `--no-exact`, `--no-images`, `--no-videos`, `--no-audio`
 - Run `./build/duplicate_detector --help` for perceptual/audio threshold flags.
 
@@ -320,9 +321,9 @@ In LMDB mode, `file_organizer` reconciles pending durable `intent` operations on
 python3 tools/display_metadata.py [--storage lmdb|json] [--db filededup.lmdb] [--input file_metadata.json] [--offset N] [--limit N] [--path PATH] [--sha256 HEX]
 ```
 
-## Scan Progress Monitor
+## Live Progress Monitor
 
-`tools/progress_server.py` provides an auto-refreshing web dashboard for people and a JSON API for other services. It reads the progress file written by `filededup --progress-file`; the scanner and server can run as separate processes, and the dashboard remains available after a scan finishes. Python 3 is the only requirement—no web framework or additional packages are needed.
+`tools/progress_server.py` provides an auto-refreshing web dashboard for people and a JSON API for other services. It reads progress files written by `filededup --progress-file` or `duplicate_detector --progress-file`. Each tool and server can run as separate processes, and the dashboard remains available after a run finishes. Python 3 is the only requirement—no web framework or additional packages are needed.
 
 ### Start the server and scanner
 
@@ -342,6 +343,27 @@ python3 tools/progress_server.py \
 
 For the default LMDB storage mode, omit `--storage json --output file_inventory.json` and use an existing initialized catalog as described above. After installation, the server can also be started directly as `progress_server.py`.
 
+### Monitor duplicate detection
+
+Use a separate progress file and server port to monitor `duplicate_detector` alongside the scanner:
+
+```bash
+# Terminal 1: scanner monitor at http://127.0.0.1:8080/
+python3 tools/progress_server.py \
+  --progress-file /tmp/filededup-progress.json --port 8080
+
+# Terminal 2: detector monitor at http://127.0.0.1:8081/
+python3 tools/progress_server.py \
+  --progress-file /tmp/detector-progress.json --port 8081
+
+# Terminal 3: run duplicate detection with progress reporting
+./build/duplicate_detector \
+  --db filededup.lmdb \
+  --progress-file /tmp/detector-progress.json
+```
+
+Each server watches one progress file. The detector dashboard shows `loading`, `detecting`, and the final result, including duplicate groups and errors. JSON storage mode also reports `saving` while writing `duplicate_groups.json`; in LMDB mode the engine saves results internally before the final update. The current low-risk implementation does not instrument individual detector stages, so it does not show per-file or per-stage completion counts.
+
 ### Access the monitor
 
 On the machine running the server:
@@ -360,7 +382,7 @@ On the machine running the server:
   # {"ok": true}
   ```
 
-Press `Ctrl-C` in the server terminal to stop the monitor; this does not stop the scanner.
+Press `Ctrl-C` in the server terminal to stop the monitor; this does not stop the scanner or detector.
 
 ### API response
 
@@ -375,6 +397,11 @@ Press `Ctrl-C` in the server terminal to stop the monitor; this does not stop th
   "files_scanned": 1234,
   "current_directory": "/path/to/scan/photos/2026",
   "current_root": "/path/to/scan",
+  "counter_label": "Files Scanned",
+  "items_done": 1234,
+  "items_total": null,
+  "current_label": "Current Subdirectory",
+  "current_item": "/path/to/scan/photos/2026",
   "errors": 0,
   "started_at": "2026-12-27T02:28:29Z",
   "updated_at": "2026-12-27T02:30:15Z",
@@ -382,7 +409,9 @@ Press `Ctrl-C` in the server terminal to stop the monitor; this does not stop th
 }
 ```
 
-`status` can be `idle`, `scanning`, `hashing`, `writing`, `completed`, `completed_with_errors`, or `failed`. Before the first progress file is created, the endpoint returns HTTP `200` with `status: "idle"`. An unreadable or invalid progress file returns HTTP `503`. Progress writes are throttled during traversal, so clients should poll rather than expect one update per scanned file. Responses include `Cache-Control: no-store`.
+`tool` is `file_scanner` or `duplicate_detector`. The generic fields `counter_label`, `items_done`, `items_total`, `current_label`, and `current_item` describe the dashboard counter and current activity. `items_total` is `null` when the total is unknown. Detector progress additionally includes `groups_found` at completion. The scanner retains `files_scanned`, `current_directory`, and `current_root` for compatibility.
+
+Scanner `status` can be `idle`, `scanning`, `hashing`, `writing`, `completed`, `completed_with_errors`, or `failed`. Detector status can be `loading`, `detecting`, `saving`, `completed`, `completed_with_errors`, or `failed`. Before the first progress file is created, the endpoint returns HTTP `200` with `status: "idle"`. An unreadable or invalid progress file returns HTTP `503`. Progress writes are throttled, so clients should poll rather than expect one update per processed file. Responses include `Cache-Control: no-store`.
 
 ### Server options and remote access
 
@@ -418,7 +447,8 @@ The built-in server has **no authentication or TLS**, and the dashboard/API expo
 
 - The progress file shows the error count as recorded so far; hash failures are added after the hashing phase, so the `errors` value during `writing` can briefly lag the final count. The final progress file is always accurate.
 - When scanning the current working directory, `current_directory` may display `.` for root-level files.
-- If the scanner process is killed between writing the temporary file and renaming it into place, a single `.tmp.<pid>` file can be left next to the progress file. It is harmless, has a deterministic name, and is overwritten on the next update.
-- `elapsed_seconds` is measured from scanner startup, so it includes the time spent opening the LMDB catalog before the scan starts.
-- Progress writes are throttled to roughly four per second during traversal; very fast scans of tiny trees may finish before an intermediate state is visible, and clients should poll rather than expect one update per file.
+- If a tool process is killed between writing the temporary file and renaming it into place, a single `.tmp.<pid>` file can be left next to the progress file. It is harmless, has a deterministic name, and is overwritten on the next update.
+- `elapsed_seconds` is measured from tool startup, so it includes input/catalog loading time before active processing starts.
+- Progress writes are throttled to roughly four per second during traversal; very fast runs may finish before an intermediate state is visible, and clients should poll rather than expect one update per file.
+- The detector currently reports lifecycle status and final `groups_found`/`errors`, not live per-stage counters. Per-stage engine instrumentation is intentionally left for the higher-risk implementation phase.
 - Storing the progress file on a CIFS/NFS share adds per-update network round trips; keep it on local storage whenever possible.

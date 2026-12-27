@@ -4,6 +4,7 @@
 #include "json.hpp"
 #include "json_interface.hpp"
 #include "logger.hpp"
+#include "progress_writer.hpp"
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 #include "catalog_store.hpp"
 #include "operation_journal.hpp"
@@ -1431,6 +1432,11 @@ TEST_F(FileDedupCliTest, WritesProgressFileDuringJsonScan) {
     EXPECT_EQ(progress.value("errors", std::size_t{99}), 0U);
     EXPECT_FALSE(progress.value("current_directory", "").empty());
     EXPECT_EQ(progress.value("current_root", ""), root.string());
+    EXPECT_EQ(progress.value("counter_label", ""), "Files Scanned");
+    EXPECT_EQ(progress.value("items_done", std::size_t{0}), 3U);
+    EXPECT_TRUE(progress.at("items_total").is_null());
+    EXPECT_EQ(progress.value("current_label", ""), "Current Subdirectory");
+    EXPECT_EQ(progress.value("current_item", ""), progress.value("current_directory", ""));
     EXPECT_TRUE(progress.contains("started_at"));
     EXPECT_TRUE(progress.contains("updated_at"));
     EXPECT_TRUE(progress.contains("elapsed_seconds"));
@@ -1495,6 +1501,46 @@ TEST_F(FileDedupCliTest, WriteJsonAtomicReplacesFileWithoutTempLeftovers) {
         ++entry_count;
     }
     EXPECT_EQ(entry_count, 1U);
+}
+
+TEST_F(FileDedupCliTest, ProgressWriterMergesStateAndThrottlesUpdates) {
+    const fs::path target = temp_dir / "writer_progress.json";
+    filededup::Logger logger;
+    logger.set_stderr_enabled(false);
+    filededup::ProgressWriter writer(target.string(), "duplicate_detector", "wf-writer", logger);
+
+    writer.update({
+        {"status", "detecting"},
+        {"counter_label", "Detection Items Processed"},
+        {"items_done", 1},
+        {"items_total", 3},
+        {"current_item", "exact_full_hash"},
+    }, true);
+
+    json loaded;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(target, loaded, &err)) << err;
+    EXPECT_EQ(loaded.value("tool", ""), "duplicate_detector");
+    EXPECT_EQ(loaded.value("workflow_id", ""), "wf-writer");
+    EXPECT_EQ(loaded.value("items_done", 0), 1);
+    const std::string started_at = loaded.value("started_at", "");
+
+    // This state is retained but should not be written within the throttle interval.
+    writer.update({{"items_done", 2}}, false);
+    ASSERT_TRUE(filededup::read_json_manifest(target, loaded, &err)) << err;
+    EXPECT_EQ(loaded.value("items_done", 0), 1);
+
+    writer.update({
+        {"status", "completed"},
+        {"groups_found", 2},
+    }, true);
+    ASSERT_TRUE(filededup::read_json_manifest(target, loaded, &err)) << err;
+    EXPECT_EQ(loaded.value("status", ""), "completed");
+    EXPECT_EQ(loaded.value("items_done", 0), 2);
+    EXPECT_EQ(loaded.value("items_total", 0), 3);
+    EXPECT_EQ(loaded.value("current_item", ""), "exact_full_hash");
+    EXPECT_EQ(loaded.value("groups_found", 0), 2);
+    EXPECT_EQ(loaded.value("started_at", ""), started_at);
 }
 
 }  // namespace

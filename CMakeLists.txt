@@ -37,6 +37,7 @@ add_library(filededup_foundation STATIC
     core/logger.cpp
     core/config.cpp
     core/json_interface.cpp
+    core/progress_writer.cpp
 )
 target_include_directories(filededup_foundation PUBLIC
     ${CMAKE_SOURCE_DIR}/core
@@ -89,7 +90,7 @@ if(HAVE_CATALOG_STORE)
 endif()
 
 add_executable(duplicate_detector tools/duplicate_detector.cpp)
-target_link_libraries(duplicate_detector PRIVATE duplicate_detector_core)
+target_link_libraries(duplicate_detector PRIVATE duplicate_detector_core filededup_foundation)
 
 add_executable(duplicate_evaluator tools/duplicate_evaluator.cpp)
 target_include_directories(duplicate_evaluator PRIVATE ${CMAKE_SOURCE_DIR}/include)
