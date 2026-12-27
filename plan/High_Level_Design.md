@@ -48,7 +48,7 @@ This High-Level Design (HLD) describes *how* the system is put together: its com
 | LMDB serializes writers | Write transactions are short and bounded; work is batched (~1k–5k records) |
 | `MDB_MAP_FULL` on a full map | `with_write_txn` aborts, grows the map (2×), and retries the batch |
 | Filesystem + database cannot commit atomically | A durable `intent` record is written before any FS mutation; startup reconciliation resolves the gap |
-| Linux-first, no bundled media parsers | ExifTool / FFprobe are invoked as subprocesses; optional in-tree `cpp_exiftool`; no linking of third-party media libraries |
+| Linux-first, no bundled media parsers | ExifTool / FFprobe are invoked as subprocesses; `third_party/cpp_exiftool` is vendored but **not built or linked** (no CMake target references it); no linking of third-party media libraries |
 | C++20 + CMake ≥ 3.16 | Single build; GoogleTest via installed package or FetchContent |
 
 ---
@@ -60,10 +60,10 @@ Who and what the system touches. The operator drives CLI tools against a filesys
 ```mermaid
 flowchart LR
     operator["Operator / cron / scripts"]
-    tools["filededup tool suite<br/>(8 CLI tools)"]
+    tools["filededup tool suite<br/>(10 C++ executables + Python helpers)"]
     catalog[("filededup.lmdb/<br/>LMDB catalog")]
     tree[("Scanned file tree")]
-    review[("File_Review/<br/>duplicates, zero_size,<br/>possible_duplicates")]
+    review[("File_Review/<br/>duplicates/&lt;category&gt;, zero_size")]
     exiftool["ExifTool<br/>(subprocess)"]
     ffmpeg["FFmpeg / FFprobe<br/>(subprocess)"]
     json[("JSON manifests<br/>(--storage json,<br/>interchange files)")]
@@ -82,16 +82,16 @@ flowchart LR
 
 **External dependencies**
 
-- **LMDB** (`liblmdb-dev` 0.9.31) — mandatory; `catalog_store`, `catalog init`, and all LMDB-mode tools.
+- **LMDB** (`liblmdb-dev`, any version detected by CMake/pkg-config) — mandatory for catalog features; `catalog_store`, `catalog init`, and all LMDB-mode tools.
 - **OpenSSL** (optional) — hardware SHA-256; falls back to a built-in FIPS 180-4 implementation.
 - **ExifTool / FFprobe / FFmpeg** (optional) — metadata extraction, media probing, fingerprints.
-- **Pillow / tabulate / python3-lmdb** (optional) — Python helpers `display_metadata.py`, `compute_phash.py`.
+- **Python helpers** (installed): `display_metadata.py`, `list_duplicates.py`, `progress_server.py` (standard library only). Optional Python packages: Pillow / tabulate / python3-lmdb; repo-only helper `compute_phash.py` (not installed) uses Pillow.
 
 ---
 
 ## 4. Component Architecture
 
-The codebase separates **static libraries** (`core/`) from **executables** (`tools/`). Libraries own all logic; tools are thin CLI shells that parse options, open a catalog, and delegate.
+The codebase separates **static libraries** (`core/`) from **executables** (`tools/`). Most tools are thin CLI shells that parse options, open a catalog, and delegate to the libraries; the notable exceptions are `scanner.cpp` and `metadata_extractor.cpp`, which own substantial traversal/extraction logic in the tool translation units themselves.
 
 ```mermaid
 flowchart TB
@@ -106,11 +106,14 @@ flowchart TB
         json_to_db
         db_to_json
         benchmark_catalog
+        display_metadata_py["display_metadata.py (Python)"]
+        list_duplicates_py["list_duplicates.py (Python)"]
+        progress_server_py["progress_server.py (Python)"]
     end
 
     subgraph libs["Static libraries (core/)"]
         hashing["filededup_hashing<br/>hashing.cpp"]
-        foundation["filededup_foundation<br/>logger.cpp, config.cpp,<br/>json_interface.cpp"]
+        foundation["filededup_foundation<br/>logger.cpp, config.cpp,<br/>json_interface.cpp, progress_writer.cpp"]
         catalog_store["catalog_store<br/>catalog_store.cpp"]
         operation_journal["operation_journal<br/>operation_journal.cpp"]
         catalog_interchange["catalog_interchange<br/>catalog_interchange.cpp"]
@@ -153,7 +156,7 @@ flowchart TB
 | Library | Key files | Responsibility |
 |---|---|---|
 | `filededup_hashing` | `core/hashing.{hpp,cpp}` | SHA-256, partial (head/tail) hashing, hex/digest encoding |
-| `filededup_foundation` | `core/logger.*`, `core/config.*`, `core/json_interface.*` | Logging, config loading with defaults, JSON manifest schema helpers |
+| `filededup_foundation` | `core/logger.*`, `core/config.*`, `core/json_interface.*`, `core/progress_writer.*` | Logging, config loading with defaults, JSON manifest schema helpers, shared live-progress JSON writer (throttled, atomic) |
 | `catalog_store` | `core/catalog_store.{hpp,cpp}` | The LMDB catalog: env lifecycle, 16 sub-DBIs, typed records, transactions, map growth, integrity check, `copy_to` |
 | `operation_journal` | `core/operation_journal.{hpp,cpp}` | Durable intent record, journaled move/rename, startup reconciliation, identity verification |
 | `catalog_interchange` | `core/catalog_interchange.{hpp,cpp}` | Streaming LMDB → JSON export and validated JSON → LMDB import; shared codecs for both directions |
@@ -161,13 +164,17 @@ flowchart TB
 
 ### 4.2 Dependency rules
 
-1. **`catalog_store` is the contract.** Every persistent-state tool depends on it; it depends on nothing but LMDB.
+1. **`catalog_store` is the contract.** Every persistent-state tool depends on it; it depends on LMDB plus `filededup_hashing` (public) and `filededup_foundation` (private).
 2. **No tool links another tool.** Cross-tool coupling happens only through the catalog or an interchange document.
 3. **`operation_journal` sits above `catalog_store`.** It needs catalog reads/writes to persist intents, but `catalog_store` knows nothing about journals.
 4. **`duplicate_detector_core` depends only on hashing + an optional catalog store.** `DuplicateDetectorEngine::run` has a JSON overload and an LMDB overload; the JSON path lets tests and legacy workflows run without a catalog.
 5. **Compile-time feature flag.** `FILEDEDUP_HAVE_CATALOG_STORE` gates LMDB code so the suite still builds (minus catalog features) without LMDB present.
 
 ---
+
+### 4.3 Progress monitoring
+
+Long-running tools (`filededup` scanner, `duplicate_detector`) optionally write live progress JSON through the shared `core/progress_writer` in `filededup_foundation` when launched with `--progress-file`. `tools/progress_server.py` is an independent process that serves a dashboard and `/api/status` JSON API from that file; the tool and server never link or control each other. The server normally stays up after a run finishes so final results remain visible; its opt-in `--exit-on-complete` flag makes it exit once a post-startup run reaches a terminal status.
 
 ## 5. Data Model & Storage Contract
 
@@ -334,8 +341,20 @@ The invariant that keeps these honest: **every mutation goes through a `CatalogS
 | `by_size` | `uint64 size_bytes` | 8 B `file_id` | zero-byte lookup via `size == 0` |
 | `by_dev_inode` | 16 B `(dev, inode)` | 8 B `file_id` | incremental move/rename detection |
 | `by_meta_state` | 1 B enum | 8 B `file_id` | resumable extraction chunks |
-| `by_duration` | 8 B order-preserving | 8 B `file_id` | range-window similarity scan |
+| `by_duration` | `uint64` duration-ms (`MDB_INTEGERKEY` + dup flags) | 8 B `file_id` | range-window similarity scan (`duration_to_ms`) |
 | `dup_groups` | `uint64 group_id` | packed group | replaced on each detector run |
 | `recs` | `uint64 group_id` | packed recommendation | evaluator output |
 | `operations` | `uint64 op_id` | packed journal entry | append-only audit |
 | `errors` | `uint64 err_id` | packed error | structured error log |
+
+## 6. Concurrency & Scale Characteristics
+
+- **LMDB concurrency:** one writer transaction at a time (serialized by LMDB), concurrent readers under MVCC. Tools batch writes (scanner `--batch-size` default 1000; metadata extraction `--batch-size` default 500) and grow the map on `MDB_MAP_FULL` with retry.
+- **Worker threads:** hashing/probing/detection parallelism is bounded by per-tool `--threads` (scanner defaults to 1; network-filesystem hashing is forced to 1 worker with large buffers). The detector uses internal `parallel_for` pools over catalog buckets rather than pairwise full scans (multi-index hashing for images, `by_duration` range windows for video/audio).
+- **Scale evidence:** point lookups are index-backed O(1) regardless of catalog size; measured 10k/100k/1M-row results are in `reports/m4_benchmark_report.md`. The retained `--storage json` mode remains DOM-based and is intended for small/legacy workflows.
+
+## 7. Installation, Testing & Deployment
+
+- **Installation:** CMake `GNUInstallDirs` installs the C++ executables and the Python helpers (`display_metadata.py`, `list_duplicates.py`, `progress_server.py`) to `bin/`, default configs to `etc/filededup/`, and JSON schemas to `share/filededup/schemas/` (prefix `/usr/local` by default; user-local prefixes supported). See README §Installation and development plan §14.
+- **Testing:** GoogleTest suite (102 tests across `tests/filededup_tests.cpp`, `tests/test_duplicates.cpp`, `tests/test_catalog_store.cpp`, `tests/test_catalog_interchange.cpp`, and `tests/test_reporter_listing.cpp`) run via `ctest`; CI in `.github/workflows/ci.yml` also builds the Docker deployment and runs container smoke tests.
+- **Deployment:** `deployment/` contains the Synology DS923+ Docker packaging (multi-stage Dockerfile, hardened Compose services, entrypoint lock, backup tooling) and its operating guide; see `deployment/Synology_DS923Plus_Docker.md` and the Docker deployment plan.

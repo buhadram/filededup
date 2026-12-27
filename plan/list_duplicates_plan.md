@@ -18,15 +18,15 @@ The script writes a plain-text listing (one `Group …:` header per group, membe
 
 - `tools/db_to_json.cpp` exports a consistent read-only snapshot of an existing LMDB catalog to the interchange JSON (`schemas/catalog.schema.json`). Its defaults are `--db filededup.lmdb` and `--output file_catalog.json`; it never creates or modifies the catalog.
 - In the interchange document, records live under a top-level `records` object: `records.files[]` (`file_id`, `path`, …) and `records.duplicate_groups[]` (`group_id`, `detection_type`, `matching_algorithm`, `member_file_ids`, …). **64-bit IDs are decimal strings** (e.g. `"362"`), not numbers.
-- `reporter` prints only summary counts; `--list-files` lists every catalog file but not duplicate groups. There is currently no tool that prints group members.
+- `reporter` prints only summary counts. `tools/list_duplicates.py` (this plan, now implemented) prints duplicate-group members by exporting via `db_to_json` and joining `member_file_ids` to paths.
 - The reference implementation for the join is the `jq` one-liner used to produce the current `duplicates.txt` output (see Verification below for the expected output on the development catalog).
-- Python tools in `tools/` (`display_metadata.py`, `progress_server.py`) use `argparse` with hard-coded defaults mirroring the C++ tools, return `2` for usage errors and `1` for runtime failures, and are installed via the `install(PROGRAMS …)` block in `CMakeLists.txt`.
+- The Python tools in `tools/` are `display_metadata.py`, `list_duplicates.py`, and `progress_server.py` (installed), plus `compute_phash.py` (repo-only helper, not installed). They use `argparse` with hard-coded defaults mirroring the C++ tools, return `2` for usage errors and `1` for runtime failures, and the installed ones are installed via the `install(PROGRAMS …)` block in `CMakeLists.txt`.
 
 ## Design
 
 ### 1. New script `tools/list_duplicates.py`
 
-Standard library only (`argparse`, `json`, `shutil`, `subprocess`, `sys`, `pathlib`) — no `jq`, no third-party packages, and **no direct LMDB access** (reuse `db_to_json`'s consistent snapshot and its schema validation rather than duplicating catalog decoding in Python).
+Standard library only (`argparse`, `json`, `shutil`, `subprocess`, `sys`, `tempfile`, `pathlib`) — no `jq`, no third-party packages, and **no direct LMDB access** (reuse `db_to_json`'s consistent snapshot and its schema validation rather than duplicating catalog decoding in Python).
 
 Structure, mirroring `display_metadata.py`:
 
