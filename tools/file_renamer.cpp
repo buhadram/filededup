@@ -4,17 +4,25 @@
 #include "catalog_store.hpp"
 #include "operation_journal.hpp"
 #endif
+#include "filename_date.hpp"
+#include "hashing.hpp"
 
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -31,6 +39,12 @@ enum class DateSource {
     FilesystemCreated,
     FilesystemModified,
 };
+
+int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
 
 bool normalize_date_string(std::string raw, std::string& out) {
     if (raw.empty()) return false;
@@ -107,6 +121,209 @@ std::string unique_dest(const fs::path& dir, const std::string& desired) {
     }
 }
 
+// ---- Filename-derived capture date backfill (opt-in) ----
+
+std::string lowercase_ascii(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+bool is_writable_image_extension(const std::string& ext) {
+    static const std::vector<std::string> kExts = {".jpg", ".jpeg", ".tif", ".tiff",
+                                                   ".png", ".webp", ".heic", ".heif"};
+    const std::string e = lowercase_ascii(ext);
+    for (const auto& x : kExts) {
+        if (e == x) return true;
+    }
+    return false;
+}
+
+bool is_writable_video_extension(const std::string& ext) {
+    static const std::vector<std::string> kExts = {".mp4", ".mov", ".m4v", ".3gp"};
+    const std::string e = lowercase_ascii(ext);
+    for (const auto& x : kExts) {
+        if (e == x) return true;
+    }
+    return false;
+}
+
+bool is_writable_media_path(const fs::path& path, bool& is_video) {
+    const std::string ext = path.extension().string();
+    if (is_writable_video_extension(ext)) {
+        is_video = true;
+        return true;
+    }
+    is_video = false;
+    return is_writable_image_extension(ext);
+}
+
+// ExifTool JSON output is a single-element array when run on one file.
+json exiftool_json_single(const std::vector<std::string>& args, bool& ok) {
+    ok = false;
+    const auto proc = filededup::run_process_binary(args);
+    if (proc.exit_code != 0 || proc.stdout_data.empty()) return nullptr;
+    try {
+        const std::string text(reinterpret_cast<const char*>(proc.stdout_data.data()),
+                               proc.stdout_data.size());
+        json arr = json::parse(text);
+        if (arr.is_array() && !arr.empty() && arr[0].is_object()) {
+            ok = true;
+            return arr[0];
+        }
+    } catch (const std::exception&) {
+        // Fall through with ok == false.
+    }
+    return nullptr;
+}
+
+// Returns true when any embedded capture-date tag is already present on disk.
+bool embedded_capture_date_present(const fs::path& path, std::string* error_out) {
+    bool ok = false;
+    const json rec = exiftool_json_single(
+        {"exiftool", "-j", "-n", "-DateTimeOriginal", "-CreateDate", "-MediaCreateDate",
+         "-CreationDate", path.string()},
+        ok);
+    if (!ok) {
+        if (error_out) *error_out = "exiftool could not inspect '" + path.string() + "'";
+        return true;  // Cannot prove absence: do not write.
+    }
+    for (const auto* k : {"DateTimeOriginal", "CreateDate", "MediaCreateDate", "CreationDate"}) {
+        if (rec.contains(k) && rec[k].is_string() && !rec[k].get<std::string>().empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct BackfillOutcome {
+    bool ok = false;
+    std::string error;
+    uint64_t size_bytes = 0;
+    int64_t mtime_ns = 0;
+    int64_t ctime_ns = 0;
+    bool has_dev_inode = false;
+    uint64_t device_id = 0;
+    uint64_t inode = 0;
+    uint32_t permissions = 0;
+    std::string sha256_hex;
+};
+
+// Writes the capture date into the file's embedded metadata via ExifTool using
+// a sibling temp copy + verification + atomic replace; the original file is
+// left untouched on any failure. On success the outcome carries the updated
+// identity (stat + full SHA-256 computed from the temp copy before replace).
+BackfillOutcome write_capture_date_embedded(const fs::path& src,
+                                            const std::string& exif_str,
+                                            bool is_video) {
+    BackfillOutcome out;
+    static std::atomic<unsigned> counter{0};
+    const fs::path parent = src.parent_path().empty() ? fs::path(".") : src.parent_path();
+    const std::string fname = src.filename().string();
+    fs::path tmp;
+    bool found = false;
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        tmp = parent / ("." + fname + ".filededup_meta." + std::to_string(::getpid()) + "." +
+                        std::to_string(counter.fetch_add(1)));
+        std::error_code ec;
+        if (!fs::exists(tmp, ec) && !ec) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        out.error = "could not allocate a unique temporary sibling for '" + src.string() + "'";
+        return out;
+    }
+
+    std::vector<std::string> args = {"exiftool", "-o", tmp.string(),
+                                     "-DateTimeOriginal=" + exif_str};
+    if (is_video) {
+        args.push_back("-CreateDate=" + exif_str);
+        args.push_back("-MediaCreateDate=" + exif_str);
+        args.push_back("-TrackCreateDate=" + exif_str);
+    } else {
+        args.push_back("-CreateDate=" + exif_str);
+    }
+    args.push_back(src.string());
+
+    const auto proc = filededup::run_process_binary(args);
+    std::error_code ec;
+    const bool tmp_ok = proc.exit_code == 0 && fs::exists(tmp, ec) && !ec &&
+                        fs::file_size(tmp, ec) > 0 && !ec;
+    if (!tmp_ok) {
+        fs::remove(tmp, ec);
+        out.error = "exiftool failed writing '" + src.string() + "'" +
+                    (proc.exit_code != 0 ? " (exit " + std::to_string(proc.exit_code) + ")" : "");
+        return out;
+    }
+
+    // Read back the written date from the temp copy.
+    bool chk_ok = false;
+    const json chk = exiftool_json_single(
+        {"exiftool", "-j", "-n", "-DateTimeOriginal", "-CreateDate", tmp.string()}, chk_ok);
+    bool verified = false;
+    if (chk_ok) {
+        for (const auto* k : {"DateTimeOriginal", "CreateDate"}) {
+            if (chk.contains(k) && chk[k].is_string() &&
+                chk[k].get<std::string>().compare(0, exif_str.size(), exif_str) == 0) {
+                verified = true;
+                break;
+            }
+        }
+    }
+    if (!verified) {
+        fs::remove(tmp, ec);
+        out.error = "post-write verification failed for '" + src.string() + "'";
+        return out;
+    }
+
+    // Hash the temp copy (identical to the final file content).
+    std::string hash_err;
+    auto hex = filededup::sha256_file_full(tmp, &hash_err);
+    if (!hex.has_value()) {
+        fs::remove(tmp, ec);
+        out.error = "failed to hash written copy of '" + src.string() + "': " + hash_err;
+        return out;
+    }
+
+    // Preserve the original file's permissions on the replacement.
+    {
+        std::error_code pec;
+        const auto perms = fs::status(src, pec).permissions();
+        if (!pec) {
+            std::error_code sec;
+            fs::permissions(tmp, perms, fs::perm_options::replace, sec);
+        }
+    }
+
+    // Atomic replace on the same filesystem.
+    fs::rename(tmp, src, ec);
+    if (ec) {
+        std::error_code rmec;
+        fs::remove(tmp, rmec);
+        out.error = "atomic replace failed for '" + src.string() + "': " + ec.message();
+        return out;
+    }
+
+    struct stat st{};
+    if (::stat(src.c_str(), &st) != 0) {
+        out.error = "stat after replace failed for '" + src.string() + "'";
+        return out;  // File is replaced; the caller records a catalog error.
+    }
+    out.ok = true;
+    out.size_bytes = static_cast<uint64_t>(st.st_size);
+    out.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
+    out.ctime_ns = static_cast<int64_t>(st.st_ctim.tv_sec) * 1000000000LL + st.st_ctim.tv_nsec;
+    out.has_dev_inode = true;
+    out.device_id = static_cast<uint64_t>(st.st_dev);
+    out.inode = static_cast<uint64_t>(st.st_ino);
+    out.permissions = static_cast<uint32_t>(st.st_mode & 07777);
+    out.sha256_hex = std::move(*hex);
+    return out;
+}
+
 void print_usage() {
     std::cout
         << "Usage: file_renamer [options]\n"
@@ -121,6 +338,11 @@ void print_usage() {
         << "  --date-source <src>            embedded|filesystem-created|filesystem-modified (default: embedded)\n"
         << "  --lowercase                    Lowercase full renamed filename including extension\n"
         << "  --dry-run                      Record planned renames without mutating files\n"
+        << "  --fill-date-from-filename      For image/video files with no capture date, infer it from\n"
+        << "                                 the filename timestamp and write it into the file's\n"
+        << "                                 embedded metadata (ExifTool) and the catalog\n"
+        << "  --no-rename                    Do not rename files; with --fill-date-from-filename, only\n"
+        << "                                 backfill missing capture dates\n"
         << "  -h, --help                     Show this help message\n";
 }
 
@@ -137,6 +359,8 @@ int main(int argc, char** argv) {
     std::string date_source_name = "embedded";
     bool lowercase = false;
     bool dryrun = false;
+    bool fill_date_from_filename = false;
+    bool no_rename = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -176,10 +400,20 @@ int main(int argc, char** argv) {
             lowercase = true;
         } else if (a == "--dry-run") {
             dryrun = true;
+        } else if (a == "--fill-date-from-filename") {
+            fill_date_from_filename = true;
+        } else if (a == "--no-rename") {
+            no_rename = true;
         } else {
             std::cerr << "Unknown or incomplete argument: " << a << "\n";
             return 2;
         }
+    }
+
+    if (no_rename && !fill_date_from_filename) {
+        std::cerr << "--no-rename requires --fill-date-from-filename (a rename-only tool with "
+                     "renaming disabled would do nothing)\n";
+        return 2;
     }
 
     if (storage == StorageMode::Lmdb) {
@@ -199,6 +433,15 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        if (fill_date_from_filename && !dryrun) {
+            auto ver = filededup::run_process_binary({"exiftool", "-ver"});
+            if (ver.exit_code != 0 || ver.stdout_data.empty()) {
+                std::cerr << "--fill-date-from-filename requires exiftool on PATH; it was not "
+                             "found or failed to run\n";
+                return 1;
+            }
+        }
+
         if (!dryrun) {
             const auto rec_sum = filededup::reconcile_pending_operations(store, "rename");
             if (rec_sum.completed || rec_sum.needs_review || rec_sum.failed) {
@@ -216,8 +459,178 @@ int main(int argc, char** argv) {
 
         json suggestions = json::array();
         std::size_t renamed = 0, planned = 0, skipped = 0, failed = 0, needs_review = 0;
+        std::size_t backfilled = 0, backfill_planned = 0, backfill_skipped = 0, backfill_failed = 0;
 
-        for (const auto& rec : files) {
+        for (const auto& orig : files) {
+            filededup::CatalogFileRecord rec = orig;
+            // ---- Phase A: optional capture-date backfill from the filename ----
+            if (fill_date_from_filename &&
+                (rec.category == filededup::FileCategory::Image ||
+                 rec.category == filededup::FileCategory::Video)) {
+                bool is_video = false;
+                const bool writable = is_writable_media_path(fs::path(rec.path), is_video);
+                const std::string stem = fs::path(rec.path).stem().string();
+                const auto fname_date = filededup::parse_filename_date(stem);
+
+                std::optional<filededup::CatalogMediaMetadata> meta_rec = store.get_metadata(rec.file_id);
+                const bool catalog_date_empty =
+                    !meta_rec.has_value() || meta_rec->date_time_original.empty();
+
+                if (!catalog_date_empty) {
+                    ++backfill_skipped;
+                } else if (!fname_date.has_value()) {
+                    ++backfill_skipped;
+                } else if (!writable) {
+                    ++backfill_skipped;
+                } else if (dryrun) {
+                    filededup::CatalogOperation plan_op;
+                    plan_op.file_id = rec.file_id;
+                    plan_op.created_at_ns = now_ns();
+                    plan_op.workflow = "metadata_backfill";
+                    plan_op.status = filededup::CatalogOperationStatus::Planned;
+                    plan_op.old_path = rec.path;
+                    plan_op.new_path = rec.path;
+                    plan_op.reason = "planned:date_from_filename:" + fname_date->to_exif();
+                    store.append_operation(plan_op);
+                    ++backfill_planned;
+                } else {
+                    std::string inspect_err;
+                    if (embedded_capture_date_present(rec.path, &inspect_err)) {
+                        ++backfill_skipped;
+                    } else {
+                        std::string ident_err;
+                        if (!filededup::verify_file_identity(rec.path, rec.size_bytes,
+                                                             rec.has_full_sha256, rec.full_sha256,
+                                                             &ident_err)) {
+                            ++backfill_failed;
+                            filededup::CatalogErrorRecord er;
+                            er.file_id = rec.file_id;
+                            er.created_at_ns = now_ns();
+                            er.tool = "file_renamer";
+                            er.stage = "metadata_backfill";
+                            er.path = rec.path;
+                            er.message = "File changed on disk since catalog: " + ident_err;
+                            store.append_error(er);
+                        } else {
+                            const std::string exif_str = fname_date->to_exif();
+                            BackfillOutcome result =
+                                write_capture_date_embedded(rec.path, exif_str, is_video);
+                            if (!result.ok) {
+                                ++backfill_failed;
+                                filededup::CatalogErrorRecord er;
+                                er.file_id = rec.file_id;
+                                er.created_at_ns = now_ns();
+                                er.tool = "file_renamer";
+                                er.stage = "metadata_backfill";
+                                er.path = rec.path;
+                                er.message = result.error;
+                                store.append_error(er);
+                            } else {
+                                filededup::CatalogFileRecord updated = rec;
+                                updated.size_bytes = result.size_bytes;
+                                updated.mtime_ns = result.mtime_ns;
+                                updated.ctime_ns = result.ctime_ns;
+                                updated.permissions = result.permissions;
+                                updated.has_dev_inode = result.has_dev_inode;
+                                updated.device_id = result.device_id;
+                                updated.inode = result.inode;
+                                auto digest = filededup::sha256_hex_to_raw(result.sha256_hex);
+                                if (!digest.has_value()) {
+                                    ++backfill_failed;
+                                    filededup::CatalogErrorRecord er;
+                                    er.file_id = rec.file_id;
+                                    er.created_at_ns = now_ns();
+                                    er.tool = "file_renamer";
+                                    er.stage = "metadata_backfill";
+                                    er.path = rec.path;
+                                    er.message = "invalid computed SHA-256";
+                                    store.append_error(er);
+                                } else {
+                                    updated.has_full_sha256 = true;
+                                    updated.full_sha256 = *digest;
+                                    updated.hash_state = filededup::HashState::Full;
+                                    if (updated.has_partial_sha256) {
+                                        std::string perr;
+                                        auto partial = filededup::sha256_file_partial(
+                                            fs::path(rec.path), updated.size_bytes, 65536, &perr);
+                                        if (partial.has_value()) {
+                                            auto pd = filededup::sha256_hex_to_raw(*partial);
+                                            if (pd.has_value()) updated.partial_sha256 = *pd;
+                                        }
+                                    }
+
+                                    filededup::CatalogMediaMetadata new_meta =
+                                        meta_rec.has_value() ? *meta_rec
+                                                             : filededup::CatalogMediaMetadata{};
+                                    new_meta.file_id = rec.file_id;
+                                    const bool date_was_empty = new_meta.date_time_original.empty();
+                                    new_meta.date_time_original = exif_str;
+                                    new_meta.date_timezone_status = "unknown";
+                                    if (new_meta.raw_source.empty() || new_meta.raw_source == "none") {
+                                        new_meta.raw_source = "exiftool";
+                                    }
+                                    if (new_meta.total_field_count == 0) new_meta.total_field_count = 15;
+                                    if (date_was_empty &&
+                                        new_meta.non_null_field_count < new_meta.total_field_count) {
+                                        ++new_meta.non_null_field_count;
+                                    }
+
+                                    std::string txn_err;
+                                    const bool txn_ok = store.with_write_txn(
+                                        [&](filededup::CatalogStore::WriteBatch& batch) {
+                                            std::string err;
+                                            if (batch.upsert_file(updated, &err) == 0) {
+                                                txn_err = err;
+                                                return false;
+                                            }
+                                            if (!batch.put_metadata(new_meta, &err)) {
+                                                txn_err = err;
+                                                return false;
+                                            }
+                                            filededup::CatalogOperation op;
+                                            op.file_id = rec.file_id;
+                                            op.created_at_ns = now_ns();
+                                            op.workflow = "metadata_backfill";
+                                            op.status = filededup::CatalogOperationStatus::Completed;
+                                            op.old_path = rec.path;
+                                            op.new_path = rec.path;
+                                            op.expected_size_bytes = updated.size_bytes;
+                                            op.has_expected_sha256 = true;
+                                            op.expected_sha256 = updated.full_sha256;
+                                            op.reason = "date_from_filename:" + exif_str;
+                                            if (batch.append_operation(op, &err) == 0) {
+                                                txn_err = err;
+                                                return false;
+                                            }
+                                            return true;
+                                        },
+                                        &txn_err);
+                                    if (txn_ok) {
+                                        ++backfilled;
+                                        // Fall through to Phase B using the updated identity
+                                        // so the journaled move verifies the new size/hash.
+                                        rec = updated;
+                                    } else {
+                                    ++backfill_failed;
+                                    filededup::CatalogErrorRecord er;
+                                    er.file_id = rec.file_id;
+                                    er.created_at_ns = now_ns();
+                                    er.tool = "file_renamer";
+                                    er.stage = "metadata_backfill";
+                                    er.path = rec.path;
+                                    er.message = "catalog update failed: " + txn_err;
+                                    store.append_error(er);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            }
+
+            if (no_rename) continue;
+
+            // ---- Phase B: rename by date (existing behavior) ----
             std::string dateprefix;
             bool has_date = false;
             if (date_source == DateSource::Embedded) {
@@ -261,6 +674,11 @@ int main(int argc, char** argv) {
             }
 
             const std::string origname = fs::path(rec.path).filename().string();
+            if (fill_date_from_filename && origname.rfind(dateprefix + "_", 0) == 0) {
+                // Already carries the prefix; renaming again would double it.
+                ++skipped;
+                continue;
+            }
             const std::string newname = build_new_name(dateprefix, origname, lowercase);
             const std::string dst = unique_dest(fs::path(rec.path).parent_path(), newname);
             const std::string reason = date_source_name + (lowercase ? ";lowercase" : "");
@@ -295,7 +713,14 @@ int main(int argc, char** argv) {
                   << ", planned=" << planned
                   << ", skipped=" << skipped
                   << ", needs_review=" << needs_review
-                  << ", failed=" << failed << ") -> " << db_path << "\n";
+                  << ", failed=" << failed;
+        if (fill_date_from_filename) {
+            std::cout << ", backfilled=" << backfilled
+                      << ", backfill_planned=" << backfill_planned
+                      << ", backfill_skipped=" << backfill_skipped
+                      << ", backfill_failed=" << backfill_failed;
+        }
+        std::cout << ") -> " << db_path << "\n";
         return 0;
 #endif
     }
@@ -313,13 +738,92 @@ int main(int argc, char** argv) {
         for (auto& f : mj["files"]) id2meta[f["file_id"].get<std::string>()] = f;
     }
 
+    if (fill_date_from_filename && !dryrun) {
+        auto ver = filededup::run_process_binary({"exiftool", "-ver"});
+        if (ver.exit_code != 0 || ver.stdout_data.empty()) {
+            std::cerr << "--fill-date-from-filename requires exiftool on PATH; it was not "
+                         "found or failed to run\n";
+            return 1;
+        }
+    }
+
     json ops = json::array();
     json suggestions = json::array();
+    std::size_t backfilled = 0, backfill_planned = 0, backfill_skipped = 0, backfill_failed = 0;
     if (ij.contains("files")) {
         for (auto& f : ij["files"]) {
             std::string fid = f["file_id"].get<std::string>();
             std::string path = f["path"].get<std::string>();
             json m = id2meta.count(fid) ? id2meta[fid] : json(nullptr);
+            const fs::path p(path);
+
+            // ---- Phase A: optional capture-date backfill from the filename ----
+            if (fill_date_from_filename) {
+                bool is_video = false;
+                const bool writable = is_writable_media_path(p, is_video);
+                const std::string stem = p.stem().string();
+                const auto fname_date = filededup::parse_filename_date(stem);
+                const bool meta_date_empty =
+                    !(m.is_object() && m.contains("metadata") && m["metadata"].is_object() &&
+                      m["metadata"].contains("date_time_original") &&
+                      m["metadata"]["date_time_original"].is_string() &&
+                      !m["metadata"]["date_time_original"].get<std::string>().empty());
+                if (!meta_date_empty) {
+                    ++backfill_skipped;
+                } else if (!fname_date.has_value()) {
+                    ++backfill_skipped;
+                } else if (!writable) {
+                    ++backfill_skipped;
+                } else if (dryrun) {
+                    ops.push_back({
+                        {"file_id", fid},
+                        {"status", "planned"},
+                        {"old_path", path},
+                        {"new_path", path},
+                        {"inferred_date", fname_date->to_exif()},
+                        {"metadata_backfill", true}
+                    });
+                    ++backfill_planned;
+                    continue;
+                } else {
+                    std::string inspect_err;
+                    if (embedded_capture_date_present(p, &inspect_err)) {
+                        ++backfill_skipped;
+                    } else {
+                        const std::string exif_str = fname_date->to_exif();
+                        BackfillOutcome result = write_capture_date_embedded(p, exif_str, is_video);
+                        if (!result.ok) {
+                            ++backfill_failed;
+                            ops.push_back({
+                                {"file_id", fid},
+                                {"status", "failed"},
+                                {"old_path", path},
+                                {"new_path", path},
+                                {"reason", result.error}
+                            });
+                            continue;
+                        }
+                        ++backfilled;
+                        ops.push_back({
+                            {"file_id", fid},
+                            {"status", "backfilled"},
+                            {"old_path", path},
+                            {"new_path", path},
+                            {"inferred_date", exif_str},
+                            {"sha256", result.sha256_hex}
+                        });
+                        if (m.is_object() && m.contains("metadata") && m["metadata"].is_object()) {
+                            m["metadata"]["date_time_original"] = exif_str;
+                        }
+                        id2meta[fid] = m;
+                        if (no_rename) continue;
+                    }
+                }
+            }
+
+            if (no_rename) continue;
+
+            // ---- Phase B: rename by date (existing behavior) ----
             std::string dateprefix;
             bool has_date = false;
             if (date_source == DateSource::Embedded) {
@@ -350,9 +854,12 @@ int main(int argc, char** argv) {
                 });
                 continue;
             }
-            const std::string origname = fs::path(path).filename().string();
+            const std::string origname = p.filename().string();
+            if (fill_date_from_filename && origname.rfind(dateprefix + "_", 0) == 0) {
+                continue;
+            }
             const std::string newname = build_new_name(dateprefix, origname, lowercase);
-            const std::string dst = unique_dest(fs::path(path).parent_path(), newname);
+            const std::string dst = unique_dest(p.parent_path(), newname);
             if (dryrun) {
                 ops.push_back({
                     {"file_id", fid},
@@ -392,9 +899,22 @@ int main(int argc, char** argv) {
     manifest["date_source"] = date_source_name;
     manifest["lowercase"] = lowercase;
     manifest["dry_run"] = dryrun;
+    manifest["fill_date_from_filename"] = fill_date_from_filename;
+    manifest["no_rename"] = no_rename;
+    manifest["backfilled"] = backfilled;
+    manifest["backfill_planned"] = backfill_planned;
+    manifest["backfill_skipped"] = backfill_skipped;
+    manifest["backfill_failed"] = backfill_failed;
     manifest["operations"] = ops;
     std::ofstream ofs(out);
     ofs << manifest.dump(2) << "\n";
-    std::cout << "Rename operations: " << ops.size() << " (lowercase=" << lowercase << ") -> " << out << "\n";
+    std::cout << "Rename operations: " << ops.size() << " (lowercase=" << lowercase;
+    if (fill_date_from_filename) {
+        std::cout << ", backfilled=" << backfilled
+                  << ", backfill_planned=" << backfill_planned
+                  << ", backfill_skipped=" << backfill_skipped
+                  << ", backfill_failed=" << backfill_failed;
+    }
+    std::cout << ") -> " << out << "\n";
     return 0;
 }

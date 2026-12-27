@@ -261,6 +261,8 @@ Rename the kept files to a sortable `YYYY-MM-DD_HH-MM-SS_<original name>` scheme
 ./build/file_renamer --db filededup.lmdb
 ```
 
+Photos/videos missing an embedded capture date can get one backfilled from their filename with `--fill-date-from-filename` (e.g. `IMG_20261227_203801000.jpg` → `2026-12-27 20:38:01`); add `--no-rename` to only backfill dates without renaming. This writes into the files' embedded metadata, so run it after deduplication (Step 7–8) or re-run detection afterwards.
+
 Details: [6. File Renamer](#6-file-renamer-buildfile_renamer)
 
 ### Safety checklist
@@ -446,8 +448,10 @@ In LMDB mode, `file_organizer` reconciles pending durable `intent` operations on
 ### 6. File Renamer (`build/file_renamer`)
 
 ```bash
-./build/file_renamer [--storage lmdb|json] [--db filededup.lmdb] [--date-source embedded|filesystem-created|filesystem-modified] [--lowercase] [--dry-run] [--suggestions rename_suggestions.json] [--input file_inventory.json] [--metadata file_metadata.json] [--output rename_operations.json]
+./build/file_renamer [--storage lmdb|json] [--db filededup.lmdb] [--date-source embedded|filesystem-created|filesystem-modified] [--lowercase] [--dry-run] [--suggestions rename_suggestions.json] [--input file_inventory.json] [--metadata file_metadata.json] [--output rename_operations.json] [--fill-date-from-filename] [--no-rename]
 ```
+
+`--fill-date-from-filename` (off by default) backfills missing capture dates for **image and video** files whose filename embeds a timestamp (e.g. `IMG_20261227_203801000.jpg` → `2026-12-27 20:38:01`). For each such file with an empty `date_time_original`, it writes the inferred date into the file's embedded metadata via `exiftool` (sibling temp copy + verification + atomic replace; RAW and read-only containers are skipped) and updates the catalog metadata plus size/SHA-256 atomically, then renames as usual. Existing dates — in the catalog or on disk — are never overwritten. `--no-rename` restricts a run to the backfill (no file renames); it requires `--fill-date-from-filename`. `--dry-run` previews both without touching files or running `exiftool`. Because the backfill changes file bytes and SHA-256, run `duplicate_detector`/`file_organizer` before `--fill-date-from-filename` (or re-run detection afterwards).
 
 ### 7. Reporter (`build/reporter`)
 

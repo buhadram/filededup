@@ -1,6 +1,6 @@
 # Plan: Extend `file_renamer` to Backfill Missing Capture Date (`date_time_original`) from Filename Timestamps
 
-**Status:** Proposed — saved on branch `feature/feature_renamer_ext` as `plan/file_renamer_ext_plan.md`; implementation not started.
+**Status:** Implemented on branch `feature/feature_renamer_ext` (see commit history): `core/filename_date.*`, `file_renamer --fill-date-from-filename`/`--no-rename`, `metadata_extractor` capture-tag fallback, `tests/test_filename_date.cpp` (17 tests; ExifTool-gated integration tests skip when `exiftool` is unavailable), README and development-plan §3.6/§9.C updates.
 **Target branch:** `feature/feature_renamer_ext`
 **Date:** 2026-12-27
 

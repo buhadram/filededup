@@ -1,0 +1,384 @@
+// Unit and integration tests for filename-derived capture-date backfill in
+// file_renamer (--fill-date-from-filename / --no-rename).
+//
+// Integration tests require the `exiftool` binary and skip cleanly when it is
+// unavailable.
+
+#include "catalog_store.hpp"
+#include "filename_date.hpp"
+#include "hashing.hpp"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+// A tiny valid 16x16 JPEG produced with ffmpeg (embedded as fixture bytes so
+// tests do not depend on ffmpeg or Pillow at runtime).
+const unsigned char kTinyJpeg[] = {
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+    0x02, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xfe, 0x00, 0x10,
+    0x4c, 0x61, 0x76, 0x63, 0x36, 0x32, 0x2e, 0x31, 0x31, 0x2e, 0x31, 0x30,
+    0x30, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x04, 0x04, 0x04, 0x04,
+    0x04, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x06, 0x06, 0x06, 0x06, 0x06,
+    0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x07, 0x07, 0x07, 0x08,
+    0x08, 0x08, 0x07, 0x07, 0x07, 0x06, 0x06, 0x07, 0x07, 0x08, 0x08, 0x08,
+    0x08, 0x09, 0x09, 0x09, 0x08, 0x08, 0x08, 0x08, 0x09, 0x0a, 0x0a, 0x0a,
+    0x0c, 0x0c, 0x0b, 0x0b, 0x0e, 0x0e, 0x0e, 0x11, 0x11, 0x14, 0xff,
+    0xc4, 0x00, 0x4c, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x01, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x06, 0x07, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10,
+    0x00, 0x10, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00,
+    0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00,
+    0x3f, 0x00, 0x8b, 0x00, 0x4d, 0x7f, 0x7f, 0xff, 0xd9,
+};
+
+bool exiftool_available() {
+    return filededup::run_process_binary({"exiftool", "-ver"}).exit_code == 0;
+}
+
+std::string hex_sha256(const fs::path& path) {
+    auto hex = filededup::sha256_file_full(path);
+    return hex.has_value() ? *hex : "";
+}
+
+uint64_t size_of(const fs::path& path) {
+    std::error_code ec;
+    return static_cast<uint64_t>(fs::file_size(path, ec));
+}
+
+void write_bytes(const fs::path& path, const unsigned char* data, std::size_t len) {
+    std::ofstream ofs(path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
+}
+
+void expect_date(const filededup::FilenameDate& d, int Y, int M, int D, int h, int m, int s) {
+    EXPECT_EQ(d.year, Y);
+    EXPECT_EQ(d.month, M);
+    EXPECT_EQ(d.day, D);
+    EXPECT_EQ(d.hour, h);
+    EXPECT_EQ(d.minute, m);
+    EXPECT_EQ(d.second, s);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Unit tests: parse_filename_date
+// ---------------------------------------------------------------------------
+
+TEST(FilenameDateParseTest, CompactUnderscoreSeparated) {
+    auto d = filededup::parse_filename_date("IMG_20261227_203801000");
+    ASSERT_TRUE(d.has_value());
+    expect_date(*d, 2026, 12, 27, 20, 38, 1);
+    EXPECT_EQ(d->to_exif(), "2026:12:27 20:38:01");
+    EXPECT_EQ(d->to_rename_prefix(), "2026-12-27_20-38-01");
+}
+
+TEST(FilenameDateParseTest, ArbitraryPrefixAndSuffixIgnored) {
+    auto d = filededup::parse_filename_date("prefix_20261227_203801000_suffix");
+    ASSERT_TRUE(d.has_value());
+    expect_date(*d, 2026, 12, 27, 20, 38, 1);
+}
+
+TEST(FilenameDateParseTest, NoSubseconds) {
+    auto d = filededup::parse_filename_date("20261227_203801");
+    ASSERT_TRUE(d.has_value());
+    expect_date(*d, 2026, 12, 27, 20, 38, 1);
+}
+
+TEST(FilenameDateParseTest, PixelAndScreenshotConventions) {
+    auto px = filededup::parse_filename_date("PXL_20261227_203801123.MP");
+    ASSERT_TRUE(px.has_value());
+    expect_date(*px, 2026, 12, 27, 20, 38, 1);
+    auto sc = filededup::parse_filename_date("Screenshot_20261227-203801");
+    ASSERT_TRUE(sc.has_value());
+    expect_date(*sc, 2026, 12, 27, 20, 38, 1);
+    auto vid = filededup::parse_filename_date("VID_20261227_203801");
+    ASSERT_TRUE(vid.has_value());
+    expect_date(*vid, 2026, 12, 27, 20, 38, 1);
+}
+
+TEST(FilenameDateParseTest, DelimitedDateAndTime) {
+    auto a = filededup::parse_filename_date("2026-12-27_20-38-01_IMG_1234");
+    ASSERT_TRUE(a.has_value());
+    expect_date(*a, 2026, 12, 27, 20, 38, 1);
+    auto b = filededup::parse_filename_date("Photo 2026-12-27 20.38.01");
+    ASSERT_TRUE(b.has_value());
+    expect_date(*b, 2026, 12, 27, 20, 38, 1);
+    auto c = filededup::parse_filename_date("signal-2026-12-27-20-38-01-123");
+    ASSERT_TRUE(c.has_value());
+    expect_date(*c, 2026, 12, 27, 20, 38, 1);
+}
+
+TEST(FilenameDateParseTest, UnbrokenFourteenDigits) {
+    auto a = filededup::parse_filename_date("IMG20261227203801");
+    ASSERT_TRUE(a.has_value());
+    expect_date(*a, 2026, 12, 27, 20, 38, 1);
+    auto b = filededup::parse_filename_date("20261227203801000");
+    ASSERT_TRUE(b.has_value());
+    expect_date(*b, 2026, 12, 27, 20, 38, 1);
+}
+
+TEST(FilenameDateParseTest, NoTimestampRejected) {
+    EXPECT_FALSE(filededup::parse_filename_date("IMG_1234").has_value());
+    EXPECT_FALSE(filededup::parse_filename_date("IMG_12345").has_value());
+    EXPECT_FALSE(filededup::parse_filename_date("photo").has_value());
+}
+
+TEST(FilenameDateParseTest, LongNumericIdsDoNotFalseMatch) {
+    EXPECT_FALSE(filededup::parse_filename_date("123456789012345678").has_value());
+    EXPECT_FALSE(filededup::parse_filename_date("img_198601011234567890").has_value());
+}
+
+TEST(FilenameDateParseTest, CalendarValidation) {
+    EXPECT_FALSE(filededup::parse_filename_date("20260230_120000").has_value());   // 30 Feb
+    EXPECT_FALSE(filededup::parse_filename_date("20260229_120000").has_value());   // 2026 no leap
+    EXPECT_TRUE(filededup::parse_filename_date("20240229_120000").has_value());    // 2024 leap
+    EXPECT_FALSE(filededup::parse_filename_date("20260431_120000").has_value());   // 31 Apr
+    EXPECT_FALSE(filededup::parse_filename_date("20261301_120000").has_value());   // month 13
+    EXPECT_FALSE(filededup::parse_filename_date("20261227_246100").has_value());   // hour 24
+    EXPECT_FALSE(filededup::parse_filename_date("20261227_236000").has_value());   // min 60
+}
+
+TEST(FilenameDateParseTest, YearRangeValidation) {
+    EXPECT_FALSE(filededup::parse_filename_date("19001231_120000").has_value());
+    EXPECT_FALSE(filededup::parse_filename_date("19691231_235959").has_value());
+    EXPECT_TRUE(filededup::parse_filename_date("19700101_000000").has_value());
+    EXPECT_TRUE(filededup::parse_filename_date("20991231_235959").has_value());
+    EXPECT_FALSE(filededup::parse_filename_date("21000101_000000").has_value());
+}
+
+// ---------------------------------------------------------------------------
+// Integration tests: file_renamer --fill-date-from-filename (exiftool-gated)
+// ---------------------------------------------------------------------------
+
+class FilenameDateBackfillTest : public ::testing::Test {
+protected:
+    static std::atomic<unsigned> counter_;
+
+    fs::path dir_;
+    fs::path db_;
+    filededup::CatalogStore store_;
+
+    void SetUp() override {
+        dir_ = fs::temp_directory_path() /
+               ("filededup_backfill_test_" + std::to_string(::getpid()) + "_" +
+                std::to_string(counter_.fetch_add(1)));
+        fs::create_directories(dir_);
+        db_ = dir_ / "test.lmdb";
+        filededup::CatalogConfig cfg;
+        cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+        ASSERT_TRUE(store_.open(db_, cfg));
+    }
+
+    void TearDown() override {
+        store_.close();
+        std::error_code ec;
+        fs::remove_all(dir_, ec);
+    }
+
+    // Adds the tiny JPEG fixture to the catalog with a correct identity, and
+    // optionally a metadata record. Returns nullopt when setup fails.
+    std::optional<uint64_t> add_jpeg(const std::string& name,
+                                     const std::optional<std::string>& existing_date) {
+        const fs::path path = dir_ / name;
+        write_bytes(path, kTinyJpeg, sizeof(kTinyJpeg));
+        filededup::CatalogFileRecord rec;
+        rec.path = path.string();
+        rec.size_bytes = size_of(path);
+        rec.category = filededup::FileCategory::Image;
+        rec.metadata_state = filededup::MetadataState::Done;
+        rec.hash_state = filededup::HashState::Full;
+        auto digest = filededup::sha256_hex_to_raw(hex_sha256(path));
+        if (!digest.has_value()) return std::nullopt;
+        rec.has_full_sha256 = true;
+        rec.full_sha256 = *digest;
+        const auto id = store_.upsert_file(rec);
+        if (!id.has_value()) return std::nullopt;
+        if (existing_date.has_value()) {
+            filededup::CatalogMediaMetadata meta;
+            meta.file_id = *id;
+            meta.date_time_original = *existing_date;
+            meta.date_timezone_status = "unknown";
+            meta.non_null_field_count = 1;
+            meta.total_field_count = 15;
+            std::string err;
+            const bool ok = store_.with_write_txn(
+                [&](filededup::CatalogStore::WriteBatch& b) {
+                    std::string e;
+                    return b.put_metadata(meta, &e);
+                },
+                &err);
+            if (!ok) return std::nullopt;
+        }
+        return *id;
+    }
+
+    int run(const std::string& extra_args) {
+        return std::system((std::string(FILE_RENAMER_EXECUTABLE) + " --db " + db_.string() +
+                            " " + extra_args)
+                               .c_str());
+    }
+};
+
+std::atomic<unsigned> FilenameDateBackfillTest::counter_{0};
+
+TEST_F(FilenameDateBackfillTest, BackfillNoRenameWritesExifAndUpdatesCatalog) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path path = dir_ / "IMG_20261227_203801000.jpg";
+    const auto id_opt = add_jpeg("IMG_20261227_203801000.jpg", std::nullopt);
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+    const std::string before_hash = hex_sha256(path);
+
+    EXPECT_EQ(run("--fill-date-from-filename --no-rename"), 0);
+
+    // Embedded metadata on disk now carries the inferred capture date.
+    const auto chk = filededup::run_process_binary(
+        {"exiftool", "-j", "-n", "-DateTimeOriginal", path.string()});
+    ASSERT_EQ(chk.exit_code, 0);
+    std::string chk_text(reinterpret_cast<const char*>(chk.stdout_data.data()),
+                         chk.stdout_data.size());
+    EXPECT_NE(chk_text.find("2026:12:27 20:38:01"), std::string::npos);
+
+    // Catalog metadata and identity were updated atomically.
+    auto meta_rec = store_.get_metadata(id);
+    ASSERT_TRUE(meta_rec.has_value());
+    EXPECT_EQ(meta_rec->date_time_original, "2026:12:27 20:38:01");
+    EXPECT_EQ(meta_rec->raw_source, "exiftool");
+    auto file_rec = store_.get_file_by_id(id);
+    ASSERT_TRUE(file_rec.has_value());
+    EXPECT_EQ(file_rec->size_bytes, size_of(path));
+    EXPECT_GT(file_rec->size_bytes, static_cast<uint64_t>(sizeof(kTinyJpeg)));
+    ASSERT_TRUE(file_rec->has_full_sha256);
+    EXPECT_EQ(filededup::sha256_raw_to_hex(file_rec->full_sha256), hex_sha256(path));
+    EXPECT_NE(hex_sha256(path), before_hash);
+
+    // The file was NOT renamed.
+    EXPECT_TRUE(fs::exists(path));
+    EXPECT_TRUE(store_.check_integrity().ok);
+
+    // A second run is a no-op (date already present, not overwritten).
+    const std::string after_hash = hex_sha256(path);
+    EXPECT_EQ(run("--fill-date-from-filename --no-rename"), 0);
+    EXPECT_EQ(hex_sha256(path), after_hash);
+    EXPECT_EQ(store_.get_metadata(id)->date_time_original, "2026:12:27 20:38:01");
+}
+
+TEST_F(FilenameDateBackfillTest, BackfillThenRenameUsesUpdatedIdentity) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path old_path = dir_ / "IMG_20261227_203801000.jpg";
+    const fs::path new_path = dir_ / "2026-12-27_20-38-01_IMG_20261227_203801000.jpg";
+    const auto id_opt = add_jpeg("IMG_20261227_203801000.jpg", std::nullopt);
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+
+    EXPECT_EQ(run("--fill-date-from-filename"), 0);
+
+    EXPECT_FALSE(fs::exists(old_path));
+    EXPECT_TRUE(fs::exists(new_path));
+    auto file_rec = store_.get_file_by_id(id);
+    ASSERT_TRUE(file_rec.has_value());
+    EXPECT_EQ(file_rec->path, new_path.string());
+    ASSERT_TRUE(file_rec->has_full_sha256);
+    EXPECT_EQ(filededup::sha256_raw_to_hex(file_rec->full_sha256), hex_sha256(new_path));
+    auto meta_rec = store_.get_metadata(id);
+    ASSERT_TRUE(meta_rec.has_value());
+    EXPECT_EQ(meta_rec->date_time_original, "2026:12:27 20:38:01");
+    EXPECT_TRUE(store_.check_integrity().ok);
+
+    // Re-running does not double-prefix.
+    EXPECT_EQ(run("--fill-date-from-filename"), 0);
+    EXPECT_TRUE(fs::exists(new_path));
+    EXPECT_FALSE(fs::exists(dir_ / "2026-12-27_20-38-01_2026-12-27_20-38-01_IMG_20261227_203801000.jpg"));
+}
+
+TEST_F(FilenameDateBackfillTest, DryRunModifiesNeitherFileNorCatalog) {
+    const fs::path path = dir_ / "IMG_20261227_203801000.jpg";
+    const auto id_opt = add_jpeg("IMG_20261227_203801000.jpg", std::nullopt);
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+    const std::string before_hash = hex_sha256(path);
+
+    EXPECT_EQ(run("--fill-date-from-filename --dry-run"), 0);
+
+    EXPECT_EQ(hex_sha256(path), before_hash);
+    EXPECT_EQ(size_of(path), static_cast<uint64_t>(sizeof(kTinyJpeg)));
+    auto meta_rec = store_.get_metadata(id);
+    EXPECT_TRUE(!meta_rec.has_value() || meta_rec->date_time_original.empty());
+    EXPECT_TRUE(fs::exists(path));
+}
+
+TEST_F(FilenameDateBackfillTest, DefaultRunWithoutFlagLeavesEmbeddedMetadataAlone) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path path = dir_ / "IMG_20261227_203801000.jpg";
+    const auto id_opt = add_jpeg("IMG_20261227_203801000.jpg", std::nullopt);
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+    const std::string before_hash = hex_sha256(path);
+
+    EXPECT_EQ(run("--suggestions " + (dir_ / "sug.json").string()), 0);
+
+    EXPECT_EQ(hex_sha256(path), before_hash);
+    auto meta_rec = store_.get_metadata(id);
+    EXPECT_TRUE(!meta_rec.has_value() || meta_rec->date_time_original.empty());
+}
+
+TEST_F(FilenameDateBackfillTest, ExistingCatalogDateIsNeverOverwritten) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path path = dir_ / "IMG_20261227_203801000.jpg";
+    const auto id_opt = add_jpeg("IMG_20261227_203801000.jpg",
+                                 std::string("2024:01:02 03:04:05"));
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+    const std::string before_hash = hex_sha256(path);
+
+    EXPECT_EQ(run("--fill-date-from-filename --no-rename"), 0);
+
+    EXPECT_EQ(store_.get_metadata(id)->date_time_original, "2024:01:02 03:04:05");
+    EXPECT_EQ(hex_sha256(path), before_hash);
+}
+
+TEST_F(FilenameDateBackfillTest, NonMediaFilesAreSkipped) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path path = dir_ / "IMG_20261227_203801000.txt";
+    {
+        std::ofstream ofs(path);
+        ofs << "not media at all\n";
+    }
+    filededup::CatalogFileRecord rec;
+    rec.path = path.string();
+    rec.size_bytes = size_of(path);
+    rec.category = filededup::FileCategory::Other;
+    auto digest = filededup::sha256_hex_to_raw(hex_sha256(path));
+    ASSERT_TRUE(digest.has_value());
+    rec.has_full_sha256 = true;
+    rec.full_sha256 = *digest;
+    rec.hash_state = filededup::HashState::Full;
+    ASSERT_TRUE(store_.upsert_file(rec).has_value());
+    const std::string before_hash = hex_sha256(path);
+
+    EXPECT_EQ(run("--fill-date-from-filename --no-rename"), 0);
+
+    EXPECT_EQ(hex_sha256(path), before_hash);
+}
+
+TEST_F(FilenameDateBackfillTest, NoRenameWithoutFillFlagIsAUsageError) {
+    EXPECT_EQ(run("--no-rename"), 2 << 8);  // std::system encodes exit code << 8
+}

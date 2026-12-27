@@ -249,7 +249,7 @@ std::vector<ExtractionOutput> extract_chunk(const std::vector<ExtractionInput>& 
             auto h = get_field(out.exif, {"ImageHeight", "ExifImageHeight"});
             if (!w.is_null()) meta["width"] = w;
             if (!h.is_null()) meta["height"] = h;
-            auto dto = get_field(out.exif, {"DateTimeOriginal"});
+            auto dto = get_field(out.exif, {"DateTimeOriginal", "CreateDate", "MediaCreateDate", "CreationDate"});
             if (!dto.is_null()) meta["date_time_original"] = dto;
             auto make = get_field(out.exif, {"Make"});
             if (!make.is_null()) meta["make"] = make;

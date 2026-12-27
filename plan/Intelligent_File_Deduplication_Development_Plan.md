@@ -294,6 +294,7 @@ Default naming format: `YYYY-MM-DD_hh-mm-ss_original-name.extension`.
 
 **Missing-date suggestion log:** Generate a machine-readable `rename_suggestions.json` by default (or store suggestions in the selected LMDB catalog). Each entry records `file_id`, current path, reason no selected date was available, candidate name, candidate date source (such as filesystem creation time), and that the candidate is a suggestion only. The reporter summarizes the suggestion count. Suggestions do not mutate files or catalog paths.
 
+**Filename-derived capture-date backfill (implemented, opt-in):** `--fill-date-from-filename` (off by default) infers a capture date from a timestamp embedded in the filename of image/video files (e.g. `IMG_20261227_203801000.jpg` → `2026:12:27 20:38:01`; arbitrary prefix/suffix ignored via digit-boundary regex tiers, strict calendar/leap-year validation, `core/filename_date.*`). When the file's `date_time_original` is empty in both the catalog and the file's embedded metadata, the inferred date is written into the file via `exiftool` (sibling temp copy + read-back verification + atomic replace; proprietary RAW formats and read-only containers are skipped), and the catalog is atomically updated (metadata date, size, mtime/inode, full SHA-256) with a `metadata_backfill` audit operation. Existing dates are never overwritten. `--no-rename` restricts a run to backfill only; `--dry-run` previews without running `exiftool`. Because file bytes and hashes change, run duplicate detection before (or re-run it after) backfilling.
 
 Example usage:
 ```bash
@@ -306,6 +307,12 @@ Example usage:
 
 # Explicitly use filesystem creation time instead of embedded capture dates
 ./build/file_renamer --db filededup.lmdb --date-source filesystem-created
+
+# Backfill missing capture dates from filename timestamps and rename (image/video only)
+./build/file_renamer --db filededup.lmdb --fill-date-from-filename
+
+# Backfill missing capture dates without renaming
+./build/file_renamer --db filededup.lmdb --fill-date-from-filename --no-rename
 ```
 
 
@@ -603,7 +610,7 @@ On startup, reconcile every nonterminal operation before retrying work. If the s
 
 ### C. Preserve original metadata
 
-Renaming and moving files should not alter embedded metadata.
+Renaming and moving files should not alter embedded metadata. Explicit opt-in exception: `file_renamer --fill-date-from-filename` writes an inferred capture date into image/video files whose embedded capture date is empty, and refreshes the catalog's size/SHA-256 identity in the same transaction (see §3.6).
 
 ### D. Support interrupted workflows
 

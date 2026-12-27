@@ -38,6 +38,7 @@ add_library(filededup_foundation STATIC
     core/config.cpp
     core/json_interface.cpp
     core/progress_writer.cpp
+    core/filename_date.cpp
 )
 target_include_directories(filededup_foundation PUBLIC
     ${CMAKE_SOURCE_DIR}/core
@@ -102,7 +103,7 @@ target_include_directories(file_organizer PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(file_organizer PRIVATE filededup_foundation)
 add_executable(file_renamer tools/file_renamer.cpp)
 target_include_directories(file_renamer PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(file_renamer PRIVATE filededup_foundation)
+target_link_libraries(file_renamer PRIVATE filededup_foundation filededup_hashing)
 add_executable(reporter tools/reporter.cpp)
 target_include_directories(reporter PRIVATE ${CMAKE_SOURCE_DIR}/include)
 
@@ -242,6 +243,16 @@ if(BUILD_TESTING)
         )
         add_dependencies(test_reporter_listing reporter)
         gtest_discover_tests(test_reporter_listing)
+
+        add_executable(test_filename_date tests/test_filename_date.cpp)
+        target_link_libraries(test_filename_date PRIVATE catalog_store filededup_foundation filededup_hashing GTest::gtest_main)
+        target_compile_definitions(test_filename_date PRIVATE
+            FILEDEDUP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+            FILEDEDUP_HAVE_CATALOG_STORE=1
+            FILE_RENAMER_EXECUTABLE="$<TARGET_FILE:file_renamer>"
+        )
+        add_dependencies(test_filename_date file_renamer)
+        gtest_discover_tests(test_filename_date)
     endif()
 endif()
 
