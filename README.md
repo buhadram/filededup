@@ -174,14 +174,14 @@ Commands below use `./build/<tool>` for running directly from the build tree. Af
 - `--io-retries <N>` — bounded retries for transient `ESTALE`/network errors (default: `3`)
 - `--io-retry-delay-ms <N>` — initial backoff delay between retries (default: `100`)
 - `--hash` — compute SHA-256 content hashes during scan
-- `--threads <N>` — worker threads for hashing (default: `1`)
+- `--threads <N>` — worker-thread limit for local-file hashing (default: `1`); network files always use one worker
 - `--workflow-id <id>` — override generated workflow identifier
 - `--log-level <debug|info|warn|error>` — log verbosity (default: `info`)
 - `--log-file <path>` — append structured logs to file
 
 In LMDB mode, scans perform incremental `(device_id, inode, size_bytes, mtime_ns)` diffing to skip unchanged files, reset modified files to `pending`, and update moved/renamed paths while preserving `file_id`.
 
-On CIFS/SMB or NFS mounts, `device_id`/inode values are remount-volatile and CIFS mounts without `serverino` synthesize ephemeral inodes. In network filesystem mode the scanner matches unchanged files by `(path, size_bytes, mtime_ns)`, disables cross-remount `(device_id, inode)` rename heuristics, retries transient `ESTALE`/network errors with bounded backoff, and aborts a root cleanly on repeated mount-outage errors instead of hanging or falsely treating files as deleted. Keep the LMDB catalog on local storage (never on the network share).
+On CIFS/SMB or NFS mounts, `device_id`/inode values are remount-volatile and CIFS mounts without `serverino` synthesize ephemeral inodes. In network filesystem mode the scanner matches unchanged files by `(path, size_bytes, mtime_ns)`, disables cross-remount `(device_id, inode)` rename heuristics, retries transient `ESTALE`/network errors with bounded backoff, and aborts a root cleanly on repeated mount-outage errors instead of hanging or falsely treating files as deleted. Network files use 4 MiB hash read buffers and one hashing worker. In mixed local/network scans, local files retain the `--threads` limit and the local/network groups run separately. Keep the LMDB catalog on local storage (never on the network share).
 
 ### 2. Metadata Extractor (`build/metadata_extractor`)
 

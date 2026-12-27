@@ -22,6 +22,26 @@ ProcessResult run_process_binary(const std::vector<std::string>& args);
 void parallel_for(std::size_t count, std::size_t num_threads,
                   const std::function<void(std::size_t)>& fn);
 
+// Network-mounted files are hashed serially to avoid NAS disk thrashing and
+// SMB/NFS connection timeouts, independently of the local worker limit.
+inline constexpr std::size_t kNetworkHashThreads = 1;
+
+struct HashWorkPartition {
+    std::vector<std::size_t> local_indices;
+    std::vector<std::size_t> network_indices;
+};
+
+// Partitions original work-item indices using is_network(index).
+HashWorkPartition partition_hash_work(
+    std::size_t count,
+    const std::function<bool(std::size_t)>& is_network);
+
+// Runs local work with up to local_threads workers, then runs network work
+// serially. The groups never overlap; fn receives the original work-item index.
+void parallel_for_hash_work(const HashWorkPartition& work,
+                            std::size_t local_threads,
+                            const std::function<void(std::size_t)>& fn);
+
 // SHA-256 helpers (OpenSSL EVP when available, pure C++ FIPS 180-4 fallback otherwise).
 bool is_valid_sha256_hex(const std::string& hex);
 std::string sha256_bytes(const uint8_t* data, std::size_t len);

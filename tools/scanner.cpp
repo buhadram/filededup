@@ -276,7 +276,7 @@ void print_usage() {
         << "  --io-retries <N>         Retries for transient ESTALE/network errors (default: 3)\n"
         << "  --io-retry-delay-ms <N>  Initial backoff delay between retries (default: 100)\n"
         << "  --hash                   Compute SHA-256 content hashes during scan\n"
-        << "  --threads <N>            Worker threads for hashing (default: 1)\n"
+        << "  --threads <N>            Local-file hashing workers; network files use 1 (default: 1)\n"
         << "  --workflow-id <id>       Override generated workflow identifier\n"
         << "  --log-level <level>      Log level: debug|info|warn|error (default: info)\n"
         << "  --log-file <path>        Append logs to file\n"
@@ -806,7 +806,7 @@ int main(int argc, char** argv) {
         struct PendingWrite {
             filededup::CatalogFileRecord record;
             bool needs_hash = false;
-            bool network_fs = false;  // On a CIFS/NFS mount: use a larger hash read buffer.
+            bool network_fs = false;  // On CIFS/NFS: larger read buffer and one hash worker.
             std::string hash_error;
         };
         std::vector<PendingWrite> to_write;
@@ -944,10 +944,22 @@ int main(int argc, char** argv) {
         }
 
         if (!hash_indices.empty()) {
-            logger.info("scanner", "Computing SHA-256 hashes for " +
-                                   std::to_string(hash_indices.size()) + " file(s) using " +
-                                   std::to_string(config.threads) + " thread(s)");
-            filededup::parallel_for(hash_indices.size(), config.threads, [&](std::size_t k) {
+            const auto hash_work = filededup::partition_hash_work(
+                hash_indices.size(), [&](std::size_t k) {
+                    return to_write[hash_indices[k]].network_fs;
+                });
+            logger.info(
+                "scanner",
+                "Computing SHA-256 hashes: total=" + std::to_string(hash_indices.size()) +
+                    " local=" + std::to_string(hash_work.local_indices.size()) +
+                    " local_threads=" +
+                    (hash_work.local_indices.empty() ? "0" : std::to_string(config.threads)) +
+                    " network=" + std::to_string(hash_work.network_indices.size()) +
+                    " network_threads=" +
+                    (hash_work.network_indices.empty()
+                         ? "0"
+                         : std::to_string(filededup::kNetworkHashThreads)));
+            filededup::parallel_for_hash_work(hash_work, config.threads, [&](std::size_t k) {
                 PendingWrite& pw = to_write[hash_indices[k]];
                 std::string hash_err;
                 auto hex = filededup::sha256_file_full(
@@ -1055,10 +1067,20 @@ int main(int argc, char** argv) {
 
     // JSON mode (--storage json)
     if (config.compute_hash && !entries.empty()) {
-        logger.info("scanner", "Computing SHA-256 hashes for " +
-                               std::to_string(entries.size()) + " files using " +
-                               std::to_string(config.threads) + " thread(s)");
-        filededup::parallel_for(entries.size(), config.threads, [&](std::size_t idx) {
+        const auto hash_work = filededup::partition_hash_work(
+            entries.size(), [&](std::size_t idx) { return entries[idx].network_fs; });
+        logger.info(
+            "scanner",
+            "Computing SHA-256 hashes: total=" + std::to_string(entries.size()) +
+                " local=" + std::to_string(hash_work.local_indices.size()) +
+                " local_threads=" +
+                (hash_work.local_indices.empty() ? "0" : std::to_string(config.threads)) +
+                " network=" + std::to_string(hash_work.network_indices.size()) +
+                " network_threads=" +
+                (hash_work.network_indices.empty()
+                     ? "0"
+                     : std::to_string(filededup::kNetworkHashThreads)));
+        filededup::parallel_for_hash_work(hash_work, config.threads, [&](std::size_t idx) {
             std::string hash_err;
             auto digest = filededup::sha256_file_full(
                 entries[idx].abs_path,

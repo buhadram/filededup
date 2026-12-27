@@ -1,19 +1,22 @@
 #include <gtest/gtest.h>
 #include "config.hpp"
+#include "hashing.hpp"
 #include "json.hpp"
 #include "json_interface.hpp"
 #include "logger.hpp"
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 #include "catalog_store.hpp"
-#include "hashing.hpp"
 #include "operation_journal.hpp"
 #endif
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -510,6 +513,69 @@ TEST_F(FileDedupCliTest, ScannerRejectsCombiningIncludeAndIgnoreEadir) {
     EXPECT_EQ(std::system(cmd.c_str()) >> 8, 2);
 }
 
+TEST_F(FileDedupCliTest, NetworkAwareHashWorkPartitionsAndSerializesNetworkItems) {
+    const auto work = filededup::partition_hash_work(8, [](std::size_t idx) {
+        return idx % 2 != 0;
+    });
+    EXPECT_EQ(work.local_indices, (std::vector<std::size_t>{0, 2, 4, 6}));
+    EXPECT_EQ(work.network_indices, (std::vector<std::size_t>{1, 3, 5, 7}));
+
+    std::array<int, 8> visits{};
+    std::atomic<int> local_active{0};
+    std::atomic<int> network_active{0};
+    std::atomic<int> local_peak{0};
+    std::atomic<int> network_peak{0};
+    const auto update_peak = [](std::atomic<int>& peak, int value) {
+        int previous = peak.load();
+        while (previous < value && !peak.compare_exchange_weak(previous, value)) {
+        }
+    };
+
+    filededup::parallel_for_hash_work(work, 4, [&](std::size_t idx) {
+        ++visits[idx];  // Each original index is scheduled exactly once.
+        auto& active = idx % 2 != 0 ? network_active : local_active;
+        auto& peak = idx % 2 != 0 ? network_peak : local_peak;
+        update_peak(peak, active.fetch_add(1) + 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        active.fetch_sub(1);
+    });
+
+    for (const int count : visits) {
+        EXPECT_EQ(count, 1);
+    }
+    EXPECT_GE(local_peak.load(), 1);
+    EXPECT_LE(local_peak.load(), 4);
+    EXPECT_EQ(network_peak.load(), 1);
+}
+
+TEST_F(FileDedupCliTest, ScannerReportsNetworkAndLocalHashConcurrency) {
+    const fs::path root = temp_dir / "root";
+    fs::create_directories(root);
+    std::ofstream(root / "a.txt") << "a";
+    std::ofstream(root / "b.txt") << "b";
+
+    const auto run_scan = [&](const std::string& mode) {
+        const fs::path output = temp_dir / ("inventory_" + mode + ".json");
+        const fs::path log = temp_dir / ("scan_" + mode + ".log");
+        const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+            " " + shell_quote(root.string()) +
+            " --storage json --network-fs " + mode +
+            " --hash --threads 4 --output " + shell_quote(output.string()) +
+            " --log-file " + shell_quote(log.string());
+        EXPECT_EQ(std::system(cmd.c_str()), 0);
+
+        std::ifstream log_stream(log);
+        return std::string((std::istreambuf_iterator<char>(log_stream)), {});
+    };
+
+    EXPECT_NE(run_scan("on").find(
+                  "total=2 local=0 local_threads=0 network=2 network_threads=1"),
+              std::string::npos);
+    EXPECT_NE(run_scan("off").find(
+                  "total=2 local=2 local_threads=4 network=0 network_threads=0"),
+              std::string::npos);
+}
+
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 TEST_F(FileDedupCliTest, DefaultLmdbModeFailsClearlyWhenCatalogMissingWithoutCreatingIt) {
     const fs::path root = temp_dir / "src";
@@ -647,6 +713,37 @@ TEST_F(FileDedupCliTest, LmdbScannerNetworkFsModeDisablesDevInodeRenameMatching)
     const std::string text((std::istreambuf_iterator<char>(ofs)), {});
     EXPECT_NE(text.find("moved=0"), std::string::npos);
     EXPECT_NE(text.find("added=1"), std::string::npos);
+}
+
+TEST_F(FileDedupCliTest, LmdbScannerLimitsNetworkHashWorkers) {
+    const fs::path root = temp_dir / "archive";
+    const fs::path db = temp_dir / "catalog.lmdb";
+    const fs::path log = temp_dir / "scan.log";
+    fs::create_directories(root);
+    std::ofstream(root / "a.txt") << "a";
+    std::ofstream(root / "b.txt") << "b";
+
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog init --db " +
+                           shell_quote(db.string())).c_str()), 0);
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
+                           shell_quote(root.string()) + " --db " + shell_quote(db.string()) +
+                           " --network-fs on --hash --threads 4 --log-file " +
+                           shell_quote(log.string())).c_str()), 0);
+
+    std::ifstream log_stream(log);
+    const std::string log_text((std::istreambuf_iterator<char>(log_stream)), {});
+    EXPECT_NE(log_text.find(
+                  "total=2 local=0 local_threads=0 network=2 network_threads=1"),
+              std::string::npos);
+
+    filededup::CatalogStore store;
+    ASSERT_TRUE(store.open(db));
+    ASSERT_EQ(store.count_files(), 2u);
+    for (const char* name : {"a.txt", "b.txt"}) {
+        const auto record = store.find_file_by_path((root / name).string());
+        ASSERT_TRUE(record.has_value()) << name;
+        EXPECT_TRUE(record->has_full_sha256) << name;
+    }
 }
 
 TEST_F(FileDedupCliTest, Sha256FileFullSupportsCustomReadBufferSize) {

@@ -536,6 +536,32 @@ void parallel_for(std::size_t count, std::size_t num_threads,
     for (auto& t : threads) t.join();
 }
 
+HashWorkPartition partition_hash_work(
+    std::size_t count,
+    const std::function<bool(std::size_t)>& is_network) {
+    HashWorkPartition work;
+    for (std::size_t idx = 0; idx < count; ++idx) {
+        if (is_network(idx)) {
+            work.network_indices.push_back(idx);
+        } else {
+            work.local_indices.push_back(idx);
+        }
+    }
+    return work;
+}
+
+void parallel_for_hash_work(const HashWorkPartition& work,
+                            std::size_t local_threads,
+                            const std::function<void(std::size_t)>& fn) {
+    parallel_for(work.local_indices.size(), local_threads, [&](std::size_t pos) {
+        fn(work.local_indices[pos]);
+    });
+    // Keep network hashing serial even when the caller requested more local workers.
+    for (const std::size_t idx : work.network_indices) {
+        fn(idx);
+    }
+}
+
 bool is_valid_sha256_hex(const std::string& hex) {
     if (hex.size() != 64) return false;
     for (unsigned char c : hex) {
