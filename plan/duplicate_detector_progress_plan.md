@@ -174,7 +174,9 @@ The work is split into five phases. Each phase ends in a working, testable state
 **Implemented:** both storage modes accept `--progress-file` and report loading/detection/final or failed states, with final groups and errors. New CLI tests cover both modes; a live LMDB run was also sampled through the web service. The engine was not changed.
 
 
-**What:** Add the `progress` callback to `DetectorConfig`, the `StageProgress` helper with the RAII guard, and instrument every parallel stage in both engine forms.
+**Decision recorded:** Phase 4 is deliberately **not implemented**. The user chose lifecycle monitoring plus live error reporting (Phase 5) without per-stage counters. Revisit this phase only if users need the current stage name, per-stage `done/total` counts, a moving stage progress bar, or more frequent proof that detection is advancing.
+
+**Future scope (unchanged):** Add a separate `progress` callback to `DetectorConfig`, the `StageProgress` helper with the RAII guard, and instrument every parallel stage in both engine forms. The existing `error_progress` callback implemented for Phase 5 is intentionally narrower and does **not** provide stage counters or constitute Phase 4.
 
 **Why high risk:**
 - **Performance.** The callback fires once per completed item from worker threads, each time taking a lock. This runs in the same code paths measured by `benchmark_catalog`, including the 100k-image detector scaling check. A careless implementation slows the detector down for everyone, even without `--progress-file`.
@@ -214,19 +216,21 @@ The work is split into five phases. Each phase ends in a working, testable state
 
 ### Phase 5 — Live errors, docs, and final verification — MEDIUM RISK
 
-**What:** Decide how the live `errors` count is reported, write the README sections, and run the full verification list.
+**Implemented behavior:** Both JSON and LMDB engine forms report their existing cumulative error count through an optional `DetectorConfig::error_progress` callback immediately after appending each error. Calls remain serialized by the existing `errors_mutex`; monitoring exceptions are caught so they cannot affect detection. The CLI installs the callback only when `--progress-file` is enabled, and lifecycle updates no longer reset the count to zero. Final `groups_found` and `errors` still come from the manifest.
 
-**Why medium risk:**
-- The documentation work itself is low risk.
-- The open question is the live error count. Reporting it accurately means either extending the engine callback with an error event, or accepting that `errors` is only final. Extending the callback touches the same engine code as Phase 4, which is why this is not rated low.
-- Verification includes performance measurement, which can send work back to Phase 4.
+**Risk controls applied:**
+- Only the two centralized `record_error` lambdas changed; hashing, grouping, comparisons, and persistence were untouched.
+- No callback executes for successful files, and ordinary CLI runs without progress reporting do not install one.
+- Atomic progress writes remain throttled even during error bursts; error-callback bookkeeping itself still adds overhead in pathological error-heavy runs. On the 50,000-missing-file verification workload, the best of three runs was 0.484 s without progress and 0.594 s with progress (about 23% overhead). Successful files invoke no error callback, and runs without `--progress-file` do not install it.
+- Unit tests cover JSON and LMDB callback counts, final manifest agreement, and containment of a callback exception.
+- A live 50,000-error JSON run was sampled through `/api/status`; nonzero error counts were observed while status was still `detecting`, and the final count matched all 50,000 manifest errors.
 
-**Recommendation:** report `errors` at completion only, unless live error counts turn out to be important. This keeps Phase 5 low risk in practice and avoids another engine change.
+**Documentation and verification:** README usage, API fields, statuses, limitations, and the deferred Phase 4 reference are updated. The complete test suite passes with 100 tests.
 
-**Gate:** full test suite passes, live multi-tool verification passes, overhead is measured and acceptable, and the documented behavior matches what the tools actually write.
+**Remaining limitation:** the live count includes the error categories the engine already records; it does not invent new errors or provide per-stage progress.
 
-## Suggested stopping points
+## Current stopping point and future reconsideration
 
-- **After Phase 3:** you already get live status and final results for the detector, with only low-risk changes. This is a reasonable place to stop if per-stage counters are not needed.
-- **After Phase 4:** full per-stage progress, which is the complete feature. Only proceed here if the Phase 3 counters prove insufficient.
-- **Phase 5** finishes the documentation and verification either way.
+- **Current implementation:** Phases 1–3 and Phase 5 are complete. Both storage modes provide lifecycle monitoring, live cumulative error counts, and final duplicate-group totals.
+- **Deferred:** Phase 4 is not scheduled. Its detailed design, risks, mitigations, and verification gate remain recorded above for future use.
+- **When to reconsider Phase 4:** if lifecycle status and live errors are insufficient because long runs need stage names, exact per-stage counters, or progress bars. Until then, do not add per-item success callbacks or modify the parallel detection loops.
