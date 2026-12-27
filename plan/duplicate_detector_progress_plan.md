@@ -161,19 +161,9 @@ The work is split into five phases. Each phase ends in a working, testable state
 
 **Implemented:** the dashboard displays the tool, dynamic counter/current-item labels, optional totals and progress bar, and detector `groups_found`, with legacy scanner fallbacks. Live detector API/dashboard checks and JavaScript syntax validation pass.
 
-### Phase 3 — Detector CLI wiring without engine changes — LOW RISK
+## Phase 3 — Detector CLI wiring without engine changes — LOW RISK
 
-**What:** Add `--progress-file` to `duplicate_detector`, create the writer, and report `loading`, then a single `detecting` state with an unknown total, then `saving`, then the final status with `groups_found` and `errors`. In the low-risk CLI-only implementation, `saving` is visible in JSON mode; LMDB saving happens inside the uninstrumented engine and therefore remains part of `detecting`.
-
-**Why low risk:**
-- The engine is not touched. Only the CLI writes progress, around the existing `run(...)` call.
-- Even this limited form is useful: the user sees that detection started, that it is still running, and the final result.
-- This phase also settles the `errors` and `groups_found` fields, because the CLI reads them from the returned manifest at the end.
-
-**What could still go wrong:** `detecting` shows no counter, which is a worse experience than the scanner's. That is accepted for this phase and fixed in Phase 4.
-
-**Gate:** both LMDB and JSON runs produce a progress file with the correct final status, `groups_found`, and `errors`.
-
+**What:** Add `--progress-file` to `duplicate_detector`, create the writer, and report `loading`, then a single `detecting` state with an unknown total, then `saving`, then the final status with `groups_found` and `errors`.
 **Implemented:** both storage modes accept `--progress-file` and report loading/detection/final or failed states, with final groups and errors. New CLI tests cover both modes; a live LMDB run was also sampled through the web service. The engine was not changed.
 
 ### Phase 4 — Engine stage instrumentation — HIGH RISK — FUTURE / NOT IMPLEMENTED
@@ -181,6 +171,8 @@ The work is split into five phases. Each phase ends in a working, testable state
 **Decision recorded:** Phase 4 is deliberately **not implemented**. The user chose lifecycle monitoring plus live error reporting (Phase 5) without per-stage counters. Revisit this phase only if users need the current stage name, per-stage `done/total` counts, a moving stage progress bar, or more frequent proof that detection is advancing.
 
 **Future scope (unchanged):** Add a separate `progress` callback to `DetectorConfig`, the `StageProgress` helper with the RAII guard, and instrument every parallel stage in both engine forms. The existing `error_progress` callback implemented for Phase 5 is intentionally narrower and does **not** provide stage counters or constitute Phase 4.
+
+**What:** Add the `progress` callback to `DetectorConfig`, the `StageProgress` helper with the RAII guard, and instrument every parallel stage in both engine forms.
 
 **Why high risk:**
 - **Performance.** The callback fires once per completed item from worker threads, each time taking a lock. This runs in the same code paths measured by `benchmark_catalog`, including the 100k-image detector scaling check. A careless implementation slows the detector down for everyone, even without `--progress-file`.
@@ -217,3 +209,22 @@ The work is split into five phases. Each phase ends in a working, testable state
 - **Current implementation:** Phases 1–3 and Phase 5 are complete. Both storage modes provide lifecycle monitoring, live cumulative error counts, and final duplicate-group totals.
 - **Deferred:** Phase 4 is not scheduled. Its detailed design, risks, mitigations, and verification gate remain recorded above for future use.
 - **When to reconsider Phase 4:** if lifecycle status and live errors are insufficient because long runs need stage names, exact per-stage counters, or progress bars. Until then, do not add per-item success callbacks or modify the parallel detection loops.
+
+### Phase 5 — Live errors, docs, and final verification — MEDIUM RISK
+
+**What:** Decide how the live `errors` count is reported, write the README sections, and run the full verification list.
+
+**Why medium risk:**
+- The documentation work itself is low risk.
+- The open question is the live error count. Reporting it accurately means either extending the engine callback with an error event, or accepting that `errors` is only final. Extending the callback touches the same engine code as Phase 4, which is why this is not rated low.
+- Verification includes performance measurement, which can send work back to Phase 4.
+
+**Recommendation:** report `errors` at completion only, unless live error counts turn out to be important. This keeps Phase 5 low risk in practice and avoids another engine change.
+
+**Gate:** full test suite passes, live multi-tool verification passes, overhead is measured and acceptable, and the documented behavior matches what the tools actually write.
+
+## Suggested stopping points
+
+- **After Phase 3:** you already get live status and final results for the detector, with only low-risk changes. This is a reasonable place to stop if per-stage counters are not needed.
+- **After Phase 4:** full per-stage progress, which is the complete feature. Only proceed here if the Phase 3 counters prove insufficient.
+- **Phase 5** finishes the documentation and verification either way.
