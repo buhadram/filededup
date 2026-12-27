@@ -456,7 +456,16 @@ int main(int argc, char** argv) {
     manifest["tool"] = "duplicate_evaluator";
     manifest["recommendations"] = recs;
     std::ofstream ofs(out);
+    if (!ofs) {
+        std::cerr << "Cannot write output file: " << out << "\n";
+        return 1;
+    }
     ofs << manifest.dump(2) << "\n";
+    ofs.close();
+    if (!ofs) {
+        std::cerr << "Failed writing output file: " << out << "\n";
+        return 1;
+    }
     std::cout << "Evaluated " << recs.size() << " groups -> " << out << "\n";
     return 0;
 }

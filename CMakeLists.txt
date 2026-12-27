@@ -181,7 +181,9 @@ if(BUILD_TESTING)
     target_compile_definitions(filededup_tests PRIVATE
         FILEDEDUP_EXECUTABLE="$<TARGET_FILE:filededup>"
         FILEDEDUP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        DUPLICATE_EVALUATOR_EXECUTABLE="$<TARGET_FILE:duplicate_evaluator>"
     )
+    add_dependencies(filededup_tests duplicate_evaluator)
     if(HAVE_METADATA_EXTRACTOR)
         target_compile_definitions(filededup_tests PRIVATE
             METADATA_EXTRACTOR_EXECUTABLE="$<TARGET_FILE:metadata_extractor>"
@@ -207,7 +209,6 @@ if(BUILD_TESTING)
             JSON_TO_DB_EXECUTABLE="$<TARGET_FILE:json_to_db>"
             BENCHMARK_CATALOG_EXECUTABLE="$<TARGET_FILE:benchmark_catalog>"
             DUPLICATE_DETECTOR_EXECUTABLE="$<TARGET_FILE:duplicate_detector>"
-            DUPLICATE_EVALUATOR_EXECUTABLE="$<TARGET_FILE:duplicate_evaluator>"
             FILE_ORGANIZER_EXECUTABLE="$<TARGET_FILE:file_organizer>"
             FILE_RENAMER_EXECUTABLE="$<TARGET_FILE:file_renamer>"
             REPORTER_EXECUTABLE="$<TARGET_FILE:reporter>"
@@ -216,7 +217,6 @@ if(BUILD_TESTING)
             json_to_db
             benchmark_catalog
             duplicate_detector
-            duplicate_evaluator
             file_organizer
             file_renamer
             reporter

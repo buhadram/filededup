@@ -316,6 +316,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     ofs << manifest.dump(2) << "\n";
+    ofs.close();
+    if (!ofs) {
+        std::cerr << "Failed writing output file: " << out_path << "\n";
+        fail("Writing duplicate groups", manifest["summary"].value("errors", std::size_t{0}) + 1,
+             manifest["summary"].value("total_groups", std::size_t{0}));
+        return 1;
+    }
 
     complete(manifest);
     const auto& s = manifest["summary"];

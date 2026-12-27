@@ -861,6 +861,37 @@ TEST_F(DuplicateDetectorTest, CliProgressPreservesFinalLiveErrorCount) {
     EXPECT_EQ(progress.at("groups_found"), 0);
 }
 
+TEST_F(DuplicateDetectorTest, CliReportsFailedProgressWhenJsonOutputFlushFails) {
+    const fs::path dev_full = "/dev/full";
+    if (!fs::exists(dev_full)) GTEST_SKIP() << "/dev/full is unavailable";
+
+    const fs::path inv_path = temp_dir / "flush_failure_inventory.json";
+    std::ofstream(inv_path) << json{
+        {"schema_version", "1.0"},
+        {"files", json::array()},
+    }.dump(2);
+    const fs::path progress_path = temp_dir / "flush_failure_progress.json";
+    const fs::path stderr_path = temp_dir / "flush_failure_stderr.txt";
+    const std::string command = shell_quote(DUPLICATE_DETECTOR_EXECUTABLE) +
+        " --storage json --exact-only --inventory " + shell_quote(inv_path.string()) +
+        " --output " + shell_quote(dev_full.string()) +
+        " --progress-file " + shell_quote(progress_path.string()) +
+        " 2> " + shell_quote(stderr_path.string());
+    EXPECT_NE(std::system(command.c_str()), 0);
+
+    std::ifstream progress_file(progress_path);
+    ASSERT_TRUE(progress_file.is_open());
+    const json progress = json::parse(progress_file);
+    EXPECT_EQ(progress.at("status"), "failed");
+    EXPECT_EQ(progress.at("current_item"), "Writing duplicate groups");
+    EXPECT_EQ(progress.at("errors"), 1);
+    EXPECT_EQ(progress.at("groups_found"), 0);
+
+    std::ifstream stderr_file(stderr_path);
+    const std::string stderr_text((std::istreambuf_iterator<char>(stderr_file)), {});
+    EXPECT_NE(stderr_text.find("Failed writing output file"), std::string::npos);
+}
+
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 TEST_F(DuplicateDetectorTest, LmdbDefaultModeFailsClearlyWhenCatalogMissingWithoutCreatingIt) {
     const fs::path missing_db = temp_dir / "missing_dup.lmdb";

@@ -1402,6 +1402,36 @@ TEST_F(FileDedupCliTest, M4BenchmarkCatalogSmokeTest) {
 }
 #endif
 
+TEST_F(FileDedupCliTest, DuplicateEvaluatorReportsJsonOutputFlushFailure) {
+    const fs::path dev_full = "/dev/full";
+    if (!fs::exists(dev_full)) GTEST_SKIP() << "/dev/full is unavailable";
+
+    const fs::path groups = temp_dir / "empty_groups.json";
+    const fs::path inventory = temp_dir / "empty_inventory.json";
+    const fs::path metadata = temp_dir / "empty_metadata.json";
+    std::ofstream(groups) << json{{"duplicate_groups", json::array()}}.dump(2);
+    std::ofstream(inventory) << json{{"files", json::array()}}.dump(2);
+    std::ofstream(metadata) << json{{"files", json::array()}}.dump(2);
+
+    const fs::path stdout_path = temp_dir / "evaluator_stdout.txt";
+    const fs::path stderr_path = temp_dir / "evaluator_stderr.txt";
+    const std::string command = shell_quote(DUPLICATE_EVALUATOR_EXECUTABLE) +
+        " --storage json --groups " + shell_quote(groups.string()) +
+        " --inventory " + shell_quote(inventory.string()) +
+        " --metadata " + shell_quote(metadata.string()) +
+        " --output " + shell_quote(dev_full.string()) +
+        " > " + shell_quote(stdout_path.string()) +
+        " 2> " + shell_quote(stderr_path.string());
+    EXPECT_NE(std::system(command.c_str()), 0);
+
+    std::ifstream stdout_file(stdout_path);
+    const std::string stdout_text((std::istreambuf_iterator<char>(stdout_file)), {});
+    EXPECT_EQ(stdout_text.find("Evaluated"), std::string::npos);
+    std::ifstream stderr_file(stderr_path);
+    const std::string stderr_text((std::istreambuf_iterator<char>(stderr_file)), {});
+    EXPECT_NE(stderr_text.find("Failed writing output file"), std::string::npos);
+}
+
 TEST_F(FileDedupCliTest, WritesProgressFileDuringJsonScan) {
     const fs::path root = temp_dir / "progress_input";
     const fs::path subdir = root / "photos" / "2026";
