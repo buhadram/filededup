@@ -254,6 +254,107 @@ const char* stat_sync_mode_name(filededup::StatSyncMode mode) {
     return "default";
 }
 
+class ProgressReporter {
+public:
+    ProgressReporter(std::string path, std::string workflow_id, filededup::Logger& logger)
+        : path_(std::move(path)),
+          workflow_id_(std::move(workflow_id)),
+          logger_(logger),
+          started_at_(filededup::utc_now_iso8601()),
+          start_steady_(std::chrono::steady_clock::now()),
+          last_write_(start_steady_) {}
+
+    bool enabled() const { return !path_.empty(); }
+
+    void start() {
+        status_ = "scanning";
+        flush(true);
+    }
+
+    void set_root(const std::string& root) {
+        current_root_ = root;
+        current_directory_ = root;
+        flush(true);
+    }
+
+    void set_directory(const std::string& dir) {
+        current_directory_ = dir;
+        flush(false);
+    }
+
+    void record_file(const std::string& dir, std::size_t errors_count) {
+        ++files_scanned_;
+        current_directory_ = dir;
+        errors_ = errors_count;
+        flush(false);
+    }
+
+    void set_errors(std::size_t errors_count) {
+        errors_ = errors_count;
+    }
+
+    void set_phase(const std::string& phase, std::size_t errors_count) {
+        status_ = phase;
+        errors_ = errors_count;
+        flush(true);
+    }
+
+    void finish(const std::string& final_status, std::size_t errors_count) {
+        status_ = final_status;
+        errors_ = errors_count;
+        flush(true);
+    }
+
+private:
+    static constexpr auto kMinInterval = std::chrono::milliseconds(250);
+
+    void flush(bool force) {
+        if (!enabled()) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && (now - last_write_) < kMinInterval) {
+            return;
+        }
+        last_write_ = now;
+        const double elapsed_seconds =
+            std::chrono::duration<double>(now - start_steady_).count();
+
+        json doc = {
+            {"schema_version", "1.0"},
+            {"tool", "file_scanner"},
+            {"workflow_id", workflow_id_},
+            {"status", status_},
+            {"files_scanned", files_scanned_},
+            {"current_directory", current_directory_},
+            {"current_root", current_root_},
+            {"errors", errors_},
+            {"started_at", started_at_},
+            {"updated_at", filededup::utc_now_iso8601()},
+            {"elapsed_seconds", elapsed_seconds},
+        };
+
+        std::string err;
+        if (!filededup::write_json_atomic(path_, doc, &err) && !warned_) {
+            warned_ = true;
+            logger_.warn("scanner", "Failed to write progress file '" + path_ + "': " + err);
+        }
+    }
+
+    std::string path_;
+    std::string workflow_id_;
+    filededup::Logger& logger_;
+    std::string started_at_;
+    std::chrono::steady_clock::time_point start_steady_;
+    std::chrono::steady_clock::time_point last_write_;
+    std::string status_ = "idle";
+    std::string current_root_;
+    std::string current_directory_;
+    std::size_t files_scanned_ = 0;
+    std::size_t errors_ = 0;
+    bool warned_ = false;
+};
+
 void print_usage() {
     std::cout
         << "Usage: filededup [roots...] [options]\n"
@@ -266,6 +367,7 @@ void print_usage() {
         << "  --batch-size <N>         LMDB write batch size (default: 1000)\n"
         << "  --config <path>          Load scanner settings from JSON config file\n"
         << "  --output <path>          Output inventory manifest for JSON mode (default: file_inventory.json)\n"
+        << "  --progress-file <path>   Atomically write live scan progress JSON for monitoring\n"
         << "  --exclude <pattern>      Exclude files/directories matching glob (repeatable)\n"
         << "  --include <pattern>      Include only files matching glob (repeatable)\n"
         << "  --follow-symlinks        Follow symbolic links during traversal\n"
@@ -455,6 +557,12 @@ int main(int argc, char** argv) {
                 return 2;
             }
             config.output_path = argv[++i];
+        } else if (arg == "--progress-file") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for --progress-file\n";
+                return 2;
+            }
+            config.progress_file = argv[++i];
         } else if (arg == "--exclude") {
             if (i + 1 >= argc) {
                 std::cerr << "Missing value for --exclude\n";
@@ -600,6 +708,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    ProgressReporter progress(config.progress_file, config.workflow_id, logger);
+
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
     filededup::CatalogStore store;
 #endif
@@ -616,6 +726,7 @@ int main(int argc, char** argv) {
             logger.error("scanner", "Cannot open LMDB catalog '" + db_path + "': " + open_err +
                                     ". Initialize it explicitly with: filededup catalog init --db " +
                                     db_path);
+            progress.finish("failed", 1);
             return 1;
         }
 #endif
@@ -631,6 +742,8 @@ int main(int argc, char** argv) {
                            " stat_sync=" + stat_sync_mode_name(config.stat_sync) +
                            " io_retries=" + std::to_string(config.io_retries));
 
+    progress.start();
+
     std::vector<ScannedEntry> entries;
     json errors = json::array();
     json manifest_roots = json::array();
@@ -643,6 +756,7 @@ int main(int argc, char** argv) {
 
     for (const auto& root : config.roots) {
         manifest_roots.push_back(root);
+        progress.set_root(root);
         if (config.ignore_eadir && filededup::is_eadir_path(root)) {
             logger.info("scanner", "Skipping root '" + root +
                                    "': inside an ignored @eaDir directory "
@@ -659,6 +773,7 @@ int main(int argc, char** argv) {
                 {"stage", "scan"},
                 {"message", msg}
             });
+            progress.set_errors(errors.size());
             continue;
         }
 
@@ -678,6 +793,7 @@ int main(int argc, char** argv) {
                 {"stage", "scan"},
                 {"message", iter_ec.message()}
             });
+            progress.set_errors(errors.size());
             continue;
         }
 
@@ -742,7 +858,9 @@ int main(int argc, char** argv) {
                 if (filededup::matches_any_pattern(config.exclude_patterns, filename, match_rel)) {
                     it.disable_recursion_pending();
                     logger.debug("scanner", "Excluding directory: " + p.string());
+                    continue;
                 }
+                progress.set_directory(p.string());
                 continue;
             }
 
@@ -792,6 +910,8 @@ int main(int argc, char** argv) {
             entry.stat_info = stat_info;
             entry.network_fs = net_fs;
             entries.push_back(std::move(entry));
+            const fs::path parent_dir = p.parent_path();
+            progress.record_file(parent_dir.empty() ? "." : parent_dir.string(), errors.size());
         }
     }
 
@@ -944,6 +1064,7 @@ int main(int argc, char** argv) {
         }
 
         if (!hash_indices.empty()) {
+            progress.set_phase("hashing", errors.size());
             const auto hash_work = filededup::partition_hash_work(
                 hash_indices.size(), [&](std::size_t k) {
                     return to_write[hash_indices[k]].network_fs;
@@ -996,6 +1117,7 @@ int main(int argc, char** argv) {
             cat_errors.push_back(std::move(err_rec));
         }
 
+        progress.set_phase("writing", errors.size());
         std::string txn_err;
         for (std::size_t offset = 0; offset < to_write.size(); offset += batch_size) {
             const std::size_t end_idx = std::min(offset + batch_size, to_write.size());
@@ -1022,6 +1144,7 @@ int main(int argc, char** argv) {
             }, &txn_err);
             if (!ok) {
                 logger.error("scanner", "LMDB write failed: " + txn_err);
+                progress.finish("failed", errors.size() + 1);
                 return 1;
             }
         }
@@ -1048,9 +1171,11 @@ int main(int argc, char** argv) {
         }, &txn_err);
         if (!meta_ok) {
             logger.error("scanner", "LMDB metadata/error write failed: " + txn_err);
+            progress.finish("failed", total_errors + 1);
             return 1;
         }
 
+        progress.finish(total_errors == 0 ? "completed" : "completed_with_errors", total_errors);
         logger.info("scanner", "LMDB scan complete db=" + db_path +
                                " added=" + std::to_string(added) +
                                " updated=" + std::to_string(updated) +
@@ -1067,6 +1192,7 @@ int main(int argc, char** argv) {
 
     // JSON mode (--storage json)
     if (config.compute_hash && !entries.empty()) {
+        progress.set_phase("hashing", errors.size());
         const auto hash_work = filededup::partition_hash_work(
             entries.size(), [&](std::size_t idx) { return entries[idx].network_fs; });
         logger.info(
@@ -1155,15 +1281,20 @@ int main(int argc, char** argv) {
         for (const auto& ve : validation_errors) {
             logger.error("scanner", "Manifest validation error: " + ve);
         }
+        progress.finish("failed", errors.size() + validation_errors.size());
         return 1;
     }
 
+    progress.set_phase("writing", manifest["errors"].size());
     std::string write_err;
     if (!filededup::write_json_manifest(config.output_path, manifest, &write_err)) {
         logger.error("scanner", write_err);
+        progress.finish("failed", manifest["errors"].size() + 1);
         return 1;
     }
 
+    progress.finish(manifest["errors"].empty() ? "completed" : "completed_with_errors",
+                    manifest["errors"].size());
     logger.info("scanner", "Scanned " + std::to_string(manifest["files"].size()) +
                            " files (" + std::to_string(manifest["errors"].size()) +
                            " errors) -> " + config.output_path);

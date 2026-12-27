@@ -93,7 +93,7 @@ sudo cmake --install build
 
 | Path | Contents |
 | --- | --- |
-| `/usr/local/bin/` | All CLI tools: `filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, `json_to_db`, `db_to_json`, `benchmark_catalog`, and `display_metadata.py` |
+| `/usr/local/bin/` | All CLI tools: `filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, `json_to_db`, `db_to_json`, `benchmark_catalog`, `display_metadata.py`, and `progress_server.py` |
 | `/usr/local/etc/filededup/` | Default configuration files: `settings.json`, `scoring_rules.json`, `file_types.json` |
 | `/usr/local/share/filededup/schemas/` | JSON Schema definitions: `inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json` |
 
@@ -164,6 +164,7 @@ Commands below use `./build/<tool>` for running directly from the build tree. Af
 - `--batch-size <N>` — LMDB write batch size (default: `1000`)
 - `--config <path>` — load scanner settings from JSON (e.g. `config/settings.json`)
 - `--output <path>` — output inventory path for `--storage json` (default: `file_inventory.json`)
+- `--progress-file <path>` — atomically write live scan progress JSON for monitoring (also configurable as `"progress_file"` in `--config`)
 - `--exclude <pattern>` — exclude files/directories matching glob (repeatable)
 - `--include <pattern>` — include only files matching glob (repeatable)
 - `--follow-symlinks` — follow symbolic links (default: skip)
@@ -288,3 +289,106 @@ In LMDB mode, `file_organizer` reconciles pending durable `intent` operations on
 ```bash
 python3 tools/display_metadata.py [--storage lmdb|json] [--db filededup.lmdb] [--input file_metadata.json] [--offset N] [--limit N] [--path PATH] [--sha256 HEX]
 ```
+
+## Scan Progress Monitor
+
+`tools/progress_server.py` provides an auto-refreshing web dashboard for people and a JSON API for other services. It reads the progress file written by `filededup --progress-file`; the scanner and server can run as separate processes, and the dashboard remains available after a scan finishes. Python 3 is the only requirement—no web framework or additional packages are needed.
+
+### Start the server and scanner
+
+Use the same progress-file path for both commands. Keeping the file on local storage avoids adding network-filesystem operations to the scan.
+
+```bash
+# Terminal 1: start the monitor (default: http://127.0.0.1:8080/)
+python3 tools/progress_server.py \
+  --progress-file /tmp/filededup-progress.json
+
+# Terminal 2: enable progress reporting on the scan
+./build/filededup /path/to/scan \
+  --storage json \
+  --output file_inventory.json \
+  --progress-file /tmp/filededup-progress.json
+```
+
+For the default LMDB storage mode, omit `--storage json --output file_inventory.json` and use an existing initialized catalog as described above. After installation, the server can also be started directly as `progress_server.py`.
+
+### Access the monitor
+
+On the machine running the server:
+
+- Open **http://127.0.0.1:8080/** in a browser for the dashboard. It refreshes every second and can be paused/resumed with the button at the bottom.
+- Request **http://127.0.0.1:8080/api/status** for the JSON status, for example:
+
+  ```bash
+  curl -s http://127.0.0.1:8080/api/status
+  ```
+
+- Check **http://127.0.0.1:8080/healthz** to verify that the web server is running:
+
+  ```bash
+  curl -s http://127.0.0.1:8080/healthz
+  # {"ok": true}
+  ```
+
+Press `Ctrl-C` in the server terminal to stop the monitor; this does not stop the scanner.
+
+### API response
+
+`/api/status` returns fields including:
+
+```json
+{
+  "schema_version": "1.0",
+  "tool": "file_scanner",
+  "workflow_id": "20261227T022829Z-1234abcd",
+  "status": "scanning",
+  "files_scanned": 1234,
+  "current_directory": "/path/to/scan/photos/2026",
+  "current_root": "/path/to/scan",
+  "errors": 0,
+  "started_at": "2026-12-27T02:28:29Z",
+  "updated_at": "2026-12-27T02:30:15Z",
+  "elapsed_seconds": 106.2
+}
+```
+
+`status` can be `idle`, `scanning`, `hashing`, `writing`, `completed`, `completed_with_errors`, or `failed`. Before the first progress file is created, the endpoint returns HTTP `200` with `status: "idle"`. An unreadable or invalid progress file returns HTTP `503`. Progress writes are throttled during traversal, so clients should poll rather than expect one update per scanned file. Responses include `Cache-Control: no-store`.
+
+### Server options and remote access
+
+```text
+--progress-file PATH  Progress JSON to read (default: scan_progress.json)
+--host ADDRESS       Bind address (default: 127.0.0.1)
+--port PORT          TCP port (default: 8080)
+--poll-ms N          Browser refresh interval, minimum 200 (default: 1000)
+--quiet              Suppress per-request access logs
+```
+
+For example, to use another port and refresh every two seconds:
+
+```bash
+python3 tools/progress_server.py \
+  --progress-file /tmp/filededup-progress.json \
+  --port 9090 --poll-ms 2000
+```
+
+The default `127.0.0.1` binding is accessible only from the local machine. To allow other machines on a trusted network to connect, explicitly bind to all interfaces and use the server's LAN address:
+
+```bash
+python3 tools/progress_server.py \
+  --progress-file /tmp/filededup-progress.json \
+  --host 0.0.0.0 --port 8080
+
+# Then open: http://SERVER-LAN-IP:8080/
+```
+
+The built-in server has **no authentication or TLS**, and the dashboard/API expose scanned directory paths. Use a firewall and only expose it on a trusted network, or place it behind an authenticating HTTPS reverse proxy; do not expose it directly to the internet.
+
+### Known limitations
+
+- The progress file shows the error count as recorded so far; hash failures are added after the hashing phase, so the `errors` value during `writing` can briefly lag the final count. The final progress file is always accurate.
+- When scanning the current working directory, `current_directory` may display `.` for root-level files.
+- If the scanner process is killed between writing the temporary file and renaming it into place, a single `.tmp.<pid>` file can be left next to the progress file. It is harmless, has a deterministic name, and is overwritten on the next update.
+- `elapsed_seconds` is measured from scanner startup, so it includes the time spent opening the LMDB catalog before the scan starts.
+- Progress writes are throttled to roughly four per second during traversal; very fast scans of tiny trees may finish before an intermediate state is visible, and clients should poll rather than expect one update per file.
+- Storing the progress file on a CIFS/NFS share adds per-update network round trips; keep it on local storage whenever possible.

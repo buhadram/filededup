@@ -21,6 +21,12 @@ bool write_json_manifest(const std::filesystem::path& path,
                          const nlohmann::json& manifest,
                          std::string* error_out = nullptr);
 
+// Atomically writes a JSON document by writing to a sibling temp file and
+// renaming it into place so concurrent readers never observe partial output.
+bool write_json_atomic(const std::filesystem::path& path,
+                       const nlohmann::json& doc,
+                       std::string* error_out = nullptr);
+
 bool read_json_manifest(const std::filesystem::path& path,
                         nlohmann::json& out,
                         std::string* error_out = nullptr);

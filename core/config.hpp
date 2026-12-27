@@ -39,6 +39,7 @@ struct ScannerConfig {
     std::size_t io_retries = 3;     // Bounded retries for transient ESTALE/network errors.
     int io_retry_delay_ms = 100;    // Initial backoff delay between retries (ms).
     std::string output_path = "file_inventory.json";
+    std::string progress_file;
     std::string workflow_id;
     LogLevel log_level = LogLevel::Info;
     std::string log_file;

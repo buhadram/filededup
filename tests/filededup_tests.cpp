@@ -1401,4 +1401,100 @@ TEST_F(FileDedupCliTest, M4BenchmarkCatalogSmokeTest) {
 }
 #endif
 
+TEST_F(FileDedupCliTest, WritesProgressFileDuringJsonScan) {
+    const fs::path root = temp_dir / "progress_input";
+    const fs::path subdir = root / "photos" / "2026";
+    fs::create_directories(subdir);
+    {
+        std::ofstream(root / "a.txt") << "alpha";
+        std::ofstream(subdir / "b.jpg") << "beta";
+        std::ofstream(subdir / "c.png") << "gamma";
+    }
+
+    const fs::path output = temp_dir / "inventory.json";
+    const fs::path progress_path = temp_dir / "status" / "scan_progress.json";
+    const std::string command = shell_quote(FILEDEDUP_EXECUTABLE) + " " +
+        shell_quote(root.string()) +
+        " --storage json --output " + shell_quote(output.string()) +
+        " --progress-file " + shell_quote(progress_path.string()) +
+        " --workflow-id wf-progress-test";
+    ASSERT_EQ(std::system(command.c_str()), 0);
+
+    json progress;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(progress_path, progress, &err)) << err;
+    EXPECT_EQ(progress.value("schema_version", ""), "1.0");
+    EXPECT_EQ(progress.value("tool", ""), "file_scanner");
+    EXPECT_EQ(progress.value("workflow_id", ""), "wf-progress-test");
+    EXPECT_EQ(progress.value("status", ""), "completed");
+    EXPECT_EQ(progress.value("files_scanned", std::size_t{0}), 3U);
+    EXPECT_EQ(progress.value("errors", std::size_t{99}), 0U);
+    EXPECT_FALSE(progress.value("current_directory", "").empty());
+    EXPECT_EQ(progress.value("current_root", ""), root.string());
+    EXPECT_TRUE(progress.contains("started_at"));
+    EXPECT_TRUE(progress.contains("updated_at"));
+    EXPECT_TRUE(progress.contains("elapsed_seconds"));
+}
+
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+TEST_F(FileDedupCliTest, WritesProgressFileDuringLmdbScan) {
+    const fs::path db_path = temp_dir / "progress_catalog.lmdb";
+    ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog init --db " +
+                           shell_quote(db_path.string())).c_str()), 0);
+
+    const fs::path root = temp_dir / "lmdb_progress_input";
+    const fs::path subdir = root / "docs";
+    fs::create_directories(subdir);
+    {
+        std::ofstream(root / "one.txt") << "alpha";
+        std::ofstream(subdir / "two.txt") << "beta";
+    }
+
+    const fs::path progress_path = temp_dir / "lmdb_scan_progress.json";
+    const std::string command = shell_quote(FILEDEDUP_EXECUTABLE) + " " +
+        shell_quote(root.string()) + " --db " + shell_quote(db_path.string()) +
+        " --progress-file " + shell_quote(progress_path.string()) +
+        " --workflow-id wf-progress-lmdb";
+    ASSERT_EQ(std::system(command.c_str()), 0);
+
+    json progress;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(progress_path, progress, &err)) << err;
+    EXPECT_EQ(progress.value("status", ""), "completed");
+    EXPECT_EQ(progress.value("files_scanned", std::size_t{0}), 2U);
+    EXPECT_EQ(progress.value("workflow_id", ""), "wf-progress-lmdb");
+    EXPECT_FALSE(progress.value("current_directory", "").empty());
+}
+#endif
+
+TEST_F(FileDedupCliTest, LoadsProgressFileFromConfig) {
+    const fs::path cfg_path = temp_dir / "scanner.json";
+    {
+        std::ofstream cfg(cfg_path);
+        cfg << R"({"progress_file": "/tmp/custom_progress.json"})";
+    }
+    filededup::ScannerConfig config;
+    std::string err;
+    ASSERT_TRUE(filededup::load_scanner_config(cfg_path, config, &err)) << err;
+    EXPECT_EQ(config.progress_file, "/tmp/custom_progress.json");
+}
+
+TEST_F(FileDedupCliTest, WriteJsonAtomicReplacesFileWithoutTempLeftovers) {
+    const fs::path target = temp_dir / "nested" / "progress.json";
+    std::string err;
+    ASSERT_TRUE(filededup::write_json_atomic(target, json{{"files_scanned", 1}}, &err)) << err;
+    ASSERT_TRUE(filededup::write_json_atomic(target, json{{"files_scanned", 42}}, &err)) << err;
+
+    json loaded;
+    ASSERT_TRUE(filededup::read_json_manifest(target, loaded, &err)) << err;
+    EXPECT_EQ(loaded.value("files_scanned", 0), 42);
+
+    std::size_t entry_count = 0;
+    for (const auto& entry : fs::directory_iterator(target.parent_path())) {
+        (void)entry;
+        ++entry_count;
+    }
+    EXPECT_EQ(entry_count, 1U);
+}
+
 }  // namespace

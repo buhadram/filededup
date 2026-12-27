@@ -264,6 +264,7 @@ if(HAVE_CATALOG_STORE)
 endif()
 install(PROGRAMS
     tools/display_metadata.py
+    tools/progress_server.py
     DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(FILES

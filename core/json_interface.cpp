@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <fstream>
 #include <random>
+#include <unistd.h>
 
 namespace filededup {
 
@@ -298,6 +299,55 @@ bool write_json_manifest(const std::filesystem::path& path,
     ofs.flush();
     if (!ofs.good()) {
         if (error_out) *error_out = "Failed to write output file '" + path.string() + "'";
+        return false;
+    }
+    return true;
+}
+
+bool write_json_atomic(const std::filesystem::path& path,
+                       const json& doc,
+                       std::string* error_out) {
+    if (path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) {
+            if (error_out) {
+                *error_out = "Failed to create directory '" +
+                             path.parent_path().string() + "': " + ec.message();
+            }
+            return false;
+        }
+    }
+
+    const std::filesystem::path tmp_path =
+        path.string() + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+
+    {
+        std::ofstream ofs(tmp_path, std::ios::out | std::ios::trunc | std::ios::binary);
+        if (!ofs.is_open()) {
+            if (error_out) *error_out = "Failed to open temporary file '" + tmp_path.string() + "'";
+            return false;
+        }
+        ofs << doc.dump(2) << "\n";
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            if (error_out) *error_out = "Failed to write temporary file '" + tmp_path.string() + "'";
+            return false;
+        }
+    }
+
+    std::error_code ren_ec;
+    std::filesystem::rename(tmp_path, path, ren_ec);
+    if (ren_ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        if (error_out) {
+            *error_out = "Failed to rename '" + tmp_path.string() + "' to '" +
+                         path.string() + "': " + ren_ec.message();
+        }
         return false;
     }
     return true;

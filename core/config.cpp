@@ -167,6 +167,13 @@ bool load_scanner_config(const std::filesystem::path& path,
         }
         config.output_path = doc.at("output_path").get<std::string>();
     }
+    if (doc.contains("progress_file")) {
+        if (!doc.at("progress_file").is_string()) {
+            if (error_out) *error_out = "Config field 'progress_file' must be a string";
+            return false;
+        }
+        config.progress_file = doc.at("progress_file").get<std::string>();
+    }
     if (doc.contains("workflow_id")) {
         if (!doc.at("workflow_id").is_string()) {
             if (error_out) *error_out = "Config field 'workflow_id' must be a string";
