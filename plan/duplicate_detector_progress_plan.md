@@ -1,6 +1,6 @@
 # Plan: Live Progress Reporting for `duplicate_detector`
 
-**Status:** Phases 1–3 and Phase 5 implemented and verified. Phase 4 is intentionally deferred and retained below as future reference.
+**Status:** Phases 1–3 and Phase 5 implemented and verified. Phase 4 is intentionally deferred and retained below as future reference. Later addendum: `progress_server.py --exit-on-complete` (Phase 2 area) shipped after this plan's original verification.
 **Date:** 2026-12-27.
 
 ## Goal
@@ -9,7 +9,7 @@ Add `--progress-file` to `duplicate_detector` so it writes live progress JSON, a
 
 ## Current state (from the code)
 
-- The scanner has a progress class in `tools/scanner.cpp`, which is not reusable as-is.
+- The scanner formerly had its own progress class in `tools/scanner.cpp`; it is now a thin `ProgressReporter` wrapper over the shared `core/progress_writer` (Phase 1, implemented).
 - `duplicate_detector` runs through `DuplicateDetectorEngine::run(...)` in two forms: LMDB (`run(CatalogStore&, ...)`) and JSON (`run(inventory, metadata, ...)`).
 - Both forms have the same heavy stages, which use `parallel_for`:
   - Exact duplicates: partial hashes, then full SHA-256 hashes
@@ -30,7 +30,9 @@ Add `--progress-file` to `duplicate_detector` so it writes live progress JSON, a
 
 The scanner's current class becomes a thin wrapper over this writer. Its output keys (`files_scanned`, `current_directory`, `current_root`) stay the same, so existing tests and README examples keep working.
 
-### 2. Engine hook (`core/duplicate_detector_engine.{hpp,cpp}`)
+### 2. Engine hook (`core/duplicate_detector_engine.{hpp,cpp}`) — DEFERRED (Phase 4, not implemented)
+
+> Only the narrower `error_progress` callback shipped (Phase 5). There is no `progress` callback or `StageProgress` helper in the current code; this section is the deferred design.
 
 - Add `std::function<void(const char* stage, std::size_t done, std::size_t total)> progress;` to `DetectorConfig`. The engine stays independent of the progress file.
 - A small helper struct, `StageProgress`, reports the stage start, and each item reports its completion through an RAII guard. The guard reports even when a lambda returns early.
@@ -40,15 +42,15 @@ The scanner's current class becomes a thin wrapper over this writer. Its output 
   - `video_probe` (JSON form only), `video_frames`
   - `audio_probe` (JSON form only), `audio_fingerprints`
   - `saving_results` (LMDB form)
-- Approximate sites:
-  - LMDB form: about lines 1426, 1473, 1595, 1889, 2162, and the save step around 2297
-  - JSON form: about lines 387, 416, 500, 667, 722, 893, 970
+- Approximate sites (current line numbers after Phase 5):
+  - LMDB form: about lines 1440, 1487, 1609, 1903, 2176, and the save step around 2311
+  - JSON form: about lines 394, 423, 507, 674, 729, 900, 977
 
 ### 3. Detector CLI (`tools/duplicate_detector.cpp`)
 
 - Add `--progress-file <path>` and list it in `--help`.
 - Create a `ProgressWriter` and set `config.progress` to call it.
-- Write these states: `loading` → `detecting` (with stage, done, total) → `saving` → `completed` / `completed_with_errors` / `failed`.
+- Write these states: `loading` → `detecting` (single state, unknown total; per-stage counters are the deferred Phase 4) → final status. A separate `saving` state is reported by the CLI only in JSON mode; in LMDB mode saving happens inside the engine's `run` before the final update. Terminal states: `completed` / `completed_with_errors` / `failed`.
 - At the end, include `groups_found` (total groups) and `errors` (count) in the file.
 
 ### 4. Progress fields (both tools)
@@ -56,12 +58,12 @@ The scanner's current class becomes a thin wrapper over this writer. Its output 
 | Field | Meaning |
 | --- | --- |
 | `tool` | `file_scanner` or `duplicate_detector` |
-| `status` | Current state (see the list above) |
+| `status` | Current state. Detector: `loading`, `detecting`, (`saving`, JSON mode only), `completed`, `completed_with_errors`, `failed`. Scanner: `idle`, `scanning`, `hashing`, `writing`, plus terminal states |
 | `counter_label` | What the counter counts, e.g. "Files Scanned" or "Items Processed" |
 | `items_done`, `items_total` | Progress counter; `items_total` is `null` when unknown |
 | `current_label`, `current_item` | Label and value, e.g. "Current Subdirectory" or "Current Stage" |
 | `errors`, `started_at`, `updated_at`, `elapsed_seconds`, `workflow_id` | Common fields |
-| `groups_found` | Detector only, written at completion |
+| `groups_found` | Detector only; written at completion or on final failure |
 
 Scanner keeps its legacy keys and also writes the generic ones, so old and new consumers both work.
 
@@ -73,6 +75,7 @@ Scanner keeps its legacy keys and also writes the generic ones, so old and new c
   - Shows the current item with its label
   - Shows the tool name and treats any unfamiliar, non-finished status as "active"
 - One server watches one progress file. To monitor both tools at once, run two servers on different ports.
+- Optional `--exit-on-complete`: the server exits itself once the watched run reaches `completed`, `completed_with_errors`, or `failed`. A stale terminal status already in the file at startup does not trigger an exit; the watcher waits for a run that starts or changes after the server was launched. Without the flag the dashboard stays available after the run finishes (the default).
 
 ### 6. Docs (`README.md`)
 
@@ -87,7 +90,7 @@ Scanner keeps its legacy keys and also writes the generic ones, so old and new c
 ## Tests
 
 - **`ProgressWriter` unit tests:** merge behavior, throttling (forced vs unforced), atomic output, and no temp files left behind.
-- **Detector CLI, LMDB mode:** progress file exists, status ends at `completed`, `items_done` equals `items_total` for each stage, `groups_found` matches the run output.
+- **Detector CLI, LMDB mode:** progress file exists, status ends at `completed`, `groups_found` matches the run output. (Per-stage `items_done == items_total` checks belong to the deferred Phase 4.)
 - **Detector CLI, JSON mode:** same checks.
 - **Regression:** existing scanner progress tests still pass (their keys are unchanged).
 
@@ -95,11 +98,13 @@ Scanner keeps its legacy keys and also writes the generic ones, so old and new c
 
 1. `cmake --build build -j` with no warnings.
 2. `ctest --test-dir build --output-on-failure` passes.
-3. Live run on a generated tree with many duplicates (several thousand files, some images and videos). Sample the progress file during the run and check that stages advance and totals match.
+3. Live run on a generated tree with many duplicates (several thousand files, some images and videos). Sample the progress file during the run and check that lifecycle status and live error counts advance (per-stage totals are the deferred Phase 4).
 4. Serve both progress files on two ports and check `/api/status` and the dashboard HTML.
 5. Measure the detector's run time with and without `--progress-file`, to confirm the overhead is small.
 
 ## Risks and how to handle them
+
+(The per-stage counter items below belong to the deferred Phase 4 design; shipped Phases 1–3/5 have no per-item success callback.)
 
 - **Lock contention in hot loops:** the 250 ms throttle is checked under the same mutex, so worker threads wait only briefly. The overhead will be small next to hashing and decoding, and step 5 measures it.
 - **Counter accuracy with threads:** the RAII guard counts completed items, not started ones, so the counter reflects real progress.
@@ -118,14 +123,14 @@ Scanner keeps its legacy keys and also writes the generic ones, so old and new c
 Checked the plan against the current code. These points differ from the earlier draft or need attention:
 
 1. **The engine currently has no logger.** `DetectorConfig` has no logging member and the engine prints nothing. The shared writer therefore takes a logger from the CLI, and the engine hook stays a plain callback. Do not try to reuse a logger from the engine.
-2. **Saving in LMDB mode is more than one step.** Around line 2297 the engine saves file records, then video/audio fingerprints, then duplicate groups and errors. The plan's single `saving_results` stage should be a phase that covers all of these writes, not one per-item counter.
+2. **Saving in LMDB mode is more than one step.** Around line 2311 the engine saves file records, then video/audio fingerprints, then duplicate groups and errors. The plan's single `saving_results` stage should be a phase that covers all of these writes, not one per-item counter.
 3. **The JSON form runs two extra stages.** Video and audio probing (`video_probe`, `audio_probe`) happen only in the JSON form, where metadata may need to be probed from files. The LMDB form reads metadata from the catalog instead. Stage lists therefore differ between the two forms.
 4. **"Same keys, backward compatible" needs a small writer extension.** The scanner currently writes keys like `files_scanned` directly. Adding generic keys while keeping the old ones means the writer must keep both sets in sync, which is slightly more than a plain merge.
-5. **`groups_found` only exists at the end.** The manifest summary is built at the end of the run, so this field cannot be reported live. It appears only in the final progress write.
+5. **`groups_found` only exists at the end.** The manifest summary is built at the end of the run, so this field cannot be reported live. It appears in the completion write and in the final failure write.
 6. **Errors are counted at the end too (resolved in Phase 5).** The engine now exposes an optional `error_progress` callback from its two centralized `record_error` lambdas. The CLI updates the live count without implementing the per-stage Phase 4 callback.
 7. **Throttling inside a hot parallel loop.** Calling `update` on every completed item from worker threads adds a mutex lock per item. The throttle makes writes rare, but the lock itself is taken each time. This is the main performance point to measure.
 8. **Total is known per stage, not for the whole run.** Each stage knows its item count only once that stage starts, so there is no single "percent complete" for the whole detection run. A progress bar is per stage, not overall.
-9. **`saving` vs `saving_results`.** The plan uses two names for the same idea. The implementation should use one name consistently: `saving` for the CLI status and `saving_results` for the engine stage, or pick one.
+9. **`saving` vs `saving_results` (resolved).** `saving` is a CLI-reported status in JSON mode only; LMDB saving is internal to `engine::run` and has no CLI status. The deferred Phase 4 engine stage name would be `saving_results`.
 
 ## Phases and risk levels
 
@@ -159,21 +164,11 @@ The work is split into five phases. Each phase ends in a working, testable state
 
 **Gate:** dashboard renders correctly for scanner, detector, idle, and error progress files.
 
-**Implemented:** the dashboard displays the tool, dynamic counter/current-item labels, optional totals and progress bar, and detector `groups_found`, with legacy scanner fallbacks. Live detector API/dashboard checks and JavaScript syntax validation pass.
+**Implemented:** the dashboard displays the tool, dynamic counter/current-item labels, optional totals and progress bar, and detector `groups_found`, with legacy scanner fallbacks. Live detector API/dashboard checks and JavaScript syntax validation pass. Addendum: `--exit-on-complete` lets the server exit itself once a post-startup run reaches a terminal status (stale terminal files at startup do not trigger it).
 
-### Phase 3 — Detector CLI wiring without engine changes — LOW RISK
+## Phase 3 — Detector CLI wiring without engine changes — LOW RISK
 
-**What:** Add `--progress-file` to `duplicate_detector`, create the writer, and report `loading`, then a single `detecting` state with an unknown total, then `saving`, then the final status with `groups_found` and `errors`. In the low-risk CLI-only implementation, `saving` is visible in JSON mode; LMDB saving happens inside the uninstrumented engine and therefore remains part of `detecting`.
-
-**Why low risk:**
-- The engine is not touched. Only the CLI writes progress, around the existing `run(...)` call.
-- Even this limited form is useful: the user sees that detection started, that it is still running, and the final result.
-- This phase also settles the `errors` and `groups_found` fields, because the CLI reads them from the returned manifest at the end.
-
-**What could still go wrong:** `detecting` shows no counter, which is a worse experience than the scanner's. That is accepted for this phase and fixed in Phase 4.
-
-**Gate:** both LMDB and JSON runs produce a progress file with the correct final status, `groups_found`, and `errors`.
-
+**What:** Add `--progress-file` to `duplicate_detector`, create the writer, and report `loading`, then a single `detecting` state with an unknown total, then the final status with `groups_found` and `errors`. (`saving` is reported only in JSON mode; LMDB saving is internal to the engine.)
 **Implemented:** both storage modes accept `--progress-file` and report loading/detection/final or failed states, with final groups and errors. New CLI tests cover both modes; a live LMDB run was also sampled through the web service. The engine was not changed.
 
 ### Phase 4 — Engine stage instrumentation — HIGH RISK — FUTURE / NOT IMPLEMENTED
@@ -184,7 +179,7 @@ The work is split into five phases. Each phase ends in a working, testable state
 
 **Why high risk:**
 - **Performance.** The callback fires once per completed item from worker threads, each time taking a lock. This runs in the same code paths measured by `benchmark_catalog`, including the 100k-image detector scaling check. A careless implementation slows the detector down for everyone, even without `--progress-file`.
-- **Shared engine code.** Both the LMDB and JSON forms change, in seven stage sites in the LMDB form and seven in the JSON form. A mistake affects detection results, not just reporting.
+- **Shared engine code.** Both the LMDB and JSON forms change, in six stage sites in the LMDB form (including the `saving_results` step) and seven in the JSON form. A mistake affects detection results, not just reporting.
 - **Counter correctness under threads.** Completion must be counted exactly once per item, including early returns inside lambdas. An incorrect count is worse than no count.
 - **Schema drift.** Stage names and totals must match between the two forms, or the dashboard shows inconsistent information depending on storage mode.
 
@@ -208,7 +203,7 @@ The work is split into five phases. Each phase ends in a working, testable state
 - Unit tests cover JSON and LMDB callback counts, final manifest agreement, and containment of a callback exception.
 - A live 50,000-error JSON run was sampled through `/api/status`; nonzero error counts were observed while status was still `detecting`, and the final count matched all 50,000 manifest errors.
 
-**Documentation and verification:** README usage, API fields, statuses, limitations, and the deferred Phase 4 reference are updated. The complete test suite passes with 100 tests.
+**Documentation and verification:** README usage, API fields, statuses, limitations, and the deferred Phase 4 reference are updated. The complete test suite passes with 102 tests.
 
 **Remaining limitation:** the live count includes the error categories the engine already records; it does not invent new errors or provide per-stage progress.
 

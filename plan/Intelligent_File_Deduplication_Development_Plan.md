@@ -31,6 +31,8 @@ The system consists of independent tools connected through a shared LMDB catalog
 | Tool 6 — File Renamer | Rename files using embedded creation dates; optionally lowercase names via an argument. |
 | Tool 7 — Audit / Reporter | Generate reports, operation history, and per-file listings. |
 | Tool 8 — Catalog Interchange | Export LMDB catalogs to versioned JSON and import interchange JSON back into LMDB without losing scanner or metadata records. |
+| Supporting Python tools | `display_metadata.py` (browse catalog metadata), `list_duplicates.py` (print duplicate-group members), `progress_server.py` (web dashboard/JSON API for `--progress-file` progress, with opt-in `--exit-on-complete`), and repo-only helper `compute_phash.py` (not installed). |
+| Deployment | Docker/Synology DS923+ packaging under `deployment/` (see `deployment/Synology_DS923Plus_Docker.md`). |
 
 LMDB is the default inter-tool contract, accessed through the shared catalog API. Select `--storage json` to use the retained JSON manifest workflow. Modules should not depend on one another's internal C++ classes. JSON/NDJSON remain available for configuration, imports, exports, reports, and standalone interchange.
 
@@ -50,7 +52,7 @@ Purpose: recursively scan configured directories and create a file inventory.
 - Avoid following symbolic links by default.
 - Ignore Synology NAS DSM `@eaDir` metadata directories by default (pruned before descending), with an explicit option to include them when needed.
 - Optimize traversal and recover cleanly from stale file handles or stalled mounts when scanning network-mounted filesystems (CIFS/SMB, NFS).
-- Allow incremental scanning in a future version.
+- Incremental scanning is implemented in LMDB mode: unchanged files are skipped via `(device_id, inode, size_bytes, mtime_ns)` diffing (path/size/mtime matching in network-filesystem mode), modified files reset to `pending`, and moved/renamed paths are detected while preserving `file_id`.
 
 #### Synology `@eaDir` handling
 
@@ -70,18 +72,18 @@ Scanning network shares over CIFS/SMB or NFS introduces high per-RPC latency, ke
 
 - **Automatic detection & override:** Detect network filesystems per scan root on Linux via `statfs(2)` (`CIFS_SUPER_MAGIC`, `SMB2_SUPER_MAGIC`, `SMB_SUPER_MAGIC`, `NFS_SUPER_MAGIC`, etc.) and support an explicit override (`--network-fs auto|on|off` CLI flag and `"network_fs_mode": "auto"` in `config/settings.json`).
 - **Stale file-handle (`ESTALE`) & transient error recovery:**
-  - Prefer an explicit directory-stack walker (`openat`/`fdopendir`/`readdir` + `fstatat`/`statx`) over long-lived opaque `recursive_directory_iterator` handles so the scanner does not keep stale directory descriptors open across deep network trees.
+  - **Deferred — explicit directory-stack walker:** Prefer an explicit directory-stack walker (`openat`/`fdopendir`/`readdir` + `fstatat`/`statx`) over long-lived opaque `recursive_directory_iterator` handles so the scanner does not keep stale directory descriptors open across deep network trees. *(Not implemented; see the deferred-work list below — the scanner still uses `recursive_directory_iterator`.)*
   - When `readdir`, `statx`, or `open` returns `ESTALE` or a transient network error (`EAGAIN`, `EINTR`, `ETIMEDOUT`, `ECONNRESET`), close the stale descriptor and retry from the resolved path with bounded retries and short exponential backoff (configurable via `--io-retries` and `--io-retry-delay-ms`).
   - If a single entry remains stale or disappeared concurrently (`ESTALE` / `ENOENT`), record a structured error in `errors` (`stage: "scan"`) and continue scanning remaining entries rather than aborting the entire run.
 - **Mount-drop circuit breaker & protection against false deletions:**
   - Distinguish isolated entry errors from mount-wide outages (`ENOTCONN`, `EHOSTDOWN`, `EHOSTUNREACH`, repeated consecutive `EIO`/`ETIMEDOUT`/`ESTALE` failures). After a configurable consecutive-error threshold, re-check root mount availability (`statfs`/root `stat`), abort the affected root cleanly with a clear error, and avoid hanging indefinitely.
   - Never mark previously cataloged files as deleted/missing when a scan root is unreachable or aborted due to network/mount errors.
 - **Minimizing network RPCs and avoiding stale attribute caches:**
-  - Inspect `d_type` from `readdir` to skip excluded directories (such as `@eaDir`) and non-regular entries before issuing any `stat` call; fall back to `fstatat`/`statx` only when `d_type == DT_UNKNOWN` or for candidate files.
+  - **Deferred — `d_type` pre-filtering:** Inspect `d_type` from `readdir` to skip excluded directories (such as `@eaDir`) and non-regular entries before issuing any `stat` call; fall back to `fstatat`/`statx` only when `d_type == DT_UNKNOWN` or for candidate files. *(Not implemented; depends on the deferred explicit walker.)*
   - Perform a single `statx(2)` call per candidate file instead of chaining `is_symlink`, `is_directory`, `is_regular_file`, and `stat`.
   - Support configurable `statx` cache-sync modes on Linux (`AT_STATX_SYNC_AS_STAT` default, `AT_STATX_DONT_SYNC` for fast cached reads, or `AT_STATX_FORCE_SYNC` when strict freshness against server-side edits is needed) via `--stat-sync default|dont-sync|force-sync` (and `"stat_sync"` in config).
-- **Streaming batched commits for resumability:**
-  - Commit discovered and unchanged/updated records to LMDB in bounded batches (`--batch-size`) during traversal rather than buffering the entire directory tree in memory until the walk finishes, so a mid-scan network drop preserves completed progress.
+- **Streaming batched commits for resumability (deferred):**
+  - Commit discovered and unchanged/updated records to LMDB in bounded batches (`--batch-size`) during traversal rather than buffering the entire directory tree in memory until the walk finishes, so a mid-scan network drop preserves completed progress. *(Not implemented — the current design commits in bounded batches after the walk/diff phases; see the deferred-work list below.)*
 - **Remount-safe incremental diffing (avoiding stale `device_id` / synthetic `inode` invalidation):**
   - On Linux, `st_dev` for CIFS and NFS mounts changes across remounts/reboots, and CIFS mounts without `serverino` synthesize ephemeral inodes. In network-FS mode, match unchanged files using `(path, size_bytes, mtime_ns)` (with optional configurable timestamp granularity tolerance for SMB/CIFS) instead of requiring `device_id` equality, and disable cross-remount `by_dev_inode` rename heuristics unless stable server inodes are explicitly confirmed. This avoids invalidating cached SHA-256 hashes and extracted metadata after every remount.
 - **I/O concurrency & buffer sizing (part 7, split into phases):**
@@ -131,7 +133,7 @@ Every metadata record must include both `path` and the file's full content hash 
 | Audio | ID3 tags, artist, album, track, title, recording date, artwork, codec, bitrate, sample rate |
 | Documents | Author, creation/modification date, title, application, page count when applicable |
 
-Suggested libraries: ExifTool, FFprobe, Mutagen, Pillow, and pypdf.
+Implemented with the system `exiftool` and `ffprobe` subprocesses (batched; no in-process Mutagen/Pillow/pypdf — Pillow is used only by the repo-only `compute_phash.py` helper).
 
 Output: file_metadata.json
 
@@ -145,7 +147,7 @@ Purpose: identify files that are identical or likely represent the same content.
 1. Only compare candidates with identical sizes.
 1. Calculate SHA-256 hashes.
 1. Group files with identical hashes.
-SHA-256 equality with equal file sizes qualifies as an exact duplicate and yields a 100% duplicate score. As a collision sanity check, compare the first 1024 bytes; if they differ, report a hash-collision/error condition and do not classify the files as exact duplicates. When the first 1024 bytes match, compare remaining bytes before any destructive-eligible classification so the exact-duplicate claim is byte-verified.
+SHA-256 equality with equal file sizes qualifies as an exact duplicate and yields a 100% duplicate score. Exact grouping uses size + full SHA-256 equality only; no additional byte-wise verification (first-1024-bytes or remaining-bytes comparison) is performed.
 
 #### B. Image similarity
 
@@ -169,7 +171,7 @@ Output: duplicate_groups.json
 
 ### 3.4 Tool 4 — Duplicate Evaluator / Keep Recommendation Engine
 
-Purpose: evaluate multimedia similarity groups and recommend which file to retain based on metadata and media quality. Files with equal size and SHA-256 receive a 100% duplicate score. Among byte-identical files, prefer the file with the older filesystem creation/birth time as the likely original; this is filesystem time, not the photo/audio/video capture or recording date. If filesystem creation time is unavailable or tied, use the existing review policy. If the SHA-256 and sizes match, compare the first 1024 bytes as a collision sanity check; if those differ, flag a hash-collision/error and do not move either file. If they match, verify the remaining bytes before confirming exact identity.
+Purpose: evaluate multimedia similarity groups and recommend which file to retain based on metadata and media quality. Files with equal size and SHA-256 receive a 100% duplicate score. Among byte-identical files, prefer the file with the older filesystem creation/birth time as the likely original; this is filesystem time, not the photo/audio/video capture or recording date. If filesystem creation time is unavailable or tied, use the existing review policy. No byte-wise comparison beyond size + full SHA-256 equality is performed.
 
 | Evaluation factor | Initial weight |
 | --- | --- |
@@ -229,17 +231,15 @@ File_Review/
 │   ├── images/
 │   ├── videos/
 │   ├── audio/
-│   └── documents/
-├── zero_size/
-├── possible_duplicates/
-└── reports/
+│   ├── documents/
+│   └── other/
+└── zero_size/
 ```
 
 #### Duplicate relocation
 
-- Move duplicate candidates to the review destination.
-- Preserve original directory structure beneath the review directory.
-- Prevent filename collisions.
+- Move duplicate candidates to the review destination, flattened by category (`duplicates/<category>/<filename>`; the original directory structure is not preserved).
+- Prevent filename collisions (deterministic unique destination names).
 - Record original and destination paths.
 - Verify file integrity after relocation.
 #### Zero-byte handling
@@ -250,7 +250,7 @@ Files with size_bytes == 0 should be moved into File_Review/zero_size/. Empty di
 
 - Dry-run mode.
 - Collision detection.
-- File-lock checks where practical.
+- Journaled moves verified against the expected size/SHA-256 identity (no file-lock check is performed).
 - Move verification.
 - Rollback manifest.
 - Cross-filesystem copy–verify–delete behavior.
@@ -297,14 +297,15 @@ Default naming format: `YYYY-MM-DD_hh-mm-ss_original-name.extension`.
 
 Example usage:
 ```bash
-# Rename using embedded dates, preserving filename case
-filededup file_renamer.cpp --input file_inventory.json --metadata file_metadata.json
+# Rename using embedded dates, preserving filename case (LMDB catalog default;
+# add --storage json --input file_inventory.json --metadata file_metadata.json for JSON mode)
+./build/file_renamer --db filededup.lmdb
 
 # Rename using embedded dates and lowercase the full filename
-filededup file_renamer.cpp --input file_inventory.json --metadata file_metadata.json --lowercase
+./build/file_renamer --db filededup.lmdb --lowercase
 
 # Explicitly use filesystem creation time instead of embedded capture dates
-filededup file_renamer.cpp --date-source filesystem-created
+./build/file_renamer --db filededup.lmdb --date-source filesystem-created
 ```
 
 
@@ -316,9 +317,8 @@ Generate a summary after each workflow, including:
 
 - Files scanned, exact duplicate groups, similar media groups, duplicate candidates.
 - Zero-byte files, renamed files, files without usable date metadata.
-- Files moved to review, groups requiring manual review, operation errors.
-- Potential space recoverable and actual space reclaimed (only after deletion).
-- Detailed group recommendations, metadata quality statistics, failed operations, and rollback information.
+- Files moved to review, groups requiring manual review, operations needing review.
+- Operation errors and logged errors.
 ```
 FILE MANAGEMENT SUMMARY
 =======================
@@ -331,7 +331,9 @@ Files renamed:                  8,200
 Files without date metadata:    2,100
 Files moved to review:            765
 Manual review required:            37
+Operations needing review:          0
 Operation errors:                   0
+Logged errors:                      0
 ```
 
 #### Per-file listing (`reporter --list-files`)
@@ -387,6 +389,8 @@ Output: `file_catalog.json`; import produces a validated LMDB catalog equivalent
 
 JSON is the system's communication contract. Every tool should use versioned manifests with stable file identifiers, workflow identifiers, timestamps, explicit status and error fields, and references to upstream records. Validate manifests with JSON Schema.
 
+> The examples below are simplified illustrations. The normative field-level formats are the versioned schemas in `schemas/` (`inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json`) and each tool's actual JSON-mode output; where an example and a schema disagree, the schema wins.
+
 ### Example inventory manifest
 
 ```
@@ -422,7 +426,6 @@ JSON is the system's communication contract. Every tool should use versioned man
     "file_id": "file_000001",
     "path": "/photos/IMG_1234.JPG",
     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "partial_sha256": null,
     "category": "image",
     "metadata": {
       "width": 4000,
@@ -486,7 +489,7 @@ JSON is the system's communication contract. Every tool should use versioned man
     "status": "renamed",
     "old_path": "/photos/IMG_1234.JPG",
     "new_path": "/photos/2024-05-17_14-32-45_img_1234.jpg",
-    "metadata_source": "EXIF.DateTimeOriginal"
+    "metadata_source": "embedded"
   }, {
     "file_id": "file_000002",
     "status": "skipped",
@@ -506,94 +509,75 @@ JSON is the system's communication contract. Every tool should use versioned man
 1. File Organizer → journaled operations in selected storage.
 1. File Renamer → journaled rename operations plus missing-date suggestions in selected storage (independent workflow).
 1. Audit Reporter → summary and operation history.
+1. (Optional) `list_duplicates.py` → `duplicates.txt` group/member listing; `display_metadata.py` → catalog browsing.
+1. (Optional, parallel) `progress_server.py` dashboard/API monitoring while the scanner or detector runs with `--progress-file` (add `--exit-on-complete` for the server to stop itself when the run finishes).
 The renamer should be independently executable and may reuse scanner and metadata outputs without requiring duplicate detection.
 
 ## 6. Recommended Technology Stack
 
 | Component | Technology |
 | --- | --- |
-| Core implementation | Modern C++  |
-| JSON | Standard json library |
-| Schema validation | Pydantic / JSON Schema |
-| Hashing | hashlib |
-| Image perceptual hashing | ImageHash |
-| Image processing | Pillow |
-| Metadata | ExifTool |
-| Video/audio analysis | FFmpeg / FFprobe |
-| Audio metadata | Mutagen |
-| PDF metadata | pypdf |
-| Parallel processing | concurrent.futures |
-| Logging | C++ logging |
-| Testing | Googletest |
-| Optional GUI | Qt6 / PySide6 |
-| Configuration | YAML or JSON |
+| Core implementation | Modern C++20, built with CMake |
+| JSON | Vendored single-header nlohmann/json (`include/json.hpp`) |
+| Schema validation | Versioned JSON Schemas in `schemas/`, plus the catalog interchange validator |
+| Hashing | OpenSSL EVP SHA-256 when available, else built-in FIPS 180-4 SHA-256; partial (head/tail) hashing in `core/hashing.*` |
+| Image perceptual hashing | Built-in C++ pHash/dHash (`core/media_similarity.*`); Pillow is used only by the repo-only helper `tools/compute_phash.py` |
+| Metadata | ExifTool subprocess batches (`third_party/cpp_exiftool` is vendored but not built; extraction shells out to the system `exiftool`) |
+| Video/audio analysis | FFmpeg / FFprobe subprocesses for probing, frame extraction, and audio fingerprints |
+| Parallel processing | `std::thread` pools (`parallel_for`), bounded by per-tool `--threads` |
+| Logging | In-tree logger (`core/logger.*`) |
+| Testing | GoogleTest via CTest |
+| Optional GUI | Qt6 (future; not implemented) |
+| Configuration | JSON (`config/*.json`) |
 
 Keep the core engine independent of the GUI so it can support CLI use, scheduled batch jobs, and a future Qt6 interface.
 
-## 7. Proposed Project Directory Structure
+## 7. Project Directory Structure (as implemented)
 
-```
-file_manager/
-├── config/
-│   ├── settings.json
-│   ├── scoring_rules.json
-│   └── file_types.json
-├── schemas/
-│   ├── inventory.schema.json
-│   ├── metadata.schema.json
-│   ├── catalog.schema.json
-│   ├── duplicates.schema.json
-│   ├── recommendations.schema.json
-│   └── operations.schema.json
-├── tools/
-│   ├── scanner.cpp
+```text
+filededup/
+├── CMakeLists.txt
+├── config/                  # settings.json, scoring_rules.json, file_types.json
+├── schemas/                 # inventory.schema.json, duplicates.schema.json, catalog.schema.json
+├── include/
+│   └── json.hpp             # vendored nlohmann/json (single header)
+├── core/                    # static libraries
+│   ├── logger.*, config.*, json_interface.*, progress_writer.*
+│   ├── hashing.*
+│   ├── catalog_store.*, catalog_interchange.*
+│   ├── operation_journal.*
+│   └── media_similarity.*, duplicate_detector_engine.*
+├── tools/                   # executables (C++ unless noted)
+│   ├── scanner.cpp            # filededup (scanner + catalog init/check)
 │   ├── metadata_extractor.cpp
-│   ├── db_to_json.cpp
-│   ├── json_to_db.cpp
 │   ├── duplicate_detector.cpp
 │   ├── duplicate_evaluator.cpp
 │   ├── file_organizer.cpp
 │   ├── file_renamer.cpp
-│   └── reporter.cpp
-├── core/
-│   ├── json_interface.cpp
-│   ├── catalog_interchange.cpp
-│   ├── file_identity.cpp
-│   ├── hashing.cpp
-│   ├── metadata_rules.cpp
-│   ├── scoring_engine.cpp
-│   ├── transaction_manager.cpp
-│   └── logger.cpp
-├── workflows/
-│   ├── duplicate_workflow.cpp
-│   └── rename_workflow.cpp
-├── tests/
-│   ├── test_scanner.cpp
-│   ├── test_metadata.cpp
-│   ├── test_catalog_interchange.cpp
-│   ├── test_duplicates.cpp
-│   ├── test_scoring.cpp
-│   ├── test_organizer.cpp
-│   └── test_renamer.cpp
-├── workspace/
-│   ├── inventory/
-│   ├── metadata/
-│   ├── duplicates/
-│   ├── recommendations/
-│   └── operations/
-├── reports/
-└── main.cpp
+│   ├── reporter.cpp
+│   ├── json_to_db.cpp, db_to_json.cpp, benchmark_catalog.cpp
+│   ├── display_metadata.py    # installed
+│   ├── list_duplicates.py     # installed
+│   ├── progress_server.py     # installed
+│   └── compute_phash.py       # repo-only helper (not installed)
+├── deployment/              # Docker/Synology packaging + guide
+├── tests/                   # filededup_tests.cpp, test_duplicates.cpp,
+│                            # test_catalog_store.cpp, test_catalog_interchange.cpp,
+│                            # test_reporter_listing.cpp
+├── third_party/
+│   └── cpp_exiftool/          # vendored but not built (see §13.5)
+└── reports/                 # benchmark reports (m4_benchmark_report.md)
 ```
 
 ## 8. Development Phases
 
 - [x] **Phase 1 — Foundation**
-- [ ] **Phase 2 — Metadata**
-- [ ] **Phase 3 — Duplicate detection**
-- [ ] **Phase 4 — Recommendation engine**
-- [ ] **Phase 5 — File management**
-- [ ] **Phase 6 — Metadata renamer**
-- [ ] **Phase 7 — Integration / GUI**
+- [x] **Phase 2 — Metadata**
+- [x] **Phase 3 — Duplicate detection**
+- [x] **Phase 4 — Recommendation engine**
+- [x] **Phase 5 — File management**
+- [x] **Phase 6 — Metadata renamer**
+- [ ] **Phase 7 — Integration / GUI** (CLI integration and reporting complete; Qt6 GUI not implemented)
 
 | Phase | Scope | Deliverable |
 | --- | --- | --- |
@@ -643,7 +627,7 @@ On Synology NAS DSM volumes, `@eaDir` subdirectories contain system-managed thum
 
 ### I. Handle network-mounted filesystems (CIFS/NFS) safely and avoid stale state
 
-When scanning CIFS/SMB or NFS mounts, keep the LMDB catalog on local storage, minimize per-file network RPCs (`d_type` filtering and single `statx` calls), recover from transient `ESTALE` errors by reopening paths with bounded retries, stream progress in batched LMDB commits, use remount-safe `(path, size_bytes, mtime_ns)` incremental diffing when `device_id`/inodes are not stable across remounts, and abort cleanly via a mount-outage circuit breaker without falsely marking unreachable files as deleted.
+When scanning CIFS/SMB or NFS mounts, keep the LMDB catalog on local storage, recover from transient `ESTALE` errors with bounded retries (including a mount-outage circuit breaker), use remount-safe `(path, size_bytes, mtime_ns)` incremental diffing when `device_id`/inodes are not stable across remounts, and abort cleanly without falsely marking unreachable files as deleted. Implemented today: `statx` retry, single `statx` per candidate file via the existing traversal, batched commits after traversal/diff, and network-aware hashing limits. Deferred (see §3.1): `d_type` pre-filtering, per-directory reopen-and-retry, and streaming mid-traversal commits.
 
 ## 10. Recommended Initial Implementation Scope
 
@@ -659,13 +643,18 @@ When scanning CIFS/SMB or NFS mounts, keep the LMDB catalog on local storage, mi
 
 ### Version 2.0
 
-- Image perceptual hashing.
-- Video frame similarity.
-- Audio fingerprinting.
-- More advanced scoring.
+Implemented since 1.0:
+
+- Image perceptual hashing (pHash/dHash with multi-index hashing).
+- Video frame similarity and audio fingerprinting.
 - Metadata-based date renaming by default, with explicit alternate date sources and a missing-date suggestion log.
 - Lossless bidirectional LMDB ↔ JSON catalog interchange using `db_to_json` and `json_to_db --catalog`.
 - Optional `--lowercase` filename option.
+- LMDB default catalog with selectable JSON mode, live progress monitoring (`--progress-file` + `progress_server.py`), and Docker/Synology deployment.
+
+Remaining future work:
+
+- More advanced scoring.
 - Qt6 review interface.
 ## 11. Architectural Recommendations
 
@@ -690,7 +679,7 @@ Settled implementation choices:
 | Metadata hash | Mandatory full SHA-256 for every successfully completed metadata record |
 | Concurrent writers | Multiple tools/processes may write the catalog; LMDB serializes write transactions while readers remain concurrent |
 | Synology `@eaDir` directories | Ignored by default during directory traversal (pruned before descent); opt-in via `--include-eadir` or `"ignore_eadir": false` |
-| Network-mounted roots (CIFS/NFS) | Auto-detected via `statfs` (overridable via `--network-fs`); retry `ESTALE`, batch-commit progress, ignore remount-volatile `device_id` in incremental diffing, and keep LMDB catalogs strictly on local storage |
+| Network-mounted roots (CIFS/NFS) | Auto-detected via `statfs` (overridable via `--network-fs`); retry `ESTALE` (statx/mount-outage circuit breaker), batched commits after traversal/diff (streaming commits deferred), ignore remount-volatile `device_id` in incremental diffing, and keep LMDB catalogs strictly on local storage |
 
 ### Recommended starting configuration
 
@@ -716,7 +705,7 @@ The current JSON-manifest contract (`nlohmann::json` DOM trees) works for small 
 
 | Option | Random Lookup | Updates / Resume | Memory Footprint | Tooling / Ecosystem | Verdict |
 | --- | --- | --- | --- | --- | --- |
-| **LMDB (mmap B+tree)** | Fastest (zero-copy mmap; 2.6–3.5× faster than SQLite on 1M path/hash lookups) | ACID single-writer MVCC transactions, crash-safe | OS-managed page cache (no heap DOM) | `liblmdb-dev` (`0.9.31`) and `python3-lmdb` (`1.4.1`) installed; manual secondary DBIs | **Selected primary catalog (`filededup.lmdb/`)** |
+| **LMDB (mmap B+tree)** | Fastest (zero-copy mmap; 2.6–3.5× faster than SQLite on 1M path/hash lookups) | ACID single-writer MVCC transactions, crash-safe | OS-managed page cache (no heap DOM) | `liblmdb-dev` and `python3-lmdb` installed; manual secondary DBIs | **Selected primary catalog (`filededup.lmdb/`)** |
 | SQLite (WAL mode) | Fast (B-tree indexes, native SQL & prefix `LIKE`) | ACID transactions, partial updates, crash-safe | Bounded (page cache) | Zero-dep Python `sqlite3`, native Qt6 `QSQLITE`; slower point lookups & builds than LMDB | Strong alternative if folder-prefix queries/SQL are prioritized |
 | NDJSON (JSON Lines) | None (full scan) | Append-only | Low (streaming) | Trivial everywhere | Use only for streaming interchange / exports |
 | Parquet / DuckDB | Good analytical scans | Weak OLTP point updates (rename/move/status) | Low | Heavier dependency | Optional future export format |
@@ -751,7 +740,7 @@ reporter ─────────┘       │  ├── fingerprints  (uint
                           │  ├── by_size       (uint64 size_bytes -> DUPSORT uint64 file_id)
                           │  ├── by_dev_inode  (16B dev+inode -> DUPSORT uint64 file_id)
                           │  ├── by_meta_state (1B state -> DUPSORT uint64 file_id)
-                          │  ├── by_duration   (double -> DUPSORT uint64 file_id)
+                          │  ├── by_duration   (uint64 duration-ms -> DUPSORT uint64 file_id)
                           │  ├── dup_groups    (uint64 group_id -> group record + members)
                           │  ├── recs          (uint64 group_id -> recommendation + scores)
                           │  ├── operations    (uint64 op_id -> audit / rollback entry)
@@ -790,7 +779,7 @@ Key design rules:
 | `by_size` | `MDB_INTEGERKEY \| MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | `uint64_t size_bytes` (8 B) | 8 B `uint64_t file_id` | Fast exact-duplicate size grouping & zero-byte lookup (`size == 0`) |
 | `by_dev_inode` | `MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | 16 B `(device_id, inode)` | 8 B `uint64_t file_id` | Incremental scan rename/move tracking |
 | `by_meta_state` | `MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | 1 B enum (`pending`, `done`, `error`, `skipped`) | 8 B `uint64_t file_id` | Resumable chunked metadata extraction |
-| `by_duration` | `MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | 8 B IEEE-754 order-preserving key (or integer milliseconds `uint64_t` with `MDB_INTEGERKEY`) | 8 B `uint64_t file_id` | Sliding-window range scan for video/audio similarity |
+| `by_duration` | `MDB_INTEGERKEY \| MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | `uint64_t` duration milliseconds | 8 B `uint64_t file_id` | Sliding-window range scan for video/audio similarity |
 | `dup_groups` | `MDB_INTEGERKEY` | `uint64_t group_id` (8 B) | Packed group metadata (`detection_type`, `confidence`, `auto_move_eligible`, `similarity_score`, `matching_algorithm`, member `file_id[]`, optional small `details_json`) | Duplicate detector output |
 | `recs` | `MDB_INTEGERKEY` | `uint64_t group_id` (8 B) | Packed recommendation (`keep_file_id`, `decision`, per-member `(file_id, action, score)[]`, `reasons[]`) | Evaluator output |
 | `operations` | `MDB_INTEGERKEY` | `uint64_t op_id` (8 B) | Packed journal entry (`workflow`, `file_id`, `status`, `created_at_ns`, `old_path`, `new_path`, expected size/hash, `reason`) | Durable intent/completion/recovery log for organize/rename/rollback; statuses are `planned`, `intent`, `completed`, `failed`, or `needs_review` |
@@ -816,7 +805,7 @@ Key design rules:
 Migrating storage alone won't eliminate non-JSON bottlenecks at 1M+ files; pair the DB migration with:
 1. **Batched, resumable `metadata_extractor`:**
    - Pull pending `file_id`s from `by_meta_state[pending]` in chunks (e.g. 500–2,000 files).
-   - Use unique temp argfiles (or `cpp_exiftool` persistent stay-open pipe, already in `third_party/cpp_exiftool/`) instead of hardcoded `/tmp/filededup_exif_args.txt` and single `timeout 590 exiftool`.
+   - Use unique temp argfiles for `exiftool` subprocess batches. (`third_party/cpp_exiftool/` is vendored in the repo but **not built or linked** — no CMake target references it — so do not plan around its persistent pipe.)
    - Parallelize `ffprobe` via a bounded thread pool; write results back via a single LMDB writer thread in batched transactions (moving each `file_id` from `by_meta_state[pending]` → `by_meta_state[done|error]`).
    - Make raw EXIF/ffprobe storage opt-in (`--store-raw-metadata`).
 2. **Sub-quadratic similarity search in `duplicate_detector`:**
@@ -887,7 +876,9 @@ sudo cmake --install build
 │   ├── json_to_db
 │   ├── db_to_json
 │   ├── benchmark_catalog
-│   └── display_metadata.py
+│   ├── display_metadata.py
+│   ├── list_duplicates.py
+│   └── progress_server.py
 ├── etc/
 │   └── filededup/
 │       ├── settings.json
@@ -903,7 +894,7 @@ sudo cmake --install build
 
 | CMake Variable | Default Path | Contents |
 | --- | --- | --- |
-| `CMAKE_INSTALL_BINDIR` | `/usr/local/bin` | All compiled CLI executables (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, plus LMDB utilities `json_to_db`, `db_to_json`, `benchmark_catalog`) and executable Python helper `display_metadata.py` |
+| `CMAKE_INSTALL_BINDIR` | `/usr/local/bin` | All compiled CLI executables (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, plus LMDB utilities `json_to_db`, `db_to_json`, `benchmark_catalog`) and executable Python helpers `display_metadata.py`, `list_duplicates.py`, and `progress_server.py` |
 | `CMAKE_INSTALL_SYSCONFDIR/filededup` | `/usr/local/etc/filededup` | Default JSON configuration files (`settings.json`, `scoring_rules.json`, `file_types.json`) |
 | `CMAKE_INSTALL_DATADIR/filededup/schemas` | `/usr/local/share/filededup/schemas` | JSON Schema definitions (`inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json`) |
 

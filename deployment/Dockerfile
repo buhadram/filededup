@@ -46,7 +46,9 @@ RUN chmod 0755 \
       /usr/local/bin/filededup-entrypoint \
       /usr/local/bin/filededup-backup-catalog \
     && filededup --help >/dev/null \
-    && display_metadata.py --help >/dev/null
+    && display_metadata.py --help >/dev/null \
+    && list_duplicates.py --help >/dev/null \
+    && progress_server.py --help >/dev/null
 ENV HOME=/tmp \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
