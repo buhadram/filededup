@@ -186,7 +186,6 @@ int main(int argc, char** argv) {
             {"items_total", nullptr},
             {"current_label", "Current Stage"},
             {"current_item", stage},
-            {"errors", 0},
         }, true);
     };
     auto fail = [&](const std::string& stage, std::size_t errors = 1,
@@ -211,6 +210,11 @@ int main(int argc, char** argv) {
     };
 
     set_stage("loading", "Loading inputs");
+    if (progress.enabled()) {
+        config.error_progress = [&](std::size_t error_count) {
+            progress.update({{"errors", error_count}}, false);
+        };
+    }
 
     if (storage == StorageMode::Lmdb) {
 #ifndef FILEDEDUP_HAVE_CATALOG_STORE

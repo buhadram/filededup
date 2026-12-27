@@ -362,7 +362,7 @@ python3 tools/progress_server.py \
   --progress-file /tmp/detector-progress.json
 ```
 
-Each server watches one progress file. The detector dashboard shows `loading`, `detecting`, and the final result, including duplicate groups and errors. JSON storage mode also reports `saving` while writing `duplicate_groups.json`; in LMDB mode the engine saves results internally before the final update. The current low-risk implementation does not instrument individual detector stages, so it does not show per-file or per-stage completion counts.
+Each server watches one progress file. The detector dashboard shows `loading`, `detecting`, and the final result, including duplicate groups and errors. The error count increases during detection as the engine records errors, and is preserved through the final update. JSON storage mode also reports `saving` while writing `duplicate_groups.json`; in LMDB mode the engine saves results internally before the final update. The implementation does not instrument individual detector stages, so it does not show per-file or per-stage completion counts.
 
 ### Access the monitor
 
@@ -409,7 +409,7 @@ Press `Ctrl-C` in the server terminal to stop the monitor; this does not stop th
 }
 ```
 
-`tool` is `file_scanner` or `duplicate_detector`. The generic fields `counter_label`, `items_done`, `items_total`, `current_label`, and `current_item` describe the dashboard counter and current activity. `items_total` is `null` when the total is unknown. Detector progress additionally includes `groups_found` at completion. The scanner retains `files_scanned`, `current_directory`, and `current_root` for compatibility.
+`tool` is `file_scanner` or `duplicate_detector`. The generic fields `counter_label`, `items_done`, `items_total`, `current_label`, and `current_item` describe the dashboard counter and current activity. `items_total` is `null` when the total is unknown. Detector progress includes a live `errors` count as errors are recorded and adds `groups_found` at completion. The scanner retains `files_scanned`, `current_directory`, and `current_root` for compatibility.
 
 Scanner `status` can be `idle`, `scanning`, `hashing`, `writing`, `completed`, `completed_with_errors`, or `failed`. Detector status can be `loading`, `detecting`, `saving`, `completed`, `completed_with_errors`, or `failed`. Before the first progress file is created, the endpoint returns HTTP `200` with `status: "idle"`. An unreadable or invalid progress file returns HTTP `503`. Progress writes are throttled, so clients should poll rather than expect one update per processed file. Responses include `Cache-Control: no-store`.
 
@@ -450,5 +450,6 @@ The built-in server has **no authentication or TLS**, and the dashboard/API expo
 - If a tool process is killed between writing the temporary file and renaming it into place, a single `.tmp.<pid>` file can be left next to the progress file. It is harmless, has a deterministic name, and is overwritten on the next update.
 - `elapsed_seconds` is measured from tool startup, so it includes input/catalog loading time before active processing starts.
 - Progress writes are throttled to roughly four per second during traversal; very fast runs may finish before an intermediate state is visible, and clients should poll rather than expect one update per file.
-- The detector currently reports lifecycle status and final `groups_found`/`errors`, not live per-stage counters. Per-stage engine instrumentation is intentionally left for the higher-risk implementation phase.
+- The detector reports lifecycle status, live `errors`, and final `groups_found`, but not live per-stage counters. Per-stage engine instrumentation is intentionally deferred as the higher-risk Phase 4 described in `plan/duplicate_detector_progress_plan.md`.
+- Live detector error reporting adds bookkeeping in error-heavy runs even though file writes are throttled; successful files do not invoke the error callback, and no callback is installed without `--progress-file`.
 - Storing the progress file on a CIFS/NFS share adds per-update network round trips; keep it on local storage whenever possible.
