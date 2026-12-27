@@ -93,7 +93,7 @@ sudo cmake --install build
 
 | Path | Contents |
 | --- | --- |
-| `/usr/local/bin/` | All CLI tools: `filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, `json_to_db`, `db_to_json`, `benchmark_catalog`, `display_metadata.py`, and `progress_server.py` |
+| `/usr/local/bin/` | All CLI tools: `filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, `json_to_db`, `db_to_json`, `benchmark_catalog`, `display_metadata.py`, `list_duplicates.py`, and `progress_server.py` |
 | `/usr/local/etc/filededup/` | Default configuration files: `settings.json`, `scoring_rules.json`, `file_types.json` |
 | `/usr/local/share/filededup/schemas/` | JSON Schema definitions: `inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json` |
 
@@ -165,6 +165,22 @@ Commands below use `./build/<tool>` for running directly from the build tree. Af
 | 7 | `file_renamer` | Renames files by date | **Yes** (use `--dry-run` first) |
 
 Steps 1–4 are safe to run at any time. Steps 6 and 7 are the only tools that change files, so run them only after reviewing the reports.
+
+### Optional: live progress monitoring
+
+The scanner and `duplicate_detector` can show live progress in a web dashboard while they run. The dashboard is a separate program that you start yourself, and a tool only writes progress if you pass `--progress-file` when you launch it — the flag cannot be added to a run that has already started.
+
+```bash
+# Terminal 1: start the dashboard first (http://127.0.0.1:8080/)
+python3 tools/progress_server.py \
+  --progress-file /tmp/filededup-progress.json
+
+# Terminal 2: run the tool with the SAME progress-file path
+./build/filededup /path/to/scan --db filededup.lmdb \
+  --progress-file /tmp/filededup-progress.json
+```
+
+Use the same path in both commands: the server only watches that file. Until the tool creates it, the dashboard shows an `idle` status. To monitor `duplicate_detector`, give it its own progress file and port with a second server — see [Monitor duplicate detection](#monitor-duplicate-detection).
 
 ### Optional short name: `filescanner`
 
@@ -280,7 +296,7 @@ See [reports/m4_benchmark_report.md](reports/m4_benchmark_report.md) for measure
 - `--inventory, --input` — input inventory for `--storage json` (default: `file_inventory.json`)
 - `--metadata` — metadata manifest for `--storage json` (default: `file_metadata.json`)
 - `--output` — output groups path for `--storage json` (default: `duplicate_groups.json`)
-- `--progress-file <path>` — atomically write live detection status and final results JSON for monitoring
+- `--progress-file <path>` — atomically write live detection status and final results JSON for monitoring; pass this flag at launch and start the dashboard yourself (see [Live Progress Monitor](#live-progress-monitor))
 - `--threads N`, `--exact-only`, `--no-exact`, `--no-images`, `--no-videos`, `--no-audio`
 - Run `./build/duplicate_detector --help` for perceptual/audio threshold flags.
 
@@ -315,6 +331,17 @@ In LMDB mode, `file_organizer` reconciles pending durable `intent` operations on
 
 `--list-files` replaces the summary with one row per catalog file, in `file_id` order: `file_id`, the full path, `created`, and the first 12 hex characters of the SHA-256 (blank when the file has no full hash). The default is an aligned table; `--format csv` writes CSV with a header row. It requires LMDB storage (the default). `created` is the file's birth time when the filesystem records it; otherwise it is the inode change time, and the catalog does not record which.
 
+### Listing duplicate groups (`tools/list_duplicates.py`)
+
+`reporter` prints only counts, so use `list_duplicates.py` to see the actual duplicate groups. It exports the catalog with `db_to_json` and joins each group's member IDs to file paths. With no arguments it uses the defaults (`--db filededup.lmdb`, `--catalog file_catalog.json`, `--output duplicates.txt`):
+
+```bash
+# From the directory containing filededup.lmdb
+python3 tools/list_duplicates.py
+```
+
+Override any path as needed; `--type` (repeatable) filters by detection type and `--limit N` stops after N groups. `db_to_json` is found on `PATH` when installed, otherwise in `build/db_to_json`; pass `--db-to-json <path>` to override. The catalog is opened read-only and is never modified.
+
 ## Metadata Display
 
 ```bash
@@ -324,6 +351,13 @@ python3 tools/display_metadata.py [--storage lmdb|json] [--db filededup.lmdb] [-
 ## Live Progress Monitor
 
 `tools/progress_server.py` provides an auto-refreshing web dashboard for people and a JSON API for other services. It reads progress files written by `filededup --progress-file` or `duplicate_detector --progress-file`. Each tool and server can run as separate processes, and the dashboard remains available after a run finishes. Python 3 is the only requirement—no web framework or additional packages are needed.
+
+Live monitoring requires both of these, in place before the tool run starts:
+
+1. **Start the dashboard yourself.** `tools/progress_server.py` is a separate program; the tools never start it for you.
+2. **Launch the tool with `--progress-file`.** A run started without this flag writes no progress file, so there is nothing to monitor, and the flag cannot be added once a run has started.
+
+Until the tool creates the progress file, the dashboard reports an `idle` status.
 
 ### Start the server and scanner
 
