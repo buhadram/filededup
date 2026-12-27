@@ -150,6 +150,36 @@ sudo rmdir /usr/local/etc/filededup /usr/local/share/filededup/schemas /usr/loca
 
 Commands below use `./build/<tool>` for running directly from the build tree. After installing to `/usr/local/bin`, invoke `<tool>` directly (and run `display_metadata.py` directly instead of `python3 tools/display_metadata.py`).
 
+### Which tool does what
+
+`filededup` is the name of the whole project, not only the scanner. The scanner is the first step, and the other tools run after it. Follow the steps in order:
+
+| Step | Tool | What it does | Changes files? |
+| --- | --- | --- | --- |
+| 1 | `filededup catalog init` | Creates the empty catalog database (one time) | No |
+| 2 | `filededup` (the scanner) | Walks your folders and records every file | No |
+| 3 | `duplicate_detector` | Finds files with identical or very similar content | No |
+| 4 | `reporter` | Prints a summary of what was found | No |
+| 5 | `duplicate_evaluator` | Decides which copy of each duplicate to keep | No |
+| 6 | `file_organizer` | Moves duplicates to a review folder | **Yes** (use `--dry-run` first) |
+| 7 | `file_renamer` | Renames files by date | **Yes** (use `--dry-run` first) |
+
+Steps 1–4 are safe to run at any time. Steps 6 and 7 are the only tools that change files, so run them only after reviewing the reports.
+
+### Optional short name: `filescanner`
+
+The scanner's real name is `filededup`, but you can also use the shorter name `filescanner` for it. This is an alias: both names run the same program. Create it once after building or installing:
+
+```bash
+# From the build tree
+ln -s filededup build/filescanner
+
+# After installing to /usr/local/bin
+sudo ln -s /usr/local/bin/filededup /usr/local/bin/filescanner
+```
+
+Then `./build/filescanner /mnt/synonas/photo --db filededup.lmdb` works the same as `./build/filededup ...`. The documentation uses `filededup` throughout, because the catalog commands (`filededup catalog init` and `filededup catalog check`) are also part of this program.
+
 ### 1. File Scanner (`build/filededup`)
 
 ```bash
