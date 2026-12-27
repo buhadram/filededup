@@ -1,0 +1,84 @@
+# Personal Use and Redistribution License (PURL)
+
+Copyright (c) 2026 Muhammad Lutfi. All rights reserved.
+
+## 1. Ownership
+
+The Software, including its source code, documentation, and associated materials, is owned by Muhammad Lutfi ("Copyright Holder") and protected by applicable copyright laws.
+
+This license does not transfer ownership or copyright to any user or redistributor.
+
+## 2. Permitted Uses
+
+The Copyright Holder grants you a limited, worldwide, non-exclusive, royalty-free license to:
+
+- Download, install, and use the Software for personal, non-commercial purposes.
+- Study, inspect, and examine the source code.
+- Modify the Software for personal, non-commercial purposes.
+- Make copies for personal use.
+- Share and redistribute the original Software, including its source code, with others free of charge.
+- Share and redistribute modified versions of the Software, including source code, for non-commercial purposes.
+
+## 3. Redistribution Conditions
+
+When redistributing the Software, whether modified or unmodified, you must:
+
+- Include this license with every redistributed copy.
+- Preserve all original copyright, attribution, and licensing notices.
+- Clearly identify any modifications you have made.
+- Not imply endorsement, sponsorship, or affiliation with the Copyright Holder.
+- Not charge a fee for the Software itself or access to the Software.
+
+Reasonable fees for physical media or actual distribution costs are permitted, provided they do not constitute commercial exploitation of the Software.
+
+## 4. Prohibited Uses
+
+Without prior written permission from the Copyright Holder, you may not:
+
+- Use the Software for commercial or business purposes.
+- Sell, sublicense, rent, or commercially distribute the Software.
+- Offer the Software as a commercial hosted or managed service.
+- Incorporate the Software into commercial products or services.
+- Use the Software to provide paid services to third parties.
+- Remove or alter original copyright and licensing notices.
+- Claim ownership of the original Software.
+
+## 5. Commercial Licensing
+
+Commercial use, deployment, distribution, integration, or other business activities require a separate written commercial license from the Copyright Holder.
+
+The Copyright Holder reserves the right to offer commercial licenses under separate terms and conditions.
+
+## 6. Contributions and Modifications
+
+Contributors retain copyright in their original contributions.
+
+By submitting contributions, contributors agree to grant the Copyright Holder sufficient rights to use, modify, distribute, sublicense, and commercially license those contributions.
+
+A separate Contributor License Agreement (CLA) may be required.
+
+## 7. Termination
+
+This license terminates automatically upon material violation of its terms, subject to applicable law.
+
+Upon termination, you must cease activities that are no longer authorized under this license.
+
+## 8. Disclaimer of Warranty
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT, TO THE MAXIMUM EXTENT PERMITTED BY LAW.
+
+## 9. Limitation of Liability
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, THE COPYRIGHT HOLDER SHALL NOT BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE USE OR DISTRIBUTION OF THE SOFTWARE.
+
+## 10. Third-Party Software
+
+This Software may include or depend on third-party software components that are licensed under their respective open-source or other licenses.
+
+Such third-party components are not owned by the Copyright Holder and are not relicensed under this Personal Use and Redistribution License.
+
+Each third-party component remains subject to its original license terms.
+
+Applicable third-party copyright notices, license texts, and attribution requirements are provided in the relevant source files, third-party directories, or accompanying NOTICE and THIRD_PARTY_LICENSES files.
+
+Nothing in this license is intended to restrict rights granted directly to recipients under the applicable licenses of third-party components.
