@@ -146,6 +146,133 @@ sudo xargs rm -f < build/install_manifest.txt
 sudo rmdir /usr/local/etc/filededup /usr/local/share/filededup/schemas /usr/local/share/filededup 2>/dev/null || true
 ```
 
+## Step-by-Step for Beginners
+
+New to this project? This is the short version: follow the steps in order, and you will go from an empty folder to a cleaned-up photo/file collection. Each step links to the detailed section for its options and edge cases.
+
+Conventions used below:
+
+- Commands run **from the project root** (the folder containing `CMakeLists.txt`) and use `./build/<tool>`. If you [installed the tools](#installation-linux) instead, drop the `./build/` prefix and run `<tool>` directly.
+- `--db filededup.lmdb` is the default catalog path every tool shares, so you can omit it — the steps show it explicitly so it is clear which catalog you are using.
+- Keep the catalog (`filededup.lmdb`) on a **local disk**, never on the network share you are scanning.
+
+### Step 1: Install and build (one time)
+
+Install the prerequisites, then build the tools:
+
+```bash
+sudo apt install -y build-essential cmake pkg-config liblmdb-dev lmdb-utils \
+  python3-lmdb libssl-dev libimage-exiftool-perl ffmpeg python3-pil python3-tabulate
+cmake -S . -B build
+cmake --build build -j
+```
+
+Details: [Prerequisites & Setup](#prerequisites--setup) · [Build & Test](#build--test)
+
+### Step 2: Create the catalog (one time)
+
+The catalog is the database all tools share. Create it once; re-running this later is safe and will not erase anything:
+
+```bash
+./build/filededup catalog init --db filededup.lmdb
+```
+
+Details: [LMDB Catalog Notes](#lmdb-catalog-notes)
+
+### Step 3: Scan your folders
+
+Point the scanner at the folder(s) you want to check. It only records files — it never changes them — and re-running it later picks up only what changed:
+
+```bash
+./build/filededup /path/to/your/photos --db filededup.lmdb
+```
+
+Details: [1. File Scanner](#1-file-scanner-buildfilededup)
+
+> **Tip — watch long scans live:** start `python3 tools/progress_server.py --progress-file /tmp/scan-progress.json` in one terminal, add the *same* `--progress-file /tmp/scan-progress.json` to the scanner command, and open <http://127.0.0.1:8080/>. See [Live Progress Monitor](#live-progress-monitor).
+
+### Step 4: (Recommended) Extract metadata
+
+For photos and videos, extract EXIF/video details (dates, dimensions, camera). This improves keep/remove decisions later and enables rename-by-date. Builds full SHA-256 hashes too, so duplicate detection afterwards is faster:
+
+```bash
+./build/metadata_extractor --db filededup.lmdb
+```
+
+Details: [2. Metadata Extractor](#2-metadata-extractor-buildmetadata_extractor)
+
+### Step 5: Find duplicates
+
+First pass — exact copies only (identical bytes), which is the safe place to start:
+
+```bash
+./build/duplicate_detector --db filededup.lmdb --exact-only
+```
+
+Omit `--exact-only` to also look for *similar* images/videos/audio. Like the scanner, this changes nothing on disk. Modern runs can take a few minutes on large collections; the [progress dashboard tip](#step-3-scan-your-folders) above works here too (use its own `--progress-file` and port).
+
+Details: [3. Duplicate Detector](#3-duplicate-detector-buildduplicate_detector)
+
+### Step 6: Look at what was found
+
+Two views: a summary count, then the actual groups with every copy listed:
+
+```bash
+./build/reporter --db filededup.lmdb
+python3 tools/list_duplicates.py --db filededup.lmdb
+```
+
+`reporter` only prints totals (e.g. “Exact duplicate groups: 2255”); `list_duplicates.py` writes `duplicates.txt` with one header per group and every member path under it — this is what you review before touching anything.
+
+Details: [7. Reporter](#7-reporter-buildreporter) · [Listing duplicate groups](#listing-duplicate-groups-toolslist_duplicatespy)
+
+### Step 7: Decide which copy to keep
+
+The evaluator scores each copy (age, resolution, path, …) and recommends one to keep per group. It still changes nothing:
+
+```bash
+./build/duplicate_evaluator --db filededup.lmdb --config config/scoring_rules.json
+```
+
+Details: [4. Duplicate Evaluator](#4-duplicate-evaluator-buildduplicate_evaluator)
+
+### Step 8: Move the extra copies to a review folder ⚠️
+
+This is the first step that **moves your files** — but to a `File_Review` folder, never a deletion. Always preview with `--dry-run` first and check the output:
+
+```bash
+# Preview only: shows what would move, moves nothing
+./build/file_organizer --db filededup.lmdb --dry-run
+
+# Happy with the preview? Run it for real
+./build/file_organizer --db filededup.lmdb --review-root File_Review
+```
+
+Inspect `File_Review` yourself before deleting anything in it. If you see surprises (for example many copies under a Synology `#recycle` folder), stop and reconsider the scan roots or excludes in [Step 3](#step-3-scan-your-folders).
+
+Details: [5. File Organizer](#5-file-organizer-buildfile_organizer)
+
+### Step 9: (Optional) Rename files by date ⚠️
+
+Rename the kept files to a sortable `YYYY-MM-DD_HH-MM-SS_<original name>` scheme based on their embedded date. Same rule as Step 8: preview first:
+
+```bash
+./build/file_renamer --db filededup.lmdb --dry-run
+./build/file_renamer --db filededup.lmdb
+```
+
+Details: [6. File Renamer](#6-file-renamer-buildfile_renamer)
+
+### Safety checklist
+
+- **Steps 1–7 are safe:** they only read files and write to the catalog/reports. Steps 8–9 are the only ones that move/rename files — always `--dry-run` first, and always review `duplicates.txt` before them.
+- Nothing is ever deleted for you: the organizer only *moves* copies to `File_Review`.
+- Re-running the scan, detector, reporter, or evaluator is harmless; results are refreshed, not duplicated.
+- `catalog check` verifies catalog integrity at any time: `./build/filededup catalog check --db filededup.lmdb`
+- Unsure about a move/rename? Stop, and re-check `duplicates.txt` plus the [File Organizer](#5-file-organizer-buildfile_organizer) / [File Renamer](#6-file-renamer-buildfile_renamer) sections before re-running anything.
+
+That is the whole workflow. For every flag and edge case, follow the section links above — especially the [File Scanner](#1-file-scanner-buildfilededup) network-filesystem notes if your photos live on a NAS.
+
 ## Tools and Parameters
 
 Commands below use `./build/<tool>` for running directly from the build tree. After installing to `/usr/local/bin`, invoke `<tool>` directly (and run `display_metadata.py` directly instead of `python3 tools/display_metadata.py`).
