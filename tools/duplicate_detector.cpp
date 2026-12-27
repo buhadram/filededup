@@ -220,6 +220,7 @@ int main(int argc, char** argv) {
 #ifndef FILEDEDUP_HAVE_CATALOG_STORE
         std::cerr << "LMDB catalog support is unavailable: rebuild with LMDB installed, "
                   << "or pass --storage json.\n";
+        fail("LMDB support unavailable");
         return 2;
 #else
         filededup::CatalogStore store;
