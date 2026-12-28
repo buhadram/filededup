@@ -1099,6 +1099,77 @@ TEST_F(FileDedupCliTest, M3EndToEndDefaultLmdbWorkflowAndDisplayMetadata) {
     EXPECT_TRUE(store.check_integrity().ok);
 }
 
+TEST_F(FileDedupCliTest, OrganizerLogLevelAndLogFileFlags) {
+    const fs::path db = temp_dir / "organizer_log.lmdb";
+    const fs::path empty_file = temp_dir / "empty.txt";
+    {
+        std::ofstream ofs(empty_file);
+        ASSERT_TRUE(ofs.good());
+    }
+    ASSERT_TRUE(fs::exists(empty_file));
+    {
+        filededup::CatalogConfig cat_cfg;
+        cat_cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+        filededup::CatalogStore store;
+        ASSERT_TRUE(store.open(db, cat_cfg));
+        filededup::CatalogFileRecord rec;
+        rec.path = empty_file.string();
+        rec.size_bytes = 0;
+        rec.category = filededup::FileCategory::Other;
+        ASSERT_TRUE(store.upsert_file(rec).has_value());
+        store.close();
+    }
+
+    const fs::path log_file = temp_dir / "logs" / "organizer.log";
+    const fs::path stdout_file = temp_dir / "organizer_stdout.txt";
+    ASSERT_EQ(std::system((shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " --review-root " +
+                           shell_quote((temp_dir / "review").string()) +
+                           " --dry-run --log-level debug --log-file " +
+                           shell_quote(log_file.string()) + " > " +
+                           shell_quote(stdout_file.string()))
+                              .c_str()),
+              0);
+    EXPECT_TRUE(fs::exists(empty_file));  // dry-run moved nothing
+
+    ASSERT_TRUE(fs::exists(log_file));
+    {
+        std::ifstream lfs(log_file);
+        const std::string text((std::istreambuf_iterator<char>(lfs)), {});
+        EXPECT_NE(text.find("[organizer]"), std::string::npos);
+        EXPECT_NE(text.find("Starting organize"), std::string::npos);
+        EXPECT_NE(text.find("Organize targets: duplicates=0 zero_byte=1"), std::string::npos);
+        EXPECT_NE(text.find("planned: " + empty_file.string()), std::string::npos);
+        EXPECT_NE(text.find("Operations: 1 (dry_run=1, planned=1, completed=0"), std::string::npos);
+    }
+    {
+        std::ifstream ofs(stdout_file);
+        const std::string text((std::istreambuf_iterator<char>(ofs)), {});
+        EXPECT_NE(text.find("Operations: 1 (dry_run=1, planned=1, completed=0"), std::string::npos);
+    }
+
+    // Catalog-open failures are logged to the file as well.
+    const fs::path missing_log = temp_dir / "missing.log";
+    const fs::path missing_db = temp_dir / "missing.lmdb";
+    EXPECT_NE(std::system((shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --db " +
+                           shell_quote(missing_db.string()) + " --log-file " +
+                           shell_quote(missing_log.string()) + " >/dev/null 2>&1")
+                              .c_str()),
+              0);
+    ASSERT_TRUE(fs::exists(missing_log));
+    {
+        std::ifstream lfs(missing_log);
+        const std::string text((std::istreambuf_iterator<char>(lfs)), {});
+        EXPECT_NE(text.find("Cannot open LMDB catalog"), std::string::npos);
+    }
+
+    // Invalid --log-level is a usage error.
+    EXPECT_NE(std::system((shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " --log-level bogus >/dev/null 2>&1")
+                              .c_str()),
+              0);
+}
+
 TEST_F(FileDedupCliTest, M3OperationJournalReconcilesInterruptedMovesAndRefusesConflicts) {
     const fs::path db = temp_dir / "journal.lmdb";
     filededup::CatalogConfig cat_cfg;

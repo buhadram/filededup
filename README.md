@@ -440,10 +440,10 @@ In LMDB mode, duplicate detection uses `by_size` buckets, cached partial/full SH
 ### 5. File Organizer (`build/file_organizer`)
 
 ```bash
-./build/file_organizer [--storage lmdb|json] [--db filededup.lmdb] [--review-root File_Review] [--dry-run] [--inventory file_inventory.json] [--recommendations duplicate_recommendations.json] [--output file_operations.json]
+./build/file_organizer [--storage lmdb|json] [--db filededup.lmdb] [--review-root File_Review] [--dry-run] [--inventory file_inventory.json] [--recommendations duplicate_recommendations.json] [--output file_operations.json] [--log-level debug|info|warn|error] [--log-file <path>]
 ```
 
-In LMDB mode, `file_organizer` reconciles pending durable `intent` operations on startup, verifies source/destination identity, refuses occupied conflicting destinations, and atomically updates catalog paths and operation status.
+In LMDB mode, `file_organizer` reconciles pending durable `intent` operations on startup, verifies source/destination identity, refuses occupied conflicting destinations, and atomically updates catalog paths and operation status. Like the other tools, it accepts `--log-level` (default `info`) and `--log-file <path>` to append structured logs (component `organizer`) to a file; failed moves are logged as errors and per-file planned/moved operations at `debug` level.
 
 ### 6. File Renamer (`build/file_renamer`)
 
