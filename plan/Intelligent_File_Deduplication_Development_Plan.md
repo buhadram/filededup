@@ -294,6 +294,15 @@ Default naming format: `YYYY-MM-DD_hh-mm-ss_original-name.extension`.
 
 **Missing-date suggestion log:** Generate a machine-readable `rename_suggestions.json` by default (or store suggestions in the selected LMDB catalog). Each entry records `file_id`, current path, reason no selected date was available, candidate name, candidate date source (such as filesystem creation time), and that the candidate is a suggestion only. The reporter summarizes the suggestion count. Suggestions do not mutate files or catalog paths.
 
+**Timestamp-first stem construction & filename-date fallback:**
+- Only **full** timestamps (year, month, day, hour, minute, second — e.g. `YYYYMMDD_HHMMSS`, `YYYY-MM-DD_HH-MM-SS`, `YYYYMMDDHHMMSS`) are recognized as filename timestamps. Partial numbers (such as 4-digit tokens like `2024` in `IMG_2024_ISO.JPG`, which can be camera sequence numbers, or date-only tokens without time) are never treated as timestamps.
+- Renamed filenames always begin with the formatted timestamp (`YYYY-MM-DD_HH-MM-SS`, plus `-FF` 2-digit subseconds when present in a matching filename timestamp), never duplicating an existing full timestamp token:
+  - When the original stem contains a full timestamp token (`find_filename_date_token`), the formatted timestamp goes first and any non-timestamp prefix/suffix parts follow in their original order (`ABC_20261227_203801000_iOS.jpg` → `2026-12-27_20-38-01-00_ABC_iOS.jpg`, or `2026-12-27_20-38-01-00_abc_ios.jpg` with `--lowercase`). If embedded capture metadata exists, the metadata date wins and replaces the filename timestamp while keeping the non-timestamp tokens.
+  - Otherwise (including stems with 4-digit numbers like `IMG_2024_ISO.JPG` or `IMG_0001.JPG`), the formatted date is prepended to the whole original stem when date metadata exists (`IMG_2024_ISO.JPG` with metadata `2025:11:30 12:30:00` → `2025-11-30_12-30-00_IMG_2024_ISO.JPG`).
+  - Every renamed output is a fixed point of stem construction, so re-runs skip already-formatted files idempotently (and re-running with `--lowercase` lowercases in place without double-prefixing).
+- When `--date-source embedded` is selected and embedded capture metadata is missing, `file_renamer` falls back to a valid **full** timestamp token in the filename for renaming (without modifying file metadata unless `--fill-date-from-filename` is enabled); files lacking both embedded metadata and a full filename timestamp (such as `IMG_2024_ISO.JPG` without metadata) are not renamed and go to `rename_suggestions.json`.
+
+**Filename-derived capture-date backfill (implemented, opt-in):** `--fill-date-from-filename` (off by default) infers a capture date from a timestamp embedded in the filename of image/video files (e.g. `ABC_20261227_203801000_iOS.jpg` → `2026:12:27 20:38:01`; arbitrary prefix/suffix ignored via digit-boundary regex tiers, strict calendar/leap-year validation, `core/filename_date.*`). When the file's `date_time_original` is empty in both the catalog and the file's embedded metadata, the inferred date is written into the file via `exiftool` (sibling temp copy + read-back verification + atomic replace; proprietary RAW formats and read-only containers are skipped), and the catalog is atomically updated (metadata date, size, mtime/inode, full SHA-256) with a `metadata_backfill` audit operation. Existing dates are never overwritten. `--no-rename` restricts a run to backfill only; `--dry-run` previews without running `exiftool`. Because file bytes and hashes change, run duplicate detection before (or re-run it after) backfilling.
 
 Example usage:
 ```bash
@@ -306,6 +315,12 @@ Example usage:
 
 # Explicitly use filesystem creation time instead of embedded capture dates
 ./build/file_renamer --db filededup.lmdb --date-source filesystem-created
+
+# Backfill missing capture dates from filename timestamps and rename (image/video only)
+./build/file_renamer --db filededup.lmdb --fill-date-from-filename
+
+# Backfill missing capture dates without renaming
+./build/file_renamer --db filededup.lmdb --fill-date-from-filename --no-rename
 ```
 
 
@@ -603,7 +618,7 @@ On startup, reconcile every nonterminal operation before retrying work. If the s
 
 ### C. Preserve original metadata
 
-Renaming and moving files should not alter embedded metadata.
+Renaming and moving files should not alter embedded metadata. Explicit opt-in exception: `file_renamer --fill-date-from-filename` writes an inferred capture date into image/video files whose embedded capture date is empty, and refreshes the catalog's size/SHA-256 identity in the same transaction (see §3.6).
 
 ### D. Support interrupted workflows
 

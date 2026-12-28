@@ -261,6 +261,8 @@ Rename the kept files to a sortable `YYYY-MM-DD_HH-MM-SS_<original name>` scheme
 ./build/file_renamer --db filededup.lmdb
 ```
 
+Photos/videos missing an embedded capture date can get one backfilled from their filename with `--fill-date-from-filename` (e.g. `IMG_20261227_203801000.jpg` → `2026-12-27 20:38:01`); add `--no-rename` to only backfill dates without renaming. This writes into the files' embedded metadata, so run it after deduplication (Step 7–8) or re-run detection afterwards.
+
 Details: [6. File Renamer](#6-file-renamer-buildfile_renamer)
 
 ### Safety checklist
@@ -438,16 +440,24 @@ In LMDB mode, duplicate detection uses `by_size` buckets, cached partial/full SH
 ### 5. File Organizer (`build/file_organizer`)
 
 ```bash
-./build/file_organizer [--storage lmdb|json] [--db filededup.lmdb] [--review-root File_Review] [--dry-run] [--inventory file_inventory.json] [--recommendations duplicate_recommendations.json] [--output file_operations.json]
+./build/file_organizer [--storage lmdb|json] [--db filededup.lmdb] [--review-root File_Review] [--dry-run] [--inventory file_inventory.json] [--recommendations duplicate_recommendations.json] [--output file_operations.json] [--log-level debug|info|warn|error] [--log-file <path>]
 ```
 
-In LMDB mode, `file_organizer` reconciles pending durable `intent` operations on startup, verifies source/destination identity, refuses occupied conflicting destinations, and atomically updates catalog paths and operation status.
+In LMDB mode, `file_organizer` reconciles pending durable `intent` operations on startup, verifies source/destination identity, refuses occupied conflicting destinations, and atomically updates catalog paths and operation status. Like the other tools, it accepts `--log-level` (default `info`) and `--log-file <path>` to append structured logs (component `organizer`) to a file; failed moves are logged as errors and per-file planned/moved operations at `debug` level.
 
 ### 6. File Renamer (`build/file_renamer`)
 
 ```bash
-./build/file_renamer [--storage lmdb|json] [--db filededup.lmdb] [--date-source embedded|filesystem-created|filesystem-modified] [--lowercase] [--dry-run] [--suggestions rename_suggestions.json] [--input file_inventory.json] [--metadata file_metadata.json] [--output rename_operations.json]
+./build/file_renamer [--storage lmdb|json] [--db filededup.lmdb] [--date-source embedded|filesystem-created|filesystem-modified] [--lowercase] [--dry-run] [--suggestions rename_suggestions.json] [--input file_inventory.json] [--metadata file_metadata.json] [--output rename_operations.json] [--fill-date-from-filename] [--no-rename]
 ```
+
+Renamed filenames always place the formatted timestamp first (`YYYY-MM-DD_HH-MM-SS`, plus `-FF` 2-digit subseconds when present in a matching filename timestamp), followed by any non-date tokens in their original order. Only **full** timestamps (year, month, day, hour, minute, second — e.g. `YYYYMMDD_HHMMSS`, `YYYY-MM-DD_HH-MM-SS`, `YYYYMMDDHHMMSS`) are recognized as filename timestamps; partial numbers such as 4-digit tokens (`IMG_2024_ISO.JPG`, where `2024` may be a camera sequence number) or date-only tokens never count as timestamps:
+
+- **Filename contains a full timestamp token:** the timestamp moves to the front in `YYYY-MM-DD_HH-MM-SS[-FF]` form and remaining prefix/suffix parts follow in order — e.g. `ABC_20261227_203801000_iOS.jpg` → `2026-12-27_20-38-01-00_ABC_iOS.jpg` (or `2026-12-27_20-38-01-00_abc_ios.jpg` with `--lowercase`). If embedded capture metadata exists, its date wins and replaces the filename timestamp while preserving the non-date tokens (`ABC_iOS`). When `--date-source embedded` is active and embedded capture metadata is missing, a full filename timestamp is used automatically for renaming (without modifying file metadata unless `--fill-date-from-filename` is passed).
+- **No full timestamp in filename (including partial numbers like `IMG_2024_ISO.JPG`):** if embedded/selected date metadata exists, `<date>_<original-name>` is produced (e.g. `IMG_2024_ISO.JPG` with capture date `2025-11-30 12:30:00` → `2025-11-30_12-30-00_IMG_2024_ISO.JPG`, or `..._img_2024_iso.jpg` with `--lowercase`). If no date metadata exists either, the file is **not** renamed and is recorded in `rename_suggestions.json`.
+- **Idempotency:** files already in the target format are skipped on re-runs (re-running with `--lowercase` converts case in place without double-prefixing).
+
+`--fill-date-from-filename` (off by default) additionally backfills missing capture dates into **image and video** files whose filename embeds a timestamp. For each such file with an empty `date_time_original`, it writes the inferred date into the file's embedded metadata via `exiftool` (sibling temp copy + verification + atomic replace; RAW and read-only containers are skipped) and updates the catalog metadata plus size/SHA-256 atomically, then renames as above. Existing dates — in the catalog or on disk — are never overwritten. `--no-rename` restricts a run to the backfill (no file renames); it requires `--fill-date-from-filename`. `--dry-run` previews both without touching files or running `exiftool`. Because the backfill changes file bytes and SHA-256, run `duplicate_detector`/`file_organizer` before `--fill-date-from-filename` (or re-run detection afterwards).
 
 ### 7. Reporter (`build/reporter`)
 

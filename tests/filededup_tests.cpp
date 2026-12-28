@@ -218,6 +218,70 @@ TEST_F(FileDedupCliTest, ExtractsImageAndVideoMetadata) {
 #endif
 }
 
+TEST_F(FileDedupCliTest, MetadataExtractorSkipsZeroSentinelDateTags) {
+#ifndef METADATA_EXTRACTOR_EXECUTABLE
+    GTEST_SKIP() << "metadata_extractor target is disabled (third_party/cpp_exiftool not present)";
+#else
+    const fs::path input_dir = temp_dir / "zero_dates";
+    const fs::path mock_bin = temp_dir / "mock-bin-zero";
+    fs::create_directories(input_dir);
+    fs::create_directories(mock_bin);
+    for (const char* name : {"fallback.jpg", "precedence.jpg", "chain.jpg", "allzero.jpg"}) {
+        std::ofstream(input_dir / name) << "image";
+    }
+
+    // Mock exiftool: DateTimeOriginal zero must not shadow fallback tags;
+    // a valid DateTimeOriginal still wins; all-zero yields no usable date.
+    const auto rec = [&input_dir](const char* name, const char* tags) {
+        return std::string("{\"SourceFile\":\"") + (input_dir / name).string() + "\"," + tags + "}";
+    };
+    const std::string script =
+        "#!/bin/sh\nprintf '%s\\n' '[" +
+        rec("fallback.jpg",
+            "\"DateTimeOriginal\":\"0000:00:00 00:00:00\",\"CreateDate\":\"2024:01:02 03:04:05\"") +
+        "," +
+        rec("precedence.jpg",
+            "\"DateTimeOriginal\":\"2020:05:06 07:08:09\",\"CreateDate\":\"2024:01:02 03:04:05\"") +
+        "," +
+        rec("chain.jpg",
+            "\"DateTimeOriginal\":\"\",\"CreateDate\":\"0000:00:00 00:00:00\","
+            "\"MediaCreateDate\":\"0000:00:00 00:00:00\",\"CreationDate\":\"2019:11:12 13:14:15\"") +
+        "," + rec("allzero.jpg", "\"DateTimeOriginal\":\"0000:00:00 00:00:00\"") + "]'\n";
+    write_executable(mock_bin / "exiftool", script);
+
+    const fs::path inventory = temp_dir / "zero_inventory.json";
+    const fs::path output = temp_dir / "zero_metadata.json";
+    {
+        std::ofstream manifest(inventory);
+        manifest << json{
+            {"schema_version", "1.0"},
+            {"files", json::array({
+                {{"file_id", "1"}, {"path", (input_dir / "fallback.jpg").string()}},
+                {{"file_id", "2"}, {"path", (input_dir / "precedence.jpg").string()}},
+                {{"file_id", "3"}, {"path", (input_dir / "chain.jpg").string()}},
+                {{"file_id", "4"}, {"path", (input_dir / "allzero.jpg").string()}}
+            })}
+        }.dump(2);
+    }
+
+    const std::string command = "env PATH=" + shell_quote(mock_bin.string()) +
+        ":\"$PATH\" " + shell_quote(METADATA_EXTRACTOR_EXECUTABLE) +
+        " --storage json" +
+        " --input " + shell_quote(inventory.string()) +
+        " --output " + shell_quote(output.string());
+    ASSERT_EQ(std::system(command.c_str()), 0);
+
+    std::ifstream metadata_file(output);
+    const json metadata = json::parse(metadata_file);
+    const auto& files = metadata.at("files");
+    ASSERT_EQ(files.size(), 4);
+    EXPECT_EQ(files[0].at("metadata").at("date_time_original"), "2024:01:02 03:04:05");
+    EXPECT_EQ(files[1].at("metadata").at("date_time_original"), "2020:05:06 07:08:09");
+    EXPECT_EQ(files[2].at("metadata").at("date_time_original"), "2019:11:12 13:14:15");
+    EXPECT_EQ(files[3].at("metadata").find("date_time_original"), files[3].at("metadata").end());
+#endif
+}
+
 TEST_F(FileDedupCliTest, ConfigAndSchemaFilesAreValidJson) {
     const fs::path src_dir(FILEDEDUP_SOURCE_DIR);
     for (const auto& rel : {"config/settings.json", "config/file_types.json", "schemas/inventory.schema.json"}) {
@@ -1096,6 +1160,126 @@ TEST_F(FileDedupCliTest, M3EndToEndDefaultLmdbWorkflowAndDisplayMetadata) {
 
     filededup::CatalogStore store;
     ASSERT_TRUE(store.open(db));
+    EXPECT_TRUE(store.check_integrity().ok);
+}
+
+TEST_F(FileDedupCliTest, OrganizerLogLevelAndLogFileFlags) {
+    const fs::path db = temp_dir / "organizer_log.lmdb";
+    const fs::path empty_file = temp_dir / "empty.txt";
+    {
+        std::ofstream ofs(empty_file);
+        ASSERT_TRUE(ofs.good());
+    }
+    ASSERT_TRUE(fs::exists(empty_file));
+    {
+        filededup::CatalogConfig cat_cfg;
+        cat_cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+        filededup::CatalogStore store;
+        ASSERT_TRUE(store.open(db, cat_cfg));
+        filededup::CatalogFileRecord rec;
+        rec.path = empty_file.string();
+        rec.size_bytes = 0;
+        rec.category = filededup::FileCategory::Other;
+        ASSERT_TRUE(store.upsert_file(rec).has_value());
+        store.close();
+    }
+
+    const fs::path log_file = temp_dir / "logs" / "organizer.log";
+    const fs::path stdout_file = temp_dir / "organizer_stdout.txt";
+    ASSERT_EQ(std::system((shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " --review-root " +
+                           shell_quote((temp_dir / "review").string()) +
+                           " --dry-run --log-level debug --log-file " +
+                           shell_quote(log_file.string()) + " > " +
+                           shell_quote(stdout_file.string()))
+                              .c_str()),
+              0);
+    EXPECT_TRUE(fs::exists(empty_file));  // dry-run moved nothing
+
+    ASSERT_TRUE(fs::exists(log_file));
+    {
+        std::ifstream lfs(log_file);
+        const std::string text((std::istreambuf_iterator<char>(lfs)), {});
+        EXPECT_NE(text.find("[organizer]"), std::string::npos);
+        EXPECT_NE(text.find("Starting organize"), std::string::npos);
+        EXPECT_NE(text.find("Organize targets: duplicates=0 zero_byte=1"), std::string::npos);
+        EXPECT_NE(text.find("planned: " + empty_file.string()), std::string::npos);
+        EXPECT_NE(text.find("Operations: 1 (dry_run=1, planned=1, completed=0"), std::string::npos);
+    }
+    {
+        std::ifstream ofs(stdout_file);
+        const std::string text((std::istreambuf_iterator<char>(ofs)), {});
+        EXPECT_NE(text.find("Operations: 1 (dry_run=1, planned=1, completed=0"), std::string::npos);
+    }
+
+    // Catalog-open failures are logged to the file as well.
+    const fs::path missing_log = temp_dir / "missing.log";
+    const fs::path missing_db = temp_dir / "missing.lmdb";
+    EXPECT_NE(std::system((shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --db " +
+                           shell_quote(missing_db.string()) + " --log-file " +
+                           shell_quote(missing_log.string()) + " >/dev/null 2>&1")
+                              .c_str()),
+              0);
+    ASSERT_TRUE(fs::exists(missing_log));
+    {
+        std::ifstream lfs(missing_log);
+        const std::string text((std::istreambuf_iterator<char>(lfs)), {});
+        EXPECT_NE(text.find("Cannot open LMDB catalog"), std::string::npos);
+    }
+
+    // Invalid --log-level is a usage error.
+    EXPECT_NE(std::system((shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --db " +
+                           shell_quote(db.string()) + " --log-level bogus >/dev/null 2>&1")
+                              .c_str()),
+              0);
+}
+
+TEST_F(FileDedupCliTest, OrganizerStoresAbsoluteReviewPaths) {
+    const fs::path db = temp_dir / "organizer_abs.lmdb";
+    const fs::path empty_file = temp_dir / "empty.txt";
+    {
+        std::ofstream ofs(empty_file);
+        ASSERT_TRUE(ofs.good());
+    }
+    uint64_t file_id = 0;
+    {
+        filededup::CatalogConfig cat_cfg;
+        cat_cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+        filededup::CatalogStore store;
+        ASSERT_TRUE(store.open(db, cat_cfg));
+        filededup::CatalogFileRecord rec;
+        rec.path = empty_file.string();
+        rec.size_bytes = 0;
+        rec.category = filededup::FileCategory::Other;
+        // Durable intents require an expected SHA-256; give the empty file its real digest.
+        const auto digest = filededup::sha256_hex_to_raw(
+            filededup::sha256_bytes(reinterpret_cast<const uint8_t*>(""), 0));
+        ASSERT_TRUE(digest.has_value());
+        rec.has_full_sha256 = true;
+        rec.full_sha256 = *digest;
+        rec.hash_state = filededup::HashState::Full;
+        const auto id = store.upsert_file(rec);
+        ASSERT_TRUE(id.has_value());
+        file_id = *id;
+        store.close();
+    }
+
+    // Run from temp_dir with a RELATIVE --review-root: the catalog must store
+    // the absolute destination path, not "File_Review/...".
+    const std::string cmd = "cd " + shell_quote(temp_dir.string()) + " && " +
+                            shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --db " +
+                            shell_quote(db.string()) + " --review-root File_Review >/dev/null";
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    const fs::path expected = temp_dir / "File_Review" / "zero_size" / "empty.txt";
+    EXPECT_TRUE(fs::exists(expected));
+    EXPECT_FALSE(fs::exists(empty_file));
+
+    filededup::CatalogStore store;
+    ASSERT_TRUE(store.open(db));
+    const auto frec = store.get_file_by_id(file_id);
+    ASSERT_TRUE(frec.has_value());
+    EXPECT_EQ(frec->path, expected.string());
     EXPECT_TRUE(store.check_integrity().ok);
 }
 

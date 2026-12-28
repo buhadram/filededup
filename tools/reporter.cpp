@@ -200,6 +200,13 @@ ListingRow listing_row(const filededup::CatalogFileRecord& rec) {
     ListingRow row;
     row.file_id = std::to_string(rec.file_id);
     row.path = rec.path;
+    // Display full (absolute) paths: absolutize any legacy relative paths
+    // stored by older organizer runs against the current directory.
+    if (!row.path.empty() && std::filesystem::path(row.path).is_relative()) {
+        std::error_code ec;
+        const auto abs_path = std::filesystem::absolute(row.path, ec);
+        if (!ec) row.path = abs_path.lexically_normal().string();
+    }
     // ctime_ns is the birth time when the filesystem reports it, otherwise the inode change time.
     if (rec.ctime_ns > 0) {
         row.created = filededup::format_utc_iso8601(static_cast<std::time_t>(rec.ctime_ns / 1000000000));

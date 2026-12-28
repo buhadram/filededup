@@ -1,5 +1,6 @@
 #include "config.hpp"
 #include "json.hpp"
+#include "logger.hpp"
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 #include "catalog_store.hpp"
 #include "operation_journal.hpp"
@@ -69,6 +70,8 @@ void print_usage() {
         << "  --review-root <path>      Destination review directory (default: File_Review)\n"
         << "  --output <path>           Output operations manifest for JSON mode\n"
         << "  --dry-run                 Record planned operations without moving files\n"
+        << "  --log-level <level>       Log level: debug|info|warn|error (default: info)\n"
+        << "  --log-file <path>         Append logs to file\n"
         << "  -h, --help                Show this help message\n";
 }
 
@@ -82,6 +85,8 @@ int main(int argc, char** argv) {
     std::string review = "File_Review";
     std::string out = "file_operations.json";
     bool dryrun = false;
+    filededup::LogLevel log_level = filededup::LogLevel::Info;
+    std::string log_file;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -108,11 +113,46 @@ int main(int argc, char** argv) {
             out = argv[++i];
         } else if (a == "--dry-run") {
             dryrun = true;
+        } else if (a == "--log-level") {
+            if (i + 1 >= argc) { std::cerr << "Missing value for --log-level\n"; return 2; }
+            auto parsed = filededup::parse_log_level(argv[++i]);
+            if (!parsed.has_value()) {
+                std::cerr << "Invalid --log-level value (expected debug|info|warn|error)\n";
+                return 2;
+            }
+            log_level = *parsed;
+        } else if (a == "--log-file") {
+            if (i + 1 >= argc) { std::cerr << "Missing value for --log-file\n"; return 2; }
+            log_file = argv[++i];
         } else {
             std::cerr << "Unknown or incomplete argument: " << a << "\n";
             return 2;
         }
     }
+
+    filededup::Logger logger;
+    logger.set_level(log_level);
+    if (!log_file.empty()) {
+        std::string log_err;
+        if (!logger.set_file(log_file, &log_err)) {
+            std::cerr << log_err << "\n";
+            return 2;
+        }
+    }
+
+    // Store absolute destination paths in the catalog/journal so downstream
+    // tools (reporter, list_duplicates.py) display full paths instead of a
+    // relative "File_Review/..." prefix.
+    {
+        std::error_code ec;
+        const fs::path abs_review = fs::absolute(fs::path(review), ec);
+        if (!ec) review = abs_review.lexically_normal().string();
+    }
+
+    logger.info("organizer", std::string("Starting organize: storage=") +
+                                     (storage == StorageMode::Lmdb ? "lmdb" : "json") +
+                                     " dry_run=" + (dryrun ? "1" : "0") +
+                                     " review_root=" + review);
 
     if (storage == StorageMode::Lmdb) {
 #ifndef FILEDEDUP_HAVE_CATALOG_STORE
@@ -125,18 +165,21 @@ int main(int argc, char** argv) {
         cat_cfg.open_mode = filededup::CatalogOpenMode::OpenExisting;
         std::string open_err;
         if (!store.open(db_path, cat_cfg, &open_err)) {
-            std::cerr << "Cannot open LMDB catalog '" << db_path << "': " << open_err
-                      << ". Initialize it explicitly with: filededup catalog init --db "
-                      << db_path << "\n";
+            logger.error("organizer", "Cannot open LMDB catalog '" + db_path + "': " + open_err +
+                                          ". Initialize it explicitly with: filededup catalog init --db " +
+                                          db_path);
             return 1;
         }
 
         if (!dryrun) {
             const auto rec_sum = filededup::reconcile_pending_operations(store, "organize");
             if (rec_sum.completed || rec_sum.needs_review || rec_sum.failed) {
-                std::cout << "Reconciled pending organize operations: completed="
-                          << rec_sum.completed << ", needs_review=" << rec_sum.needs_review
-                          << ", failed=" << rec_sum.failed << "\n";
+                const std::string msg = "Reconciled pending organize operations: completed=" +
+                                        std::to_string(rec_sum.completed) +
+                                        ", needs_review=" + std::to_string(rec_sum.needs_review) +
+                                        ", failed=" + std::to_string(rec_sum.failed);
+                std::cout << msg << "\n";
+                logger.info("organizer", msg);
             }
         }
 
@@ -160,6 +203,16 @@ int main(int argc, char** argv) {
             }
         }
 
+        {
+            std::size_t dup_targets = 0, zero_targets = 0;
+            for (const auto& t : targets) {
+                if (t.second == "zero_byte") ++zero_targets;
+                else ++dup_targets;
+            }
+            logger.info("organizer", "Organize targets: duplicates=" + std::to_string(dup_targets) +
+                                         " zero_byte=" + std::to_string(zero_targets));
+        }
+
         if (!dryrun && !targets.empty()) {
             fs::create_directories(fs::path(review) / "duplicates" / "images");
             fs::create_directories(fs::path(review) / "duplicates" / "videos");
@@ -177,22 +230,41 @@ int main(int argc, char** argv) {
                                   ? (fs::path(review) / "zero_size")
                                   : (fs::path(review) / "duplicates" / review_subdir_for(frec->path));
             const std::string dst = unique_dest(subdir, fs::path(frec->path).filename().string());
+            std::string move_detail;
             const auto outcome = filededup::execute_journaled_move(
-                store, *frec, dst, "organize", reason, dryrun);
+                store, *frec, dst, "organize", reason, dryrun, &move_detail);
             switch (outcome) {
-                case filededup::JournalMoveOutcome::Planned: ++planned; break;
-                case filededup::JournalMoveOutcome::Completed: ++completed; break;
-                case filededup::JournalMoveOutcome::Failed: ++failed; break;
-                case filededup::JournalMoveOutcome::NeedsReview: ++needs_review; break;
+                case filededup::JournalMoveOutcome::Planned:
+                    ++planned;
+                    logger.debug("organizer", "planned: " + frec->path + " -> " + dst);
+                    break;
+                case filededup::JournalMoveOutcome::Completed:
+                    ++completed;
+                    logger.debug("organizer", "moved: " + frec->path + " -> " + dst);
+                    break;
+                case filededup::JournalMoveOutcome::Failed:
+                    ++failed;
+                    logger.error("organizer", "move failed (" + reason + "): " + frec->path +
+                                                  " -> " + dst +
+                                                  (move_detail.empty() ? "" : ": " + move_detail));
+                    break;
+                case filededup::JournalMoveOutcome::NeedsReview:
+                    ++needs_review;
+                    logger.warn("organizer", "needs review (" + reason + "): " + frec->path +
+                                                 " -> " + dst +
+                                                 (move_detail.empty() ? "" : ": " + move_detail));
+                    break;
             }
         }
 
-        std::cout << "Operations: " << targets.size()
-                  << " (dry_run=" << dryrun
-                  << ", planned=" << planned
-                  << ", completed=" << completed
-                  << ", needs_review=" << needs_review
-                  << ", failed=" << failed << ") -> " << db_path << "\n";
+        const std::string summary = "Operations: " + std::to_string(targets.size()) +
+                                    " (dry_run=" + (dryrun ? "1" : "0") +
+                                    ", planned=" + std::to_string(planned) +
+                                    ", completed=" + std::to_string(completed) +
+                                    ", needs_review=" + std::to_string(needs_review) +
+                                    ", failed=" + std::to_string(failed) + ") -> " + db_path;
+        std::cout << summary << "\n";
+        logger.info("organizer", summary);
         return 0;
 #endif
     }
@@ -262,7 +334,10 @@ int main(int argc, char** argv) {
         std::string dst = unique_dest(subdir, fs::path(src).filename().string());
         if (dryrun) record(fid, src, dst, "planned", "duplicate");
         else if (move_file_simple(src, dst)) record(fid, src, dst, "moved", "duplicate");
-        else record(fid, src, dst, "failed", "move error");
+        else {
+            record(fid, src, dst, "failed", "move error");
+            logger.error("organizer", "move failed (duplicate): " + src + " -> " + dst);
+        }
     }
     for (auto& fid : zerobyte) {
         std::string src = id2path[fid];
@@ -271,7 +346,10 @@ int main(int argc, char** argv) {
         std::string dst = unique_dest(subdir, fs::path(src).filename().string());
         if (dryrun) record(fid, src, dst, "planned", "zero_byte");
         else if (move_file_simple(src, dst)) record(fid, src, dst, "moved", "zero_byte");
-        else record(fid, src, dst, "failed", "move error");
+        else {
+            record(fid, src, dst, "failed", "move error");
+            logger.error("organizer", "move failed (zero_byte): " + src + " -> " + dst);
+        }
     }
 
     json manifest;
@@ -281,6 +359,9 @@ int main(int argc, char** argv) {
     manifest["operations"] = ops;
     std::ofstream ofs(out);
     ofs << manifest.dump(2) << "\n";
-    std::cout << "Operations: " << ops.size() << " (dry_run=" << dryrun << ") -> " << out << "\n";
+    const std::string summary = "Operations: " + std::to_string(ops.size()) +
+                                " (dry_run=" + (dryrun ? "1" : "0") + ") -> " + out;
+    std::cout << summary << "\n";
+    logger.info("organizer", summary);
     return 0;
 }

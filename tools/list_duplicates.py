@@ -16,6 +16,7 @@ is only ever opened read-only, by ``db_to_json``.
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -78,7 +79,12 @@ def load_records(catalog_path):
     by_id = {}
     for record in files:
         if isinstance(record, dict) and "file_id" in record and "path" in record:
-            by_id[str(record["file_id"])] = record["path"]
+            path = str(record["path"])
+            # Display full paths: absolutize legacy relative paths (e.g.
+            # "File_Review/...") stored by older organizer runs.
+            if path and not os.path.isabs(path):
+                path = os.path.normpath(os.path.join(os.getcwd(), path))
+            by_id[str(record["file_id"])] = path
     return by_id, groups
 
 

@@ -173,6 +173,25 @@ TEST(ReporterListingTest, CsvQuotesSpecialCharactersKeepsLongPathsAndLeavesMissi
     EXPECT_EQ(r.out, expected);
 }
 
+TEST(ReporterListingTest, RelativePathsAreDisplayedAsAbsolute) {
+    TempDir dir("relative_paths");
+    const fs::path db = dir.path() / "cat.lmdb";
+    create_catalog(db, {record("File_Review/duplicates/images/IMG_4070_1_1.jpg", kTime0),
+                        record("/photos/a.jpg", kTime0)});
+
+    const RunResult r = run_reporter(dir, "--list-files --format csv" + db_arg(db));
+    ASSERT_EQ(r.exit_code, 0) << r.err;
+
+    const std::string expected =
+        (fs::current_path() / "File_Review/duplicates/images/IMG_4070_1_1.jpg")
+            .lexically_normal()
+            .string();
+    EXPECT_NE(r.out.find("1," + expected + ","), std::string::npos) << r.out;
+    EXPECT_EQ(r.out.find(",File_Review/"), std::string::npos) << r.out;
+    // Already-absolute paths are unchanged.
+    EXPECT_NE(r.out.find("2,/photos/a.jpg,"), std::string::npos) << r.out;
+}
+
 TEST(ReporterListingTest, TableKeepsEachFileOnOneLineAndAlignsMultibyteText) {
     TempDir dir("unicode");
     const fs::path db = dir.path() / "cat.lmdb";
