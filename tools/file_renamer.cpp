@@ -109,16 +109,76 @@ std::string build_new_name(const std::string& dateprefix,
     return newname;
 }
 
-std::string unique_dest(const fs::path& dir, const std::string& desired) {
+std::string unique_dest(const fs::path& dir, const std::string& desired,
+                        const fs::path& current_src = {}) {
     fs::path target = dir / desired;
-    if (!fs::exists(target)) return target.string();
+    std::error_code ec;
+    if (!fs::exists(target, ec)) return target.string();
+    if (!current_src.empty() && fs::equivalent(target, current_src, ec) && !ec) {
+        return target.string();
+    }
     const std::string stem = fs::path(desired).stem().string();
     const std::string ext = fs::path(desired).extension().string();
     int i = 1;
     while (true) {
         target = dir / (stem + "_" + std::to_string(i++) + ext);
-        if (!fs::exists(target)) return target.string();
+        if (!fs::exists(target, ec)) return target.string();
     }
+}
+
+// ---- Filename-derived rename construction ----
+
+bool is_stem_separator(char c) {
+    return c == '_' || c == '-' || c == '.' || c == ' ';
+}
+
+std::string trim_stem_separators(const std::string& s) {
+    std::size_t first = 0;
+    while (first < s.size() && is_stem_separator(s[first])) ++first;
+    std::size_t last = s.size();
+    while (last > first && is_stem_separator(s[last - 1])) --last;
+    return s.substr(first, last - first);
+}
+
+// Rename prefix for a date plus an optional 2-digit fraction, e.g.
+// "2026-12-27_20-38-01" or "2026-12-27_20-38-01-00".
+std::string date_part_with_fraction(const std::string& dateprefix, const std::string& fraction) {
+    if (fraction.empty()) return dateprefix;
+    return dateprefix + "-" + fraction.substr(0, 2);
+}
+
+// Builds the renamed stem for an effective date:
+// - Stem contains a full timestamp token: the formatted date goes first,
+//   followed by the remaining non-timestamp parts in their original order.
+//   ABC_20261227_203801000_iOS -> 2026-12-27_20-38-01-00_ABC_iOS
+// - Otherwise the stem contains a standalone year token (1970..2099):
+//   everything up to and including the last year token is dropped and the
+//   date is prepended to any trailing suffix.
+//   IMG_2024_ISO -> 2025-11-30_12-30-00_ISO
+// - Otherwise: the date is prepended to the whole stem.
+//   IMG_0001 -> 2024-05-17_14-32-45_IMG_0001
+//
+// Every output of build_renamed_stem is a fixed point of build_renamed_stem
+// for the same (dateprefix, fraction), so callers detect idempotent no-ops by
+// comparing the resulting filename (after optional --lowercase) to origname.
+std::string build_renamed_stem(const std::string& stem,
+                               const std::string& dateprefix,
+                               const std::string& fraction) {
+    const std::string date_part = date_part_with_fraction(dateprefix, fraction);
+    if (auto tok = filededup::find_filename_date_token(stem)) {
+        const std::string before = trim_stem_separators(stem.substr(0, tok->start));
+        const std::string after = trim_stem_separators(stem.substr(tok->start + tok->length));
+        std::string out = date_part;
+        if (!before.empty()) out += "_" + before;
+        if (!after.empty()) out += "_" + after;
+        return out;
+    }
+    if (auto year_end = filededup::find_last_year_token(stem)) {
+        const std::string trailing = trim_stem_separators(stem.substr(*year_end));
+        return trailing.empty() ? date_part : date_part + "_" + trailing;
+    }
+    const std::string clean = trim_stem_separators(stem);
+    return clean.empty() ? date_part : date_part + "_" + clean;
 }
 
 // ---- Filename-derived capture date backfill (opt-in) ----
@@ -630,12 +690,30 @@ int main(int argc, char** argv) {
 
             if (no_rename) continue;
 
-            // ---- Phase B: rename by date (existing behavior) ----
+            // ---- Phase B: rename by date ----
+            const std::string origname = fs::path(rec.path).filename().string();
+            const std::string stem = fs::path(rec.path).stem().string();
             std::string dateprefix;
+            std::string fraction;
             bool has_date = false;
             if (date_source == DateSource::Embedded) {
                 if (auto meta_rec = store.get_metadata(rec.file_id)) {
                     has_date = normalize_date_string(meta_rec->date_time_original, dateprefix);
+                }
+                if (auto fm = filededup::find_filename_date_token(stem)) {
+                    if (!has_date) {
+                        // Fallback: derive the date from a timestamp token in the
+                        // filename itself (metadata is still only written with
+                        // --fill-date-from-filename).
+                        dateprefix = fm->date.to_rename_prefix();
+                        fraction = fm->fraction;
+                        has_date = true;
+                    } else if (fm->date.to_rename_prefix() == dateprefix) {
+                        // Metadata matches the filename's timestamp (e.g. just
+                        // backfilled or re-running on an already-renamed file);
+                        // preserve its fractional seconds in the renamed stem.
+                        fraction = fm->fraction;
+                    }
                 }
             } else if (date_source == DateSource::FilesystemCreated) {
                 has_date = format_ns_date(rec.ctime_ns, dateprefix);
@@ -651,7 +729,6 @@ int main(int argc, char** argv) {
                 } else if (format_ns_date(rec.mtime_ns, cand_date)) {
                     cand_source = "filesystem-modified";
                 }
-                const std::string origname = fs::path(rec.path).filename().string();
                 suggestions.push_back({
                     {"file_id", rec.file_id},
                     {"path", rec.path},
@@ -673,14 +750,20 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            const std::string origname = fs::path(rec.path).filename().string();
-            if (fill_date_from_filename && origname.rfind(dateprefix + "_", 0) == 0) {
-                // Already carries the prefix; renaming again would double it.
+            const std::string newstem = build_renamed_stem(stem, dateprefix, fraction);
+            std::string newname = newstem + fs::path(origname).extension().string();
+            if (lowercase) {
+                for (char& c : newname) {
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                }
+            }
+            if (newname == origname) {
+                // Already in the target format; renaming again would be a no-op.
                 ++skipped;
                 continue;
             }
-            const std::string newname = build_new_name(dateprefix, origname, lowercase);
-            const std::string dst = unique_dest(fs::path(rec.path).parent_path(), newname);
+            const std::string dst =
+                unique_dest(fs::path(rec.path).parent_path(), newname, fs::path(rec.path));
             const std::string reason = date_source_name + (lowercase ? ";lowercase" : "");
             const auto outcome = filededup::execute_journaled_move(
                 store, rec, dst, "rename", reason, dryrun);
@@ -784,7 +867,7 @@ int main(int argc, char** argv) {
                         {"metadata_backfill", true}
                     });
                     ++backfill_planned;
-                    continue;
+                    if (no_rename) continue;
                 } else {
                     std::string inspect_err;
                     if (embedded_capture_date_present(p, &inspect_err)) {
@@ -812,9 +895,11 @@ int main(int argc, char** argv) {
                             {"inferred_date", exif_str},
                             {"sha256", result.sha256_hex}
                         });
-                        if (m.is_object() && m.contains("metadata") && m["metadata"].is_object()) {
-                            m["metadata"]["date_time_original"] = exif_str;
+                        if (!m.is_object()) m = json::object();
+                        if (!m.contains("metadata") || !m["metadata"].is_object()) {
+                            m["metadata"] = json::object();
                         }
+                        m["metadata"]["date_time_original"] = exif_str;
                         id2meta[fid] = m;
                         if (no_rename) continue;
                     }
@@ -823,11 +908,23 @@ int main(int argc, char** argv) {
 
             if (no_rename) continue;
 
-            // ---- Phase B: rename by date (existing behavior) ----
+            // ---- Phase B: rename by date ----
+            const std::string origname = p.filename().string();
+            const std::string stem = p.stem().string();
             std::string dateprefix;
+            std::string fraction;
             bool has_date = false;
             if (date_source == DateSource::Embedded) {
                 has_date = parse_embedded_date_json(m, dateprefix);
+                if (auto fm = filededup::find_filename_date_token(stem)) {
+                    if (!has_date) {
+                        dateprefix = fm->date.to_rename_prefix();
+                        fraction = fm->fraction;
+                        has_date = true;
+                    } else if (fm->date.to_rename_prefix() == dateprefix) {
+                        fraction = fm->fraction;
+                    }
+                }
             } else if (date_source == DateSource::FilesystemCreated &&
                        f.contains("filesystem") && f["filesystem"].contains("created_time") &&
                        f["filesystem"]["created_time"].is_object()) {
@@ -854,12 +951,22 @@ int main(int argc, char** argv) {
                 });
                 continue;
             }
-            const std::string origname = p.filename().string();
-            if (fill_date_from_filename && origname.rfind(dateprefix + "_", 0) == 0) {
+            const std::string newstem = build_renamed_stem(stem, dateprefix, fraction);
+            std::string newname = newstem + p.extension().string();
+            if (lowercase) {
+                for (char& c : newname) {
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                }
+            }
+            if (newname == origname) {
+                ops.push_back({
+                    {"file_id", fid},
+                    {"status", "skipped"},
+                    {"reason", "Already in the target date-prefixed format"}
+                });
                 continue;
             }
-            const std::string newname = build_new_name(dateprefix, origname, lowercase);
-            const std::string dst = unique_dest(p.parent_path(), newname);
+            const std::string dst = unique_dest(p.parent_path(), newname, p);
             if (dryrun) {
                 ops.push_back({
                     {"file_id", fid},

@@ -1,6 +1,6 @@
 # Plan: Extend `file_renamer` to Backfill Missing Capture Date (`date_time_original`) from Filename Timestamps
 
-**Status:** Implemented on branch `feature/feature_renamer_ext` (see commit history): `core/filename_date.*`, `file_renamer --fill-date-from-filename`/`--no-rename`, `metadata_extractor` capture-tag fallback, `tests/test_filename_date.cpp` (17 tests; ExifTool-gated integration tests skip when `exiftool` is unavailable), README and development-plan §3.6/§9.C updates.
+**Status:** Implemented on branch `feature/feature_renamer_ext` (see commit history): `core/filename_date.*` (timestamp parser + token span/fraction + standalone year-token finder), `file_renamer --fill-date-from-filename`/`--no-rename` + timestamp-first stem construction + filename-date rename fallback, `metadata_extractor` capture-tag fallback & ExifTool batch map-insertion fix, `tests/test_filename_date.cpp` (23 tests; ExifTool-gated integration tests skip when `exiftool` is unavailable), README and development-plan §3.6/§9.C updates.
 **Target branch:** `feature/feature_renamer_ext`
 **Date:** 2026-12-27
 
@@ -139,9 +139,14 @@ Once `<src>` is replaced on disk:
 - Line 252 currently checks only `get_field(out.exif, {"DateTimeOriginal"})`.
 - Extend it to `get_field(out.exif, {"DateTimeOriginal", "CreateDate", "MediaCreateDate", "CreationDate"})` (matching `tools/file_renamer.cpp:76`) so that re-running `metadata_extractor` on backfilled video files preserves `date_time_original` instead of wiping it back to empty.
 
-### 5.6 Already-dated filename guard & JSON mode
-- **Avoid double-prefixing on rename:** If `--no-rename` is NOT set and a file's name already starts with `<dateprefix>_` (e.g. `2026-12-27_20-38-01_IMG_1234.JPG`), skip the rename (already formatted) rather than producing `2026-12-27_20-38-01_2026-12-27_20-38-01_...`. Files like `IMG_20261227_203801000.jpg` that do *not* start with `YYYY-MM-DD_HH-MM-SS_` still rename normally to `2026-12-27_20-38-01_IMG_20261227_203801000.jpg`.
-- **JSON mode (`--storage json`):** Support `--fill-date-from-filename` and `--no-rename` symmetrically: write embedded metadata via the same helper (unless `--dry-run`), record the backfill status in `rename_operations.json`, and update the in-memory metadata entry (and optionally write updated `file_metadata.json` or record `metadata_backfilled: true` + `inferred_date` in the operations manifest).
+### 5.6 Timestamp-first stem construction, idempotency & JSON mode
+- **Timestamp-first stem construction (no duplicate timestamps in filenames):**
+  - If the stem contains a full timestamp token (`find_filename_date_token`), place the formatted timestamp (`YYYY-MM-DD_HH-MM-SS`, plus `-FF` 2-digit subseconds when present on the matching timestamp) first, followed by any non-timestamp prefix and suffix parts in their original order (`ABC_20261227_203801000_iOS.jpg` → `2026-12-27_20-38-01-00_ABC_iOS.jpg`, or `2026-12-27_20-38-01-00_abc_ios.jpg` with `--lowercase`). If embedded capture metadata already exists, its date wins and replaces the filename timestamp while preserving the non-date tokens.
+  - Otherwise, if the stem contains a standalone 4-digit year token (`1970..2099`, `find_last_year_token`), drop everything up to and including the last year token and keep only the trailing suffix (`IMG_2024_ISO.JPG` with metadata `2025:11:30 12:30:00` → `2025-11-30_12-30-00_ISO.JPG`, or `..._iso.jpg` with `--lowercase`).
+  - Otherwise, prepend `<dateprefix>_` to the original stem (`IMG_0001.JPG` → `2024-05-17_14-32-45_IMG_0001.JPG`).
+  - When `--date-source embedded` is active and embedded capture metadata is missing, `file_renamer` falls back to a valid full timestamp token in the filename for renaming (metadata itself is only modified when `--fill-date-from-filename` is passed).
+  - Every renamed output is a fixed point of `build_renamed_stem`; files where `newname == origname` (after optional `--lowercase`) are skipped idempotently, and re-running with `--lowercase` converts case in place without double-prefixing.
+- **JSON mode (`--storage json`):** Support `--fill-date-from-filename`, `--no-rename`, and timestamp-first renaming symmetrically: write embedded metadata via the same helper (unless `--dry-run`), record the backfill status in `rename_operations.json`, and update the in-memory metadata entry so subsequent rename in the same pass uses the backfilled date.
 
 ### 5.7 Interaction with duplicate detection & documentation invariant
 - Modifying embedded EXIF changes a file's SHA-256. Document clearly in `--help`, `README.md`, and `plan/Intelligent_File_Deduplication_Development_Plan.md` (§3.6 & §9.C):

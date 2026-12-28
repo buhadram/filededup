@@ -164,6 +164,49 @@ TEST(FilenameDateParseTest, YearRangeValidation) {
     EXPECT_FALSE(filededup::parse_filename_date("21000101_000000").has_value());
 }
 
+TEST(FilenameDateParseTest, TokenPositionsAndFraction) {
+    auto tok = filededup::find_filename_date_token("ABC_20261227_203801000_iOS");
+    ASSERT_TRUE(tok.has_value());
+    expect_date(tok->date, 2026, 12, 27, 20, 38, 1);
+    EXPECT_EQ(tok->start, 4u);
+    EXPECT_EQ(tok->length, 18u);  // "20261227_203801000"
+    EXPECT_EQ(tok->fraction, "000");
+
+    auto nofrac = filededup::find_filename_date_token("VID_20261227_203801");
+    ASSERT_TRUE(nofrac.has_value());
+    EXPECT_EQ(nofrac->fraction, "");
+
+    auto delimited = filededup::find_filename_date_token("signal-2026-12-27-20-38-01-123");
+    ASSERT_TRUE(delimited.has_value());
+    EXPECT_EQ(delimited->date.to_rename_prefix(), "2026-12-27_20-38-01");
+    EXPECT_EQ(delimited->fraction, "123");
+    EXPECT_EQ(delimited->start, 7u);
+    EXPECT_EQ(delimited->length, 23u);
+
+    auto already = filededup::find_filename_date_token("2026-12-27_20-38-01-00_ABC_iOS");
+    ASSERT_TRUE(already.has_value());
+    EXPECT_EQ(already->start, 0u);
+    EXPECT_EQ(already->length, 22u);
+    EXPECT_EQ(already->fraction, "00");
+}
+
+TEST(FilenameDateParseTest, LastYearToken) {
+    auto img = filededup::find_last_year_token("IMG_2024_ISO");
+    ASSERT_TRUE(img.has_value());
+    EXPECT_EQ(*img, 8u);  // end offset, one past "2024"
+
+    auto wa = filededup::find_last_year_token("IMG-20261227-WA0001");
+    // "2026" is part of an 8-digit run; no standalone year token.
+    EXPECT_FALSE(wa.has_value());
+
+    auto none = filededup::find_last_year_token("IMG_1234_ISO");
+    EXPECT_FALSE(none.has_value());
+
+    auto multi = filededup::find_last_year_token("IMG_2024_ISO_2025");
+    ASSERT_TRUE(multi.has_value());
+    EXPECT_EQ(*multi, 17u);  // last year token ("2025") wins
+}
+
 // ---------------------------------------------------------------------------
 // Integration tests: file_renamer --fill-date-from-filename (exiftool-gated)
 // ---------------------------------------------------------------------------
@@ -284,7 +327,7 @@ TEST_F(FilenameDateBackfillTest, BackfillNoRenameWritesExifAndUpdatesCatalog) {
 TEST_F(FilenameDateBackfillTest, BackfillThenRenameUsesUpdatedIdentity) {
     if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
     const fs::path old_path = dir_ / "IMG_20261227_203801000.jpg";
-    const fs::path new_path = dir_ / "2026-12-27_20-38-01_IMG_20261227_203801000.jpg";
+    const fs::path new_path = dir_ / "2026-12-27_20-38-01-00_IMG.jpg";
     const auto id_opt = add_jpeg("IMG_20261227_203801000.jpg", std::nullopt);
     ASSERT_TRUE(id_opt.has_value());
     const uint64_t id = *id_opt;
@@ -306,7 +349,6 @@ TEST_F(FilenameDateBackfillTest, BackfillThenRenameUsesUpdatedIdentity) {
     // Re-running does not double-prefix.
     EXPECT_EQ(run("--fill-date-from-filename"), 0);
     EXPECT_TRUE(fs::exists(new_path));
-    EXPECT_FALSE(fs::exists(dir_ / "2026-12-27_20-38-01_2026-12-27_20-38-01_IMG_20261227_203801000.jpg"));
 }
 
 TEST_F(FilenameDateBackfillTest, DryRunModifiesNeitherFileNorCatalog) {
@@ -327,8 +369,8 @@ TEST_F(FilenameDateBackfillTest, DryRunModifiesNeitherFileNorCatalog) {
 
 TEST_F(FilenameDateBackfillTest, DefaultRunWithoutFlagLeavesEmbeddedMetadataAlone) {
     if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
-    const fs::path path = dir_ / "IMG_20261227_203801000.jpg";
-    const auto id_opt = add_jpeg("IMG_20261227_203801000.jpg", std::nullopt);
+    const fs::path path = dir_ / "IMG_1234.jpg";
+    const auto id_opt = add_jpeg("IMG_1234.jpg", std::nullopt);
     ASSERT_TRUE(id_opt.has_value());
     const uint64_t id = *id_opt;
     const std::string before_hash = hex_sha256(path);
@@ -336,8 +378,102 @@ TEST_F(FilenameDateBackfillTest, DefaultRunWithoutFlagLeavesEmbeddedMetadataAlon
     EXPECT_EQ(run("--suggestions " + (dir_ / "sug.json").string()), 0);
 
     EXPECT_EQ(hex_sha256(path), before_hash);
+    EXPECT_TRUE(fs::exists(path));  // no embedded date, no filename date: not renamed
     auto meta_rec = store_.get_metadata(id);
     EXPECT_TRUE(!meta_rec.has_value() || meta_rec->date_time_original.empty());
+}
+
+TEST_F(FilenameDateBackfillTest, RenameUsesFilenameDateWhenMetadataMissing) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path old_path = dir_ / "ABC_20261227_203801000_iOS.jpg";
+    const fs::path new_path = dir_ / "2026-12-27_20-38-01-00_ABC_iOS.jpg";
+    const auto id_opt = add_jpeg("ABC_20261227_203801000_iOS.jpg", std::nullopt);
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+    const std::string before_hash = hex_sha256(old_path);
+
+    // No fill flag: metadata must NOT be written, but the rename still uses
+    // the filename-derived timestamp.
+    EXPECT_EQ(run(""), 0);
+
+    EXPECT_FALSE(fs::exists(old_path));
+    EXPECT_TRUE(fs::exists(new_path));
+    EXPECT_EQ(hex_sha256(new_path), before_hash);
+    auto file_rec = store_.get_file_by_id(id);
+    ASSERT_TRUE(file_rec.has_value());
+    EXPECT_EQ(file_rec->path, new_path.string());
+    auto meta_rec = store_.get_metadata(id);
+    EXPECT_TRUE(!meta_rec.has_value() || meta_rec->date_time_original.empty());
+    EXPECT_TRUE(store_.check_integrity().ok);
+}
+
+TEST_F(FilenameDateBackfillTest, MetadataDateStripsYearTokenKeepingTrailingSuffix) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path old_path = dir_ / "IMG_2024_ISO.JPG";
+    const fs::path new_path = dir_ / "2025-11-30_12-30-00_ISO.JPG";
+    const auto id_opt = add_jpeg("IMG_2024_ISO.JPG", std::string("2025:11:30 12:30:00"));
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+
+    EXPECT_EQ(run(""), 0);
+
+    EXPECT_FALSE(fs::exists(old_path));
+    EXPECT_TRUE(fs::exists(new_path));
+    auto file_rec = store_.get_file_by_id(id);
+    ASSERT_TRUE(file_rec.has_value());
+    EXPECT_EQ(file_rec->path, new_path.string());
+    EXPECT_TRUE(store_.check_integrity().ok);
+
+    // Re-running with --lowercase converts the already-dated filename in place
+    // without double-prefixing.
+    const fs::path lower_path = dir_ / "2025-11-30_12-30-00_iso.jpg";
+    EXPECT_EQ(run("--lowercase"), 0);
+    EXPECT_FALSE(fs::exists(new_path));
+    EXPECT_TRUE(fs::exists(lower_path));
+    EXPECT_EQ(store_.get_file_by_id(id)->path, lower_path.string());
+    EXPECT_TRUE(store_.check_integrity().ok);
+}
+
+TEST_F(FilenameDateBackfillTest, PrefixAndSuffixMoveAfterTimestampWithLowercase) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path old_path = dir_ / "ABC_20261227_203801000_iOS.jpg";
+    const fs::path new_path = dir_ / "2026-12-27_20-38-01-00_abc_ios.jpg";
+    const auto id_opt = add_jpeg("ABC_20261227_203801000_iOS.jpg", std::nullopt);
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+
+    EXPECT_EQ(run("--fill-date-from-filename --lowercase"), 0);
+
+    EXPECT_FALSE(fs::exists(old_path));
+    EXPECT_TRUE(fs::exists(new_path));
+    EXPECT_EQ(store_.get_file_by_id(id)->path, new_path.string());
+    EXPECT_EQ(store_.get_metadata(id)->date_time_original, "2026:12:27 20:38:01");
+    EXPECT_TRUE(store_.check_integrity().ok);
+
+    // Idempotent on second run.
+    EXPECT_EQ(run("--fill-date-from-filename --lowercase"), 0);
+    EXPECT_TRUE(fs::exists(new_path));
+}
+
+TEST_F(FilenameDateBackfillTest, ExistingMetadataDateReplacesFilenameTimestampAndKeepsNonDateTokens) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path old_path = dir_ / "ABC_20261227_203801000_iOS.jpg";
+    const fs::path new_path = dir_ / "2024-05-06_07-08-09_ABC_iOS.jpg";
+    const auto id_opt =
+        add_jpeg("ABC_20261227_203801000_iOS.jpg", std::string("2024:05:06 07:08:09"));
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+    const std::string before_hash = hex_sha256(old_path);
+
+    EXPECT_EQ(run("--fill-date-from-filename"), 0);
+
+    EXPECT_FALSE(fs::exists(old_path));
+    EXPECT_TRUE(fs::exists(new_path));
+    // File bytes and metadata date were NOT modified because metadata already existed.
+    EXPECT_EQ(hex_sha256(new_path), before_hash);
+    EXPECT_EQ(store_.get_metadata(id)->date_time_original, "2024:05:06 07:08:09");
+    EXPECT_EQ(store_.get_file_by_id(id)->path, new_path.string());
+    EXPECT_TRUE(store_.check_integrity().ok);
 }
 
 TEST_F(FilenameDateBackfillTest, ExistingCatalogDateIsNeverOverwritten) {

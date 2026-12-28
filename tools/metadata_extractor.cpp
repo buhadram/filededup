@@ -197,7 +197,12 @@ std::unordered_map<std::string, json> run_exiftool_batch(const std::vector<Extra
         if (exif_arr.is_array()) {
             for (auto& r : exif_arr) {
                 if (r.is_object() && r.contains("SourceFile") && r["SourceFile"].is_string()) {
-                    exif_map[r["SourceFile"].get<std::string>()] = std::move(r);
+                    // Materialize the key before moving the element: the
+                    // chained `exif_map[r[...].get<std::string>()] = std::move(r)`
+                    // form lets the move run before the key read on some
+                    // compilers, yielding a null SourceFile and a type_error.
+                    const std::string key = r["SourceFile"].get<std::string>();
+                    exif_map[key] = std::move(r);
                 }
             }
         }

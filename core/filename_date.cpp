@@ -55,14 +55,18 @@ const char* kBound = "(?:[^0-9]|$)";
 const std::regex kTier1(std::string("(?:^|[^0-9])") + kYear + kMonth + kDay +
                         "[_T\\- ]" + kHour + kMinute + kSecond + "([0-9]{1,6})?" + kBound);
 
-// Tier 2: YYYY-MM-DD <sep> HH-MM-SS  (e.g. 2026-12-27_20-38-01, Photo 2026-12-27 20.38.01)
+// Tier 2: YYYY-MM-DD <sep> HH-MM-SS  (e.g. 2026-12-27_20-38-01, Photo 2026-12-27 20.38.01,
+//         signal-2026-12-27-20-38-01-123, 2026-12-27_20-38-01-00_ABC_iOS)
 const std::regex kTier2(std::string("(?:^|[^0-9])") + kYear + "[-_.]" + kMonth + "[-_.]" +
                         kDay + "[ _T\\-]+" + kHour + "[-_.:]" + kMinute + "[-_.:]" + kSecond +
-                        "([.,][0-9]{1,6})?" + kBound);
+                        "([.,\\-][0-9]{1,6})?" + kBound);
 
 // Tier 3: unbroken 14-digit YYYYMMDDHHMMSS + optional 1-3 fractional digits
 const std::regex kTier3(std::string("(?:^|[^0-9])") + kYear + kMonth + kDay + kHour +
                         kMinute + kSecond + "([0-9]{1,3})?" + kBound);
+
+// Standalone 4-digit year token (1970..2099), digit-bounded.
+const std::regex kYearToken(std::string("(?:^|[^0-9])((?:19|20)[0-9]{2})(?:[^0-9]|$)"));
 
 }  // namespace
 
@@ -81,11 +85,53 @@ std::string FilenameDate::to_rename_prefix() const {
 }
 
 std::optional<FilenameDate> parse_filename_date(const std::string& stem) {
+    auto match = find_filename_date_token(stem);
+    if (!match.has_value()) return std::nullopt;
+    return match->date;
+}
+
+std::optional<FilenameDateMatch> find_filename_date_token(const std::string& stem) {
     std::smatch m;
-    if (std::regex_search(stem, m, kTier1)) return from_match(m);
-    if (std::regex_search(stem, m, kTier2)) return from_match(m);
-    if (std::regex_search(stem, m, kTier3)) return from_match(m);
+    const std::regex* tiers[] = {&kTier1, &kTier2, &kTier3};
+    for (const auto* tier : tiers) {
+        if (std::regex_search(stem, m, *tier)) {
+            auto date = from_match(m);
+            if (!date.has_value()) return std::nullopt;
+            FilenameDateMatch match;
+            match.date = *date;
+            match.start = static_cast<std::size_t>(m.position(1));
+            // Group 0 includes the digit-boundary characters; strip the
+            // trailing one so the span covers exactly the timestamp token.
+            std::size_t end = static_cast<std::size_t>(m.position(0)) + m.length(0);
+            if (end > match.start && end <= stem.size() && end - 1 < stem.size() &&
+                !(stem[end - 1] >= '0' && stem[end - 1] <= '9')) {
+                --end;
+            }
+            match.length = end - match.start;
+            if (m.size() > 7 && m[7].matched) {
+                std::string frac = m[7].str();
+                if (!frac.empty() && (frac[0] == '.' || frac[0] == ',' || frac[0] == '-')) {
+                    frac.erase(frac.begin());
+                }
+                match.fraction = std::move(frac);
+            }
+            return match;
+        }
+    }
     return std::nullopt;
+}
+
+std::optional<std::size_t> find_last_year_token(const std::string& stem) {
+    std::smatch m;
+    std::size_t search_from = 0;
+    std::optional<std::size_t> last_end;
+    while (std::regex_search(stem.cbegin() + static_cast<std::ptrdiff_t>(search_from),
+                             stem.cend(), m, kYearToken)) {
+        last_end = search_from + static_cast<std::size_t>(m.position(1)) + m[1].length();
+        search_from += static_cast<std::size_t>(m.position(0)) + m[0].length();
+        if (search_from >= stem.size()) break;
+    }
+    return last_end;
 }
 
 }  // namespace filededup
