@@ -29,7 +29,7 @@ A second mode, `--zero-size`, lists **zero-size files** instead of duplicate gro
 
 ### 1. New script `tools/list_duplicates.py`
 
-Standard library only (`argparse`, `json`, `shutil`, `subprocess`, `sys`, `tempfile`, `pathlib`) — no `jq`, no third-party packages, and **no direct LMDB access** (reuse `db_to_json`'s consistent snapshot and its schema validation rather than duplicating catalog decoding in Python).
+Standard library only (`argparse`, `json`, `os`, `shutil`, `subprocess`, `sys`, `tempfile`, `pathlib`) — no `jq`, no third-party packages, and **no direct LMDB access** (reuse `db_to_json`'s consistent snapshot and its schema validation rather than duplicating catalog decoding in Python).
 
 Structure, mirroring `display_metadata.py`:
 
@@ -133,4 +133,4 @@ Precondition failures (missing catalog, exporter missing) happen before any outp
 4. **Failure cases:** nonexistent `--db` exits `1` without creating output; a bogus `--db-to-json` path exits `1` with the resolution guidance; `--help` exits `0`.
 5. **Installed run:** after `cmake --install build`, `list_duplicates.py` runs by name with `db_to_json` found on `PATH`.
 6. **Optional automated test:** following the `display_metadata.py` pattern in `tests/filededup_tests.cpp`, add a case that builds a tiny catalog, runs the detector, invokes the script by path, and asserts the listing contains both member paths of the known duplicate group.
-7. **Zero-size mode:** against a fake/small catalog export containing zero-size (`"0"` and `0`) and non-zero records, a relative legacy path, and a newline-containing path: `--zero-size` writes only the zero-size absolute paths, one per line, in export order, omits the newline path with a warning, and `--zero-size --type exact` exits `2`. Cross-check the count on the development catalog against `jq -r '.records.files[] | select(.size_bytes == "0") | .path' file_catalog.json | wc -l`, and preview consumption with `xargs -d '\n' -r -a zero_size.txt echo` (never `rm` during verification).
+7. **Zero-size mode:** against a fake/small catalog export containing zero-size (`"0"` and `0`) and non-zero records, a relative legacy path, and a newline-containing path: `--zero-size` writes only the zero-size absolute paths, one per line, in export order, omits the newline path with a warning, and `--zero-size --type exact` exits `2`. Cross-check the count on the development catalog against `jq -r '.records.files[] | select(.size_bytes == "0") | .path' file_catalog.json | wc -l`, and preview consumption with `xargs -d '\n' -r -a zero_size.txt printf '%s\n'` (never `rm` during verification).

@@ -112,7 +112,7 @@ def load_records(catalog_path):
     by_id = {}
     zero_size_paths = []
     for record in files:
-        if isinstance(record, dict) and "file_id" in record and "path" in record:
+        if isinstance(record, dict) and "file_id" in record and isinstance(record.get("path"), str):
             # Display full paths: absolutize legacy relative paths (e.g.
             # "File_Review/...") stored by older organizer runs.
             path = _absolutize(record["path"])
@@ -132,7 +132,7 @@ def write_listing(groups, by_id, out_path):
     tmp = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=parent, prefix=out_path.name + ".",
+            mode="w", encoding="utf-8", newline="\n", dir=parent, prefix=out_path.name + ".",
             suffix=".tmp", delete=False,
         ) as fh:
             tmp = Path(fh.name)
@@ -178,7 +178,7 @@ def write_zero_size_listing(paths, out_path):
     tmp = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=parent, prefix=out_path.name + ".",
+            mode="w", encoding="utf-8", newline="\n", dir=parent, prefix=out_path.name + ".",
             suffix=".tmp", delete=False,
         ) as fh:
             tmp = Path(fh.name)
@@ -198,7 +198,7 @@ def write_zero_size_listing(paths, out_path):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Export an LMDB catalog and list its duplicate groups with member paths"
+        description="Export an LMDB catalog and list its duplicate groups or zero-size files"
     )
     ap.add_argument("--db", default="filededup.lmdb",
                     help="Existing LMDB catalog directory (default: filededup.lmdb)")
@@ -228,7 +228,13 @@ def main():
         print("--zero-size cannot be combined with --type or --limit", file=sys.stderr)
         return 2
 
-    output = args.output or ("zero_size.txt" if args.zero_size else "duplicates.txt")
+    if args.output is not None and not args.output:
+        print("--output must not be empty", file=sys.stderr)
+        return 2
+
+    output = args.output if args.output is not None else (
+        "zero_size.txt" if args.zero_size else "duplicates.txt"
+    )
 
     if not Path(args.db).exists():
         print(
@@ -267,9 +273,9 @@ def main():
             return 1
         if not args.quiet:
             print(f"Wrote {written} zero-size file path(s) to {output}")
-            if skipped:
-                print(f"Warning: {skipped} zero-size path(s) contained a newline "
-                      "and were omitted", file=sys.stderr)
+        if skipped:
+            print(f"Warning: {skipped} zero-size path(s) contained a newline or "
+                  "carriage return and were omitted", file=sys.stderr)
         return 0
 
     if args.types:
@@ -288,8 +294,8 @@ def main():
         print(f"Wrote {len(groups)} duplicate group(s) "
               f"({member_files} member file(s), {surplus} surplus cop"
               f"{'y' if surplus == 1 else 'ies'}) to {output}")
-        if unresolved:
-            print(f"Warning: {unresolved} member file_id(s) had no file record", file=sys.stderr)
+    if unresolved:
+        print(f"Warning: {unresolved} member file_id(s) had no file record", file=sys.stderr)
     return 0
 
 

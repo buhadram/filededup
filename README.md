@@ -498,7 +498,7 @@ xargs -d '\n' -r -a zero_size.txt rm -i --
 `-d '\n'` keeps paths containing spaces intact, `-r` skips running `rm` entirely when the list is empty, `-i` prompts before every deletion, and `--` stops option parsing. Notes:
 
 - The list reflects the catalog at export time. If files were created, filled, moved, or deleted since the last scan, re-scan first (`./build/filededup …`) so the list is current; `rm` reports already-missing paths harmlessly.
-- Paths containing a newline cannot be represented in this one-per-line format and are omitted (the script warns with a count on stderr).
+- Paths containing a newline or carriage return cannot be represented in this one-per-line format and are omitted (the script warns with a count on stderr).
 - Never feed `duplicates.txt` to `rm` — its group headers and indentation are for reading, not deletion. The script itself never deletes anything.
 
 ## Metadata Display
