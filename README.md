@@ -479,6 +479,28 @@ python3 tools/list_duplicates.py
 
 Override any path as needed; `--type` (repeatable) filters by detection type and `--limit N` stops after N groups. `db_to_json` is found on `PATH` when installed, otherwise in `build/db_to_json`; pass `--db-to-json <path>` to override. The catalog is opened read-only and is never modified.
 
+#### Listing zero-size files (for deletion with `rm`)
+
+With `--zero-size`, the script instead writes `zero_size.txt` (or the `--output` path): every catalogued file whose size is zero, **one absolute path per line** with no headers or indentation — a format shaped to be fed directly to `rm`:
+
+```bash
+# From the directory containing filededup.lmdb
+python3 tools/list_duplicates.py --zero-size
+wc -l zero_size.txt && head zero_size.txt   # always preview the list first
+```
+
+Then delete them interactively, one confirmation per file:
+
+```bash
+xargs -d '\n' -r -a zero_size.txt rm -i --
+```
+
+`-d '\n'` keeps paths containing spaces intact, `-r` skips running `rm` entirely when the list is empty, `-i` prompts before every deletion, and `--` stops option parsing. Notes:
+
+- The list reflects the catalog at export time. If files were created, filled, moved, or deleted since the last scan, re-scan first (`./build/filededup …`) so the list is current; `rm` reports already-missing paths harmlessly.
+- Paths containing a newline or carriage return cannot be represented in this one-per-line format and are omitted (the script warns with a count on stderr).
+- Never feed `duplicates.txt` to `rm` — its group headers and indentation are for reading, not deletion. The script itself never deletes anything.
+
 ## Metadata Display
 
 ```bash

@@ -74,27 +74,31 @@ bool format_ns_date(int64_t ns, std::string& out) {
 
 bool parse_embedded_date_json(const json& m, std::string& out) {
     if (!m.is_object()) return false;
-    std::string raw;
-    if (m.contains("metadata") && m["metadata"].is_object()) {
-        const auto& mm = m["metadata"];
-        for (const auto* k : {"date_time_original", "create_date", "media_create_date",
-                              "creation_date", "creation_time", "recorded_date"}) {
-            if (mm.contains(k) && mm[k].is_string()) {
-                raw = mm[k].get<std::string>();
-                break;
+    // Try each candidate in order and take the first usable date: a
+    // zero-sentinel or otherwise unparseable value (e.g. a
+    // "0000:00:00 00:00:00" DateTimeOriginal) must not shadow a valid
+    // fallback tag such as CreateDate further down the list.
+    const auto try_candidates = [&out](const json& obj, std::initializer_list<const char*> keys) {
+        for (const auto* k : keys) {
+            if (obj.contains(k) && obj[k].is_string() &&
+                normalize_date_string(obj[k].get<std::string>(), out)) {
+                return true;
             }
         }
+        return false;
+    };
+    if (m.contains("metadata") && m["metadata"].is_object() &&
+        try_candidates(m["metadata"], {"date_time_original", "create_date",
+                                       "media_create_date", "creation_date",
+                                       "creation_time", "recorded_date"})) {
+        return true;
     }
-    if (raw.empty() && m.contains("exif") && m["exif"].is_object()) {
-        const auto& e = m["exif"];
-        for (const auto* k : {"DateTimeOriginal", "CreateDate", "MediaCreateDate", "CreationDate"}) {
-            if (e.contains(k) && e[k].is_string()) {
-                raw = e[k].get<std::string>();
-                break;
-            }
-        }
+    if (m.contains("exif") && m["exif"].is_object() &&
+        try_candidates(m["exif"], {"DateTimeOriginal", "CreateDate", "MediaCreateDate",
+                                   "CreationDate"})) {
+        return true;
     }
-    return normalize_date_string(raw, out);
+    return false;
 }
 
 std::string build_new_name(const std::string& dateprefix,
@@ -294,6 +298,51 @@ bool embedded_dates_match_expected(const std::vector<std::string>& values,
         if (v.compare(0, exif_str.size(), exif_str) != 0) return false;
     }
     return true;
+}
+
+// The first embedded capture-date value that is a usable date. A present
+// tag whose value cannot be normalized (zero sentinel, invalid calendar
+// fields, date-only, ...) must not shadow a later usable tag when the
+// on-disk date becomes the effective rename date.
+std::optional<std::string> first_usable_embedded_date(
+    const std::vector<std::string>& values) {
+    for (const auto& v : values) {
+        std::string prefix;
+        if (normalize_date_string(v, prefix)) return v;
+    }
+    return std::nullopt;
+}
+
+// Sibling pre-replace backups left by write_capture_date_embedded for
+// `src` (".<stem>.filededup_backup.<pid>.<counter><ext>" in src's
+// directory). They are recoverable copies of the original bytes and must
+// be retained while a backfill intent is still pending, but once the
+// catalog/manifest update has committed they are no longer needed.
+std::vector<fs::path> stale_backfill_backups(const fs::path& src) {
+    std::vector<fs::path> result;
+    const fs::path parent = src.parent_path().empty() ? fs::path(".") : src.parent_path();
+    const std::string prefix = "." + src.stem().string() + ".filededup_backup.";
+    const std::string suffix = src.extension().string();
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(parent, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind(prefix, 0) != 0) continue;
+        if (!suffix.empty() &&
+            (name.size() < suffix.size() ||
+             name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)) {
+            continue;
+        }
+        std::error_code fec;
+        if (entry.is_regular_file(fec) && !fec) result.push_back(entry.path());
+    }
+    return result;
+}
+
+void remove_stale_backfill_backups(const fs::path& src) {
+    for (const auto& backup : stale_backfill_backups(src)) {
+        std::error_code ec;
+        fs::remove(backup, ec);
+    }
 }
 
 struct BackfillOutcome {
@@ -674,6 +723,9 @@ BackfillReconcileSummary reconcile_metadata_backfill_intents(filededup::CatalogS
             std::string commit_err;
             if (commit_backfill_to_catalog(store, *frec, store.get_metadata(op.file_id),
                                            expected, op.op_id, nullptr, nullptr, &commit_err)) {
+                // Catalog committed: any pre-replace backup retained by the
+                // interrupted run is no longer needed.
+                remove_stale_backfill_backups(fs::path(frec->path));
                 ++summary.completed;
             } else {
                 ++summary.needs_review;  // left pending; next run retries
@@ -692,11 +744,15 @@ BackfillReconcileSummary reconcile_metadata_backfill_intents(filededup::CatalogS
             if (filededup::verify_file_identity(fs::path(frec->path), op.expected_size_bytes,
                                                 op.has_expected_sha256, op.expected_sha256,
                                                 &id_err)) {
-                mark_backfill_operation(store, op.op_id, op.file_id,
-                                        filededup::CatalogOperationStatus::Failed,
-                                        "recovered: interrupted before metadata write; "
-                                        "file unchanged",
-                                        frec->path);
+                if (mark_backfill_operation(store, op.op_id, op.file_id,
+                                            filededup::CatalogOperationStatus::Failed,
+                                            "recovered: interrupted before metadata write; "
+                                            "file unchanged",
+                                            frec->path)) {
+                    // File is unchanged, so a retained pre-replace backup
+                    // (from a crash before the rename) is just a duplicate.
+                    remove_stale_backfill_backups(fs::path(frec->path));
+                }
                 ++summary.failed;
             } else {
                 mark_backfill_operation(store, op.op_id, op.file_id,
@@ -890,7 +946,7 @@ int main(int argc, char** argv) {
                     const auto embedded =
                         inspect_embedded_capture_dates(fs::path(rec.path));
                     if (embedded.state == EmbeddedDateState::Present) {
-                        ondisk_date = embedded.values.front();
+                        ondisk_date = first_usable_embedded_date(embedded.values);
                     }
                     const std::string exif_str =
                         fname_date.has_value() ? fname_date->to_exif() : std::string{};
@@ -922,6 +978,9 @@ int main(int argc, char** argv) {
                         if (commit_backfill_to_catalog(store, rec, meta_rec, exif_str, 0,
                                                        nullptr, &adopted, &adopt_err)) {
                             ++backfilled;
+                            // Catalog committed: a pre-replace backup retained
+                            // by an interrupted earlier run is no longer needed.
+                            remove_stale_backfill_backups(fs::path(rec.path));
                             rec = adopted;
                         } else {
                             ++backfill_failed;
@@ -1320,7 +1379,7 @@ int main(int argc, char** argv) {
                     // it as the effective rename date when the metadata has none.
                     const auto embedded = inspect_embedded_capture_dates(p);
                     if (embedded.state == EmbeddedDateState::Present) {
-                        ondisk_date = embedded.values.front();
+                        ondisk_date = first_usable_embedded_date(embedded.values);
                     }
                     const std::string exif_str =
                         fname_date.has_value() ? fname_date->to_exif() : std::string{};
@@ -1364,6 +1423,11 @@ int main(int argc, char** argv) {
                         }
                         m["metadata"]["date_time_original"] = exif_str;
                         id2meta[fid] = m;
+                        // A backup retained by an interrupted earlier run is
+                        // removed once the operations manifest below commits.
+                        for (const auto& stale : stale_backfill_backups(p)) {
+                            retained_backups.push_back(stale);
+                        }
                         if (no_rename) continue;
                     } else if (embedded.state != EmbeddedDateState::Absent) {
                         ++backfill_skipped;
