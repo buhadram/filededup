@@ -19,4 +19,4 @@ file_organizer --db "${LMDBFILE}" --dry-run
 
 echo
 echo "Content of ${OUT_TXT}:"
-cat ${NAME}_duplicates_exact.txt
+cat ${OUT_TXT}
