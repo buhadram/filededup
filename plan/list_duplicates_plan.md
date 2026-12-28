@@ -1,6 +1,7 @@
 # Plan: `list_duplicates.py` — one-command duplicate listing
 
 **Status:** Implemented (`tools/list_duplicates.py`, CMake install rule, README subsection). Verification: output byte-identical to the `jq` reference listing on the development catalog (2,255 groups / 4,921 members / 7,176 lines); defaults, `--type`/`--limit`, and failure cases checked manually; staged install contains the executable script. The optional automated C++ test (step 6) was not added.
+**Amendment (2026-12-27):** `--zero-size` option added — writes `zero_size.txt` with one absolute, zero-size file path per line and no decoration, so the file can be fed directly to `rm` (see "Zero-size listing" under Design §2/§3). Implemented in `tools/list_duplicates.py`; README documents generation and the `xargs … rm -i` cleanup command.
 **Date:** 2026-12-27.
 
 ## Goal
@@ -13,6 +14,8 @@ python3 tools/list_duplicates.py --db /path/to/filededup.lmdb --output duplicate
 ```
 
 The script writes a plain-text listing (one `Group …:` header per group, member paths indented under it) suitable for `grep`, paging, and diffing between runs.
+
+A second mode, `--zero-size`, lists **zero-size files** instead of duplicate groups: every catalogued file with `size_bytes == 0`, one absolute path per line with no headers or indentation, in a file (`zero_size.txt` by default) shaped to be consumed directly as `rm` input via `xargs`.
 
 ## Current state (from the code)
 
@@ -32,8 +35,9 @@ Structure, mirroring `display_metadata.py`:
 
 - `find_db_to_json(explicit)` — resolve the exporter executable (see Defaults).
 - `export_catalog(db, catalog_json, exporter)` — run `db_to_json --db … --output …` via `subprocess.run` (argument list, no shell), capturing stderr; on non-zero exit, print the child's stderr and return failure.
-- `load_records(catalog_json)` — `json.load`, then check the expected shape (`records.files`, `records.duplicate_groups` present); build the `file_id → path` map (keys are the exported decimal strings, used as-is).
+- `load_records(catalog_json)` — `json.load`, then check the expected shape (`records.files`, `records.duplicate_groups` present); build the `file_id → path` map (keys are the exported decimal strings, used as-is) and the list of zero-size paths (`size_bytes` parses to `0`; canonical exports carry it as the decimal string `"0"`, a plain integer `0` is also accepted).
 - `write_listing(groups, by_id, out_path, …)` — write the listing (see Output format), counting groups, member files, surplus copies (members − 1 per group), and unresolved member IDs.
+- `write_zero_size_listing(paths, out_path)` — write the zero-size listing atomically (see Output format), returning written/omitted counts.
 - `main()` — wire the above together, print a short summary to stdout, and return an exit code.
 
 ### 2. Arguments and defaults
@@ -44,10 +48,11 @@ Every argument is optional; with none given, the script exports `./filededup.lmd
 | --- | --- | --- |
 | `--db` | `filededup.lmdb` | Existing LMDB catalog directory (same default as every other tool) |
 | `--catalog` | `file_catalog.json` | Interchange JSON written by step 1 (same default as `db_to_json --output`) |
-| `--output`, `--out` | `duplicates.txt` | Text listing to write |
+| `--output`, `--out` | `duplicates.txt` (`zero_size.txt` with `--zero-size`) | Text listing to write |
 | `--db-to-json` | auto-detected | Path to the `db_to_json` executable (see below) |
-| `--type` | all | Optional filter: repeatable, choices `exact`, `similar_image`, `similar_video`, `similar_audio` |
-| `--limit N` | none | Stop after N groups (handy for a quick peek) |
+| `--type` | all | Optional filter: repeatable, choices `exact`, `similar_image`, `similar_video`, `similar_audio` (duplicates mode only) |
+| `--limit N` | none | Stop after N groups (handy for a quick peek; duplicates mode only) |
+| `--zero-size` | off | List zero-size files instead of duplicate groups (see "Zero-size listing" below); cannot be combined with `--type`/`--limit` (usage error, exit `2`) |
 | `--quiet` | off | Suppress the stdout summary |
 
 `db_to_json` auto-detection order when `--db-to-json` is not given:
@@ -75,13 +80,34 @@ Group 2 (exact, sha256):
 - The file is written atomically (temporary sibling file + rename), UTF-8 encoded, so an interrupted run never leaves a truncated listing that looks complete.
 - The stdout summary (unless `--quiet`) reports: groups written, member files, surplus copies beyond the first per group, and the output path.
 
+#### Zero-size listing (`--zero-size`)
+
+With `--zero-size`, the duplicate-group listing is replaced by a bare path list — every catalogued file whose `size_bytes` is zero, **one absolute path per line**, nothing else:
+
+```
+/mnt/synonas/photo/2021/01/empty_download.jpg
+/home/lutfi/File_Review/zero_size/leftover.txt
+```
+
+- Selection is purely `size_bytes == 0` from the exported `records.files` (the u64 decimal string `"0"`; a plain integer `0` in a hand-made interchange document is also accepted). Whether the organizer has already moved such files is irrelevant — this lists what the catalog currently records.
+- Paths go through the same absolutization as the duplicates listing (legacy relative paths are joined to the current directory), are emitted in export order (ascending `file_id`), and are not deduplicated or re-sorted.
+- The format is intentionally `rm`-ready: no group headers, indentation, comments, or quoting, one LF-terminated path per line, written atomically like the duplicates listing. Paths containing a newline/carriage return cannot be represented in this format; they are omitted and reported as a warning count on stderr (the run still succeeds).
+- An empty result produces an empty file plus the summary line `Wrote 0 zero-size file path(s) to zero_size.txt` (exit `0`).
+- Consumption (documented in the README): preview first (`wc -l`, `head`), then delete interactively per file:
+
+  ```bash
+  xargs -d '\n' -r -a zero_size.txt rm -i --
+  ```
+
+  `-d '\n'` keeps spaces in paths intact, `-r` never runs `rm` on an empty list, `-i` prompts for every file, and `--` stops option parsing. Caveats: the list is a catalog snapshot — files may have been created, filled, moved, or deleted since the last scan, so re-scan if in doubt and never run the deletion blind. The script itself never deletes anything; `duplicates.txt` (headers/indentation) must never be fed to `rm`.
+
 ### 4. Error handling and exit codes
 
 Following the existing Python tools:
 
 - `0` — success (including "no duplicate groups found": an empty listing file plus a summary line).
 - `1` — runtime failure: `db_to_json` not found or failed (child stderr forwarded), catalog/JSON unreadable or malformed (missing `records` sections), or the output cannot be written.
-- `2` — usage error (`argparse` handles `-h`/bad values automatically).
+- `2` — usage error (`argparse` handles `-h`/bad values automatically; also `--zero-size` combined with `--type`/`--limit`, and non-positive `--limit`).
 
 Precondition failures (missing catalog, exporter missing) happen before any output file is touched.
 
@@ -94,6 +120,7 @@ Precondition failures (missing catalog, exporter missing) happen before any outp
 ## Non-goals
 
 - No new C++ tool and no changes to `reporter`, `db_to_json`, or the catalog schema.
+- The script never deletes files: `--zero-size` only lists paths; removal is the user's explicit `xargs … rm` step (the organizer's journaled moves remain the supported way to move files recorded in the catalog).
 - No direct LMDB reading from Python (the export step is the supported path).
 - No keep/remove recommendations in the listing — that remains `duplicate_evaluator`'s job; a future `--show-recommendation` flag could join `records.recommendations` later.
 - No streaming JSON parser: the interchange document is loaded whole (fine at the tested 28k-file scale; a 1M-file catalog would need a streaming reader, noted as a known limitation, like the DOM-based JSON baseline elsewhere in the project).
@@ -106,3 +133,4 @@ Precondition failures (missing catalog, exporter missing) happen before any outp
 4. **Failure cases:** nonexistent `--db` exits `1` without creating output; a bogus `--db-to-json` path exits `1` with the resolution guidance; `--help` exits `0`.
 5. **Installed run:** after `cmake --install build`, `list_duplicates.py` runs by name with `db_to_json` found on `PATH`.
 6. **Optional automated test:** following the `display_metadata.py` pattern in `tests/filededup_tests.cpp`, add a case that builds a tiny catalog, runs the detector, invokes the script by path, and asserts the listing contains both member paths of the known duplicate group.
+7. **Zero-size mode:** against a fake/small catalog export containing zero-size (`"0"` and `0`) and non-zero records, a relative legacy path, and a newline-containing path: `--zero-size` writes only the zero-size absolute paths, one per line, in export order, omits the newline path with a warning, and `--zero-size --type exact` exits `2`. Cross-check the count on the development catalog against `jq -r '.records.files[] | select(.size_bytes == "0") | .path' file_catalog.json | wc -l`, and preview consumption with `xargs -d '\n' -r -a zero_size.txt echo` (never `rm` during verification).
