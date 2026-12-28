@@ -169,6 +169,29 @@ TEST(FilenameDateParseTest, YearRangeValidation) {
     EXPECT_FALSE(filededup::parse_filename_date("21000101_000000").has_value());
 }
 
+TEST(FilenameDateParseTest, LaterValidTokenWinsOverEarlierInvalidToken) {
+    // An invalid calendar token must not hide a later valid timestamp, in
+    // the same tier or a later tier.
+    auto same_tier = filededup::find_filename_date_token("20260431_120000_20261227_203801");
+    ASSERT_TRUE(same_tier.has_value());
+    expect_date(same_tier->date, 2026, 12, 27, 20, 38, 1);
+    EXPECT_EQ(same_tier->start, std::string("20260431_120000_").size());
+    EXPECT_EQ(same_tier->length, std::string("20261227_203801").size());
+
+    auto year_range = filededup::parse_filename_date("19691231_235959_20261227_203801");
+    ASSERT_TRUE(year_range.has_value());
+    expect_date(*year_range, 2026, 12, 27, 20, 38, 1);
+
+    // Invalid Tier-1 token, then a valid Tier-2 token.
+    auto cross_tier = filededup::parse_filename_date("X_20260431_120000_2026-12-27_20-38-01");
+    ASSERT_TRUE(cross_tier.has_value());
+    expect_date(*cross_tier, 2026, 12, 27, 20, 38, 1);
+
+    // No valid token remains: still rejected, and the search terminates.
+    EXPECT_FALSE(filededup::parse_filename_date("20260431_120000_20260230_120000").has_value());
+    EXPECT_FALSE(filededup::find_filename_date_token("19691231_235959").has_value());
+}
+
 TEST(FilenameDateParseTest, TokenPositionsAndFraction) {
     auto tok = filededup::find_filename_date_token("ABC_20261227_203801000_iOS");
     ASSERT_TRUE(tok.has_value());
@@ -607,6 +630,122 @@ TEST_F(FilenameDateBackfillTest, OnDiskDatePresentIsNotOverwritten) {
     EXPECT_EQ(hex_sha256(path), before_hash);
     auto meta_rec = store_.get_metadata(id);
     EXPECT_TRUE(!meta_rec.has_value() || meta_rec->date_time_original.empty());
+}
+
+TEST_F(FilenameDateBackfillTest, StaleCatalogAdoptsMatchingOnDiskDate) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path path = dir_ / "IMG_20261227_203801000.jpg";
+    const auto id_opt = add_jpeg("IMG_20261227_203801000.jpg", std::nullopt);
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+    // Simulate an earlier backfill that replaced the file on disk but stopped
+    // before updating the catalog: the embedded date now matches the filename
+    // timestamp while the catalog identity is stale.
+    const auto w = filededup::run_process_binary(
+        {"exiftool", "-overwrite_original", "-DateTimeOriginal=2026:12:27 20:38:01",
+         path.string()});
+    ASSERT_EQ(w.exit_code, 0);
+    const std::string disk_hash = hex_sha256(path);
+
+    EXPECT_EQ(run("--fill-date-from-filename --no-rename"), 0);
+
+    // The catalog adopts the on-disk date and refreshes size/SHA-256.
+    auto meta_rec = store_.get_metadata(id);
+    ASSERT_TRUE(meta_rec.has_value());
+    EXPECT_EQ(meta_rec->date_time_original, "2026:12:27 20:38:01");
+    auto file_rec = store_.get_file_by_id(id);
+    ASSERT_TRUE(file_rec.has_value());
+    EXPECT_EQ(file_rec->size_bytes, size_of(path));
+    ASSERT_TRUE(file_rec->has_full_sha256);
+    EXPECT_EQ(filededup::sha256_raw_to_hex(file_rec->full_sha256), disk_hash);
+    EXPECT_EQ(hex_sha256(path), disk_hash);  // file itself untouched by adoption
+    EXPECT_TRUE(store_.check_integrity().ok);
+}
+
+TEST_F(FilenameDateBackfillTest, PendingBackfillIntentIsReconciledOnNextRun) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path path = dir_ / "IMG_20261227_203801000.jpg";
+    const auto id_opt = add_jpeg("IMG_20261227_203801000.jpg", std::nullopt);
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+    const auto before = store_.get_file_by_id(id);
+    ASSERT_TRUE(before.has_value() && before->has_full_sha256);
+    // Leave a durable intent as an interrupted backfill would, then simulate
+    // the file replace having happened before the crash.
+    filededup::CatalogOperation intent;
+    intent.file_id = id;
+    intent.workflow = "metadata_backfill";
+    intent.status = filededup::CatalogOperationStatus::Intent;
+    intent.old_path = path.string();
+    intent.new_path = path.string();
+    intent.expected_size_bytes = before->size_bytes;
+    intent.has_expected_sha256 = true;
+    intent.expected_sha256 = before->full_sha256;
+    intent.reason = "date_from_filename:2026:12:27 20:38:01";
+    ASSERT_TRUE(store_.append_operation(intent).has_value());
+    const auto w = filededup::run_process_binary(
+        {"exiftool", "-overwrite_original", "-DateTimeOriginal=2026:12:27 20:38:01",
+         path.string()});
+    ASSERT_EQ(w.exit_code, 0);
+    const std::string disk_hash = hex_sha256(path);
+
+    EXPECT_EQ(run("--fill-date-from-filename --no-rename"), 0);
+
+    EXPECT_TRUE(store_.get_operations_requiring_recovery().empty());
+    auto meta_rec = store_.get_metadata(id);
+    ASSERT_TRUE(meta_rec.has_value());
+    EXPECT_EQ(meta_rec->date_time_original, "2026:12:27 20:38:01");
+    auto file_rec = store_.get_file_by_id(id);
+    ASSERT_TRUE(file_rec.has_value());
+    EXPECT_EQ(file_rec->size_bytes, size_of(path));
+    ASSERT_TRUE(file_rec->has_full_sha256);
+    EXPECT_EQ(filededup::sha256_raw_to_hex(file_rec->full_sha256), disk_hash);
+    EXPECT_TRUE(store_.check_integrity().ok);
+}
+
+TEST_F(FilenameDateBackfillTest, JsonModeAdoptsMatchingOnDiskDate) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path path = dir_ / "IMG_20261227_203801000.jpg";
+    write_bytes(path, kTinyJpeg, sizeof(kTinyJpeg));
+    // A prior run wrote the embedded date but stopped before the manifest:
+    // metadata input is still empty while the date is already on disk.
+    const auto w = filededup::run_process_binary(
+        {"exiftool", "-overwrite_original", "-DateTimeOriginal=2026:12:27 20:38:01",
+         path.string()});
+    ASSERT_EQ(w.exit_code, 0);
+    const std::string disk_hash = hex_sha256(path);
+    const fs::path inv = dir_ / "inventory.json";
+    const fs::path meta = dir_ / "metadata.json";
+    const fs::path ops = dir_ / "ops.json";
+    const fs::path sugg = dir_ / "sugg.json";
+    {
+        std::ofstream ofs(inv);
+        ofs << "{\"schema_version\":\"1.0\",\"tool\":\"file_scanner\",\"files\":[{"
+               "\"file_id\":\"1\",\"path\":\""
+            << path.string() << "\",\"size_bytes\":" << size_of(path) << "}]}";
+    }
+    {
+        std::ofstream ofs(meta);
+        ofs << "{\"schema_version\":\"1.0\",\"tool\":\"metadata_extractor\",\"files\":[{"
+               "\"file_id\":\"1\",\"path\":\""
+            << path.string() << "\",\"category\":\"image\",\"metadata\":{}}]}";
+    }
+
+    EXPECT_EQ(run_json(inv, meta, ops, sugg, "--fill-date-from-filename --no-rename"), 0);
+
+    EXPECT_EQ(hex_sha256(path), disk_hash);
+    std::ifstream ifs(ops);
+    nlohmann::json man;
+    ASSERT_TRUE(ifs >> man);
+    EXPECT_EQ(man.value("backfilled", 0u), 1u);
+    bool saw_recovered = false;
+    for (const auto& op : man.at("operations")) {
+        if (op.value("status", "") == "backfilled") {
+            saw_recovered = op.value("recovered", false);
+            EXPECT_EQ(op.value("sha256", ""), disk_hash);
+        }
+    }
+    EXPECT_TRUE(saw_recovered);
 }
 
 TEST_F(FilenameDateBackfillTest, CorruptMediaFailsGracefullyWithoutTempLeftovers) {

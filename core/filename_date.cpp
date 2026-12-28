@@ -91,15 +91,37 @@ std::optional<FilenameDateMatch> find_filename_date_token(const std::string& ste
     std::smatch m;
     const std::regex* tiers[] = {&kTier1, &kTier2, &kTier3};
     for (const auto* tier : tiers) {
-        if (std::regex_search(stem, m, *tier)) {
-            auto date = from_match(m);
-            if (!date.has_value()) return std::nullopt;
+        // Search this tier exhaustively: a regex hit that fails calendar
+        // validation (e.g. April 31, or a 19xx year) must not hide a later
+        // valid timestamp in the same stem, nor block later tiers. Positions
+        // from a subrange search are relative to the subrange start.
+        std::size_t offset = 0;
+        while (offset <= stem.size()) {
+            if (!std::regex_search(stem.begin() + static_cast<std::ptrdiff_t>(offset),
+                                   stem.end(), m, *tier)) {
+                break;
+            }
+            if (m.position(1) < 0) break;  // defensive; group 1 always matches
+            const std::size_t start =
+                offset + static_cast<std::size_t>(m.position(1));
+            // A subrange search can satisfy the leading `(?:^|[^0-9])` anchor
+            // at the subrange start even when the preceding character is a
+            // digit; enforce the non-digit boundary against the full stem.
+            const bool bad_boundary =
+                start > 0 && stem[start - 1] >= '0' && stem[start - 1] <= '9';
+            auto date = bad_boundary ? std::nullopt : from_match(m);
+            if (!date.has_value()) {
+                offset = start + 1;  // resume just past this token's year
+                continue;
+            }
             FilenameDateMatch match;
             match.date = *date;
-            match.start = static_cast<std::size_t>(m.position(1));
+            match.start = start;
             // Group 0 includes the digit-boundary characters; strip the
             // trailing one so the span covers exactly the timestamp token.
-            std::size_t end = static_cast<std::size_t>(m.position(0)) + m.length(0);
+            std::size_t end =
+                offset + static_cast<std::size_t>(m.position(0)) +
+                static_cast<std::size_t>(m.length(0));
             if (end > match.start && end <= stem.size() && end - 1 < stem.size() &&
                 !(stem[end - 1] >= '0' && stem[end - 1] <= '9')) {
                 --end;

@@ -248,28 +248,60 @@ bool is_missing_capture_date(const std::string& s) {
     return saw_digit;
 }
 
-// Returns true when any embedded capture-date tag is already present on disk.
-bool embedded_capture_date_present(const fs::path& path, std::string* error_out) {
+enum class EmbeddedDateState {
+    Absent = 0,       // inspected successfully; no capture-date tag present
+    Present = 1,      // at least one non-zero capture-date tag is present
+    Unavailable = 2,  // exiftool could not inspect the file; absence unproven
+};
+
+struct EmbeddedCaptureDates {
+    EmbeddedDateState state = EmbeddedDateState::Unavailable;
+    std::vector<std::string> values;  // present capture-date tag values
+    std::string error;
+};
+
+// Inspects the capture-date tags embedded in a file on disk.
+EmbeddedCaptureDates inspect_embedded_capture_dates(const fs::path& path) {
+    EmbeddedCaptureDates result;
     bool ok = false;
     const json rec = exiftool_json_single(
         {"exiftool", "-j", "-n", "-DateTimeOriginal", "-CreateDate", "-MediaCreateDate",
          "-CreationDate", path.string()},
         ok);
     if (!ok) {
-        if (error_out) *error_out = "exiftool could not inspect '" + path.string() + "'";
-        return true;  // Cannot prove absence: do not write.
+        result.state = EmbeddedDateState::Unavailable;
+        result.error = "exiftool could not inspect '" + path.string() + "'";
+        return result;
     }
     for (const auto* k : {"DateTimeOriginal", "CreateDate", "MediaCreateDate", "CreationDate"}) {
         if (rec.contains(k) && rec[k].is_string() &&
             !is_missing_capture_date(rec[k].get<std::string>())) {
-            return true;
+            result.values.push_back(rec[k].get<std::string>());
         }
     }
-    return false;
+    result.state = result.values.empty() ? EmbeddedDateState::Absent
+                                         : EmbeddedDateState::Present;
+    return result;
+}
+
+// True when every present embedded capture date equals the expected value
+// (prefix compare, mirroring the post-write verification in
+// write_capture_date_embedded). Any differing tag blocks adoption/writing.
+bool embedded_dates_match_expected(const std::vector<std::string>& values,
+                                   const std::string& exif_str) {
+    if (values.empty()) return false;
+    for (const auto& v : values) {
+        if (v.compare(0, exif_str.size(), exif_str) != 0) return false;
+    }
+    return true;
 }
 
 struct BackfillOutcome {
     bool ok = false;
+    // True once the original file has been atomically replaced, even when a
+    // later step (e.g. stat) failed; callers must not treat the catalog as
+    // up to date in that case.
+    bool file_replaced = false;
     std::string error;
     uint64_t size_bytes = 0;
     int64_t mtime_ns = 0;
@@ -371,6 +403,11 @@ BackfillOutcome write_capture_date_embedded(const fs::path& src,
         }
     }
 
+    // Capture the temp copy's stat before the rename as a fallback: rename
+    // preserves the inode, so these values describe the replaced file too.
+    struct stat tmp_st{};
+    const bool have_tmp_stat = ::stat(tmp.c_str(), &tmp_st) == 0;
+
     // Atomic replace on the same filesystem.
     fs::rename(tmp, src, ec);
     if (ec) {
@@ -379,11 +416,16 @@ BackfillOutcome write_capture_date_embedded(const fs::path& src,
         out.error = "atomic replace failed for '" + src.string() + "': " + ec.message();
         return out;
     }
+    out.file_replaced = true;
+    out.sha256_hex = *hex;
 
     struct stat st{};
     if (::stat(src.c_str(), &st) != 0) {
-        out.error = "stat after replace failed for '" + src.string() + "'";
-        return out;  // File is replaced; the caller records a catalog error.
+        if (!have_tmp_stat) {
+            out.error = "stat after replace failed for '" + src.string() + "'";
+            return out;  // File is replaced; caller leaves the intent pending.
+        }
+        st = tmp_st;
     }
     out.ok = true;
     out.size_bytes = static_cast<uint64_t>(st.st_size);
@@ -396,6 +438,235 @@ BackfillOutcome write_capture_date_embedded(const fs::path& src,
     out.sha256_hex = std::move(*hex);
     return out;
 }
+
+#ifdef FILEDEDUP_HAVE_CATALOG_STORE
+// Atomically updates the catalog after a backfill write (or when adopting a
+// date already present on disk): refreshes the file identity (size/stat and
+// full SHA-256 from `outcome`, or recomputed from disk when `outcome` is
+// null), sets date_time_original, and either completes the durable intent
+// operation `intent_op_id` or appends a Completed audit operation when
+// `intent_op_id` is 0. On success `updated_out` (if given) receives the new
+// file record so callers can fall through to renaming with the new identity.
+bool commit_backfill_to_catalog(filededup::CatalogStore& store,
+                                const filededup::CatalogFileRecord& rec,
+                                const std::optional<filededup::CatalogMediaMetadata>& meta_rec,
+                                const std::string& exif_str, uint64_t intent_op_id,
+                                const BackfillOutcome* outcome,
+                                filededup::CatalogFileRecord* updated_out,
+                                std::string* error_out) {
+    filededup::CatalogFileRecord updated = rec;
+    std::string sha_hex;
+    if (outcome != nullptr) {
+        updated.size_bytes = outcome->size_bytes;
+        updated.mtime_ns = outcome->mtime_ns;
+        updated.ctime_ns = outcome->ctime_ns;
+        updated.permissions = outcome->permissions;
+        updated.has_dev_inode = outcome->has_dev_inode;
+        updated.device_id = outcome->device_id;
+        updated.inode = outcome->inode;
+        sha_hex = outcome->sha256_hex;
+    } else {
+        struct stat st{};
+        if (::stat(rec.path.c_str(), &st) != 0) {
+            if (error_out) *error_out = "stat failed for '" + rec.path + "'";
+            return false;
+        }
+        updated.size_bytes = static_cast<uint64_t>(st.st_size);
+        updated.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
+        updated.ctime_ns = static_cast<int64_t>(st.st_ctim.tv_sec) * 1000000000LL + st.st_ctim.tv_nsec;
+        updated.has_dev_inode = true;
+        updated.device_id = static_cast<uint64_t>(st.st_dev);
+        updated.inode = static_cast<uint64_t>(st.st_ino);
+        updated.permissions = static_cast<uint32_t>(st.st_mode & 07777);
+        std::string hash_err;
+        auto hex = filededup::sha256_file_full(rec.path, &hash_err);
+        if (!hex.has_value()) {
+            if (error_out) *error_out = "failed to hash '" + rec.path + "': " + hash_err;
+            return false;
+        }
+        sha_hex = *hex;
+    }
+    auto digest = filededup::sha256_hex_to_raw(sha_hex);
+    if (!digest.has_value()) {
+        if (error_out) *error_out = "invalid computed SHA-256";
+        return false;
+    }
+    updated.has_full_sha256 = true;
+    updated.full_sha256 = *digest;
+    updated.hash_state = filededup::HashState::Full;
+    if (updated.has_partial_sha256) {
+        std::string perr;
+        auto partial = filededup::sha256_file_partial(
+            fs::path(rec.path), updated.size_bytes, 65536, &perr);
+        bool partial_ok = false;
+        if (partial.has_value()) {
+            auto pd = filededup::sha256_hex_to_raw(*partial);
+            if (pd.has_value()) {
+                updated.partial_sha256 = *pd;
+                partial_ok = true;
+            }
+        }
+        if (!partial_ok) {
+            // Never keep a partial digest computed from pre-backfill bytes.
+            updated.has_partial_sha256 = false;
+            updated.partial_sha256 = filededup::Sha256Digest{};
+        }
+    }
+
+    filededup::CatalogMediaMetadata new_meta =
+        meta_rec.has_value() ? *meta_rec : filededup::CatalogMediaMetadata{};
+    new_meta.file_id = rec.file_id;
+    const bool date_was_missing = is_missing_capture_date(new_meta.date_time_original);
+    new_meta.date_time_original = exif_str;
+    new_meta.date_timezone_status = "unknown";
+    if (new_meta.raw_source.empty() || new_meta.raw_source == "none") {
+        new_meta.raw_source = "exiftool";
+    }
+    if (new_meta.total_field_count == 0) new_meta.total_field_count = 15;
+    if (date_was_missing &&
+        new_meta.non_null_field_count < new_meta.total_field_count) {
+        ++new_meta.non_null_field_count;
+    }
+
+    std::string txn_err;
+    const bool txn_ok = store.with_write_txn(
+        [&](filededup::CatalogStore::WriteBatch& batch) {
+            std::string err;
+            if (batch.upsert_file(updated, &err) == 0) {
+                txn_err = err;
+                return false;
+            }
+            if (!batch.put_metadata(new_meta, &err)) {
+                txn_err = err;
+                return false;
+            }
+            if (intent_op_id != 0) {
+                if (!batch.update_operation_status(
+                        intent_op_id, filededup::CatalogOperationStatus::Completed,
+                        "date_from_filename:" + exif_str, &err)) {
+                    txn_err = err;
+                    return false;
+                }
+            } else {
+                filededup::CatalogOperation op;
+                op.file_id = rec.file_id;
+                op.created_at_ns = now_ns();
+                op.workflow = "metadata_backfill";
+                op.status = filededup::CatalogOperationStatus::Completed;
+                op.old_path = rec.path;
+                op.new_path = rec.path;
+                op.expected_size_bytes = updated.size_bytes;
+                op.has_expected_sha256 = true;
+                op.expected_sha256 = updated.full_sha256;
+                op.reason = "date_from_filename:" + exif_str;
+                if (batch.append_operation(op, &err) == 0) {
+                    txn_err = err;
+                    return false;
+                }
+            }
+            return true;
+        },
+        &txn_err);
+    if (!txn_ok) {
+        if (error_out) *error_out = txn_err;
+        return false;
+    }
+    if (updated_out) *updated_out = updated;
+    return true;
+}
+
+// Marks a metadata_backfill intent and records an error in one transaction.
+bool mark_backfill_operation(filededup::CatalogStore& store, uint64_t op_id,
+                             uint64_t file_id, filededup::CatalogOperationStatus status,
+                             const std::string& message, const std::string& path) {
+    std::string err;
+    return store.with_write_txn(
+        [&](filededup::CatalogStore::WriteBatch& batch) {
+            std::string e;
+            if (!batch.update_operation_status(op_id, status, message, &e)) return false;
+            filededup::CatalogErrorRecord er;
+            er.file_id = file_id;
+            er.created_at_ns = now_ns();
+            er.tool = "file_renamer";
+            er.stage = "metadata_backfill";
+            er.path = path;
+            er.message = message;
+            return batch.append_error(er, &e) != 0;
+        },
+        &err);
+}
+
+struct BackfillReconcileSummary {
+    std::size_t completed = 0;
+    std::size_t failed = 0;
+    std::size_t needs_review = 0;
+};
+
+// Recovers durable metadata_backfill intents left pending by an interrupted
+// earlier run. A file that already carries the intent's date on disk is
+// adopted into the catalog; a file still matching the intent's identity was
+// never written and the intent is marked Failed; anything else needs review.
+// Intents whose outcome cannot yet be determined (exiftool unavailable or a
+// failed catalog update) are left pending for the next run.
+BackfillReconcileSummary reconcile_metadata_backfill_intents(filededup::CatalogStore& store) {
+    BackfillReconcileSummary summary;
+    const std::string prefix = "date_from_filename:";
+    for (const auto& op : store.get_operations_requiring_recovery()) {
+        if (op.workflow != "metadata_backfill") continue;
+        const std::string expected =
+            op.reason.rfind(prefix, 0) == 0 ? op.reason.substr(prefix.size()) : "";
+        auto frec = store.get_file_by_id(op.file_id);
+        if (!frec.has_value() || expected.empty()) {
+            mark_backfill_operation(store, op.op_id, op.file_id,
+                                    filededup::CatalogOperationStatus::NeedsReview,
+                                    "recovered: cannot reconcile metadata_backfill intent",
+                                    op.old_path);
+            ++summary.needs_review;
+            continue;
+        }
+        const auto embedded = inspect_embedded_capture_dates(fs::path(frec->path));
+        if (embedded.state == EmbeddedDateState::Present &&
+            embedded_dates_match_expected(embedded.values, expected)) {
+            std::string commit_err;
+            if (commit_backfill_to_catalog(store, *frec, store.get_metadata(op.file_id),
+                                           expected, op.op_id, nullptr, nullptr, &commit_err)) {
+                ++summary.completed;
+            } else {
+                ++summary.needs_review;  // left pending; next run retries
+            }
+        } else if (embedded.state == EmbeddedDateState::Unavailable) {
+            ++summary.needs_review;  // left pending; next run retries
+        } else if (embedded.state == EmbeddedDateState::Present) {
+            mark_backfill_operation(store, op.op_id, op.file_id,
+                                    filededup::CatalogOperationStatus::NeedsReview,
+                                    "recovered: embedded capture date does not match "
+                                    "metadata_backfill intent",
+                                    frec->path);
+            ++summary.needs_review;
+        } else {
+            std::string id_err;
+            if (filededup::verify_file_identity(fs::path(frec->path), op.expected_size_bytes,
+                                                op.has_expected_sha256, op.expected_sha256,
+                                                &id_err)) {
+                mark_backfill_operation(store, op.op_id, op.file_id,
+                                        filededup::CatalogOperationStatus::Failed,
+                                        "recovered: interrupted before metadata write; "
+                                        "file unchanged",
+                                        frec->path);
+                ++summary.failed;
+            } else {
+                mark_backfill_operation(store, op.op_id, op.file_id,
+                                        filededup::CatalogOperationStatus::NeedsReview,
+                                        "recovered: file changed since metadata_backfill "
+                                        "intent and no embedded capture date found: " + id_err,
+                                        frec->path);
+                ++summary.needs_review;
+            }
+        }
+    }
+    return summary;
+}
+#endif  // FILEDEDUP_HAVE_CATALOG_STORE
 
 void print_usage() {
     std::cout
@@ -522,6 +793,12 @@ int main(int argc, char** argv) {
                           << rec_sum.completed << ", needs_review=" << rec_sum.needs_review
                           << ", failed=" << rec_sum.failed << "\n";
             }
+            const auto bf_sum = reconcile_metadata_backfill_intents(store);
+            if (bf_sum.completed || bf_sum.needs_review || bf_sum.failed) {
+                std::cout << "Reconciled pending metadata_backfill operations: completed="
+                          << bf_sum.completed << ", needs_review=" << bf_sum.needs_review
+                          << ", failed=" << bf_sum.failed << "\n";
+            }
         }
 
         std::vector<filededup::CatalogFileRecord> files;
@@ -568,8 +845,35 @@ int main(int argc, char** argv) {
                     store.append_operation(plan_op);
                     ++backfill_planned;
                 } else {
-                    std::string inspect_err;
-                    if (embedded_capture_date_present(rec.path, &inspect_err)) {
+                    const std::string exif_str = fname_date->to_exif();
+                    const auto embedded =
+                        inspect_embedded_capture_dates(fs::path(rec.path));
+                    if (embedded.state == EmbeddedDateState::Present &&
+                        embedded_dates_match_expected(embedded.values, exif_str)) {
+                        // The expected date is already on disk: adopt it into
+                        // the catalog. This repairs a stale catalog left by an
+                        // interrupted earlier backfill (file replaced, catalog
+                        // not yet updated) and is a no-op refresh otherwise.
+                        filededup::CatalogFileRecord adopted;
+                        std::string adopt_err;
+                        if (commit_backfill_to_catalog(store, rec, meta_rec, exif_str, 0,
+                                                       nullptr, &adopted, &adopt_err)) {
+                            ++backfilled;
+                            rec = adopted;
+                        } else {
+                            ++backfill_failed;
+                            filededup::CatalogErrorRecord er;
+                            er.file_id = rec.file_id;
+                            er.created_at_ns = now_ns();
+                            er.tool = "file_renamer";
+                            er.stage = "metadata_backfill";
+                            er.path = rec.path;
+                            er.message = "catalog update failed: " + adopt_err;
+                            store.append_error(er);
+                        }
+                    } else if (embedded.state != EmbeddedDateState::Absent) {
+                        // A different date is already embedded (never overwrite),
+                        // or exiftool could not prove absence.
                         ++backfill_skipped;
                     } else {
                         std::string ident_err;
@@ -586,9 +890,56 @@ int main(int argc, char** argv) {
                             er.message = "File changed on disk since catalog: " + ident_err;
                             store.append_error(er);
                         } else {
-                            const std::string exif_str = fname_date->to_exif();
-                            BackfillOutcome result =
-                                write_capture_date_embedded(rec.path, exif_str, is_video);
+                            // Persist a durable intent before mutating the file,
+                            // mirroring journaled moves: if the process stops
+                            // between the atomic replace and the catalog update,
+                            // startup reconciliation adopts the on-disk date
+                            // instead of leaving the catalog permanently stale.
+                            uint64_t intent_op_id = 0;
+                            bool intent_ok = true;
+                            std::string intent_err;
+                            {
+                                filededup::Sha256Digest pre_sha{};
+                                if (rec.has_full_sha256) {
+                                    pre_sha = rec.full_sha256;
+                                } else {
+                                    auto hex = filededup::sha256_file_full(rec.path, &intent_err);
+                                    auto dig = hex.has_value()
+                                                   ? filededup::sha256_hex_to_raw(*hex)
+                                                   : std::nullopt;
+                                    if (dig.has_value()) {
+                                        pre_sha = *dig;
+                                    } else {
+                                        intent_ok = false;
+                                    }
+                                }
+                                if (intent_ok) {
+                                    filededup::CatalogOperation intent;
+                                    intent.file_id = rec.file_id;
+                                    intent.created_at_ns = now_ns();
+                                    intent.workflow = "metadata_backfill";
+                                    intent.status = filededup::CatalogOperationStatus::Intent;
+                                    intent.old_path = rec.path;
+                                    intent.new_path = rec.path;
+                                    intent.expected_size_bytes = rec.size_bytes;
+                                    intent.has_expected_sha256 = true;
+                                    intent.expected_sha256 = pre_sha;
+                                    intent.reason = "date_from_filename:" + exif_str;
+                                    auto oid = store.append_operation(intent, &intent_err);
+                                    if (oid.has_value()) {
+                                        intent_op_id = *oid;
+                                    } else {
+                                        intent_ok = false;
+                                    }
+                                }
+                            }
+                            BackfillOutcome result;
+                            if (intent_ok) {
+                                result = write_capture_date_embedded(rec.path, exif_str, is_video);
+                            } else {
+                                result.error =
+                                    "Failed to record durable backfill intent: " + intent_err;
+                            }
                             if (!result.ok) {
                                 ++backfill_failed;
                                 filededup::CatalogErrorRecord er;
@@ -599,6 +950,15 @@ int main(int argc, char** argv) {
                                 er.path = rec.path;
                                 er.message = result.error;
                                 store.append_error(er);
+                                if (intent_op_id != 0 && !result.file_replaced) {
+                                    // File untouched: close the intent. When the
+                                    // file was replaced, leave the intent pending
+                                    // so startup reconciliation can adopt it.
+                                    mark_backfill_operation(
+                                        store, intent_op_id, rec.file_id,
+                                        filededup::CatalogOperationStatus::Failed,
+                                        result.error, rec.path);
+                                }
                             } else {
                                 filededup::CatalogFileRecord updated = rec;
                                 updated.size_bytes = result.size_bytes;
@@ -661,18 +1021,10 @@ int main(int argc, char** argv) {
                                                 txn_err = err;
                                                 return false;
                                             }
-                                            filededup::CatalogOperation op;
-                                            op.file_id = rec.file_id;
-                                            op.created_at_ns = now_ns();
-                                            op.workflow = "metadata_backfill";
-                                            op.status = filededup::CatalogOperationStatus::Completed;
-                                            op.old_path = rec.path;
-                                            op.new_path = rec.path;
-                                            op.expected_size_bytes = updated.size_bytes;
-                                            op.has_expected_sha256 = true;
-                                            op.expected_sha256 = updated.full_sha256;
-                                            op.reason = "date_from_filename:" + exif_str;
-                                            if (batch.append_operation(op, &err) == 0) {
+                                            if (!batch.update_operation_status(
+                                                    intent_op_id,
+                                                    filededup::CatalogOperationStatus::Completed,
+                                                    "date_from_filename:" + exif_str, &err)) {
                                                 txn_err = err;
                                                 return false;
                                             }
@@ -694,6 +1046,9 @@ int main(int argc, char** argv) {
                                     er.path = rec.path;
                                     er.message = "catalog update failed: " + txn_err;
                                     store.append_error(er);
+                                    // The transaction rolled back, so the durable
+                                    // intent is still pending and startup
+                                    // reconciliation will adopt the on-disk date.
                                 }
                             }
                         }
@@ -885,11 +1240,35 @@ int main(int argc, char** argv) {
                     ++backfill_planned;
                     if (no_rename) continue;
                 } else {
-                    std::string inspect_err;
-                    if (embedded_capture_date_present(p, &inspect_err)) {
+                    const std::string exif_str = fname_date->to_exif();
+                    const auto embedded = inspect_embedded_capture_dates(p);
+                    if (embedded.state == EmbeddedDateState::Present &&
+                        embedded_dates_match_expected(embedded.values, exif_str)) {
+                        // The expected date is already on disk (e.g. an earlier
+                        // run replaced the file but stopped before writing the
+                        // manifest): adopt it instead of skipping forever.
+                        std::string hash_err;
+                        auto hex = filededup::sha256_file_full(p, &hash_err);
+                        ++backfilled;
+                        ops.push_back({
+                            {"file_id", fid},
+                            {"status", "backfilled"},
+                            {"old_path", path},
+                            {"new_path", path},
+                            {"inferred_date", exif_str},
+                            {"sha256", hex.has_value() ? *hex : ""},
+                            {"recovered", true}
+                        });
+                        if (!m.is_object()) m = json::object();
+                        if (!m.contains("metadata") || !m["metadata"].is_object()) {
+                            m["metadata"] = json::object();
+                        }
+                        m["metadata"]["date_time_original"] = exif_str;
+                        id2meta[fid] = m;
+                        if (no_rename) continue;
+                    } else if (embedded.state != EmbeddedDateState::Absent) {
                         ++backfill_skipped;
                     } else {
-                        const std::string exif_str = fname_date->to_exif();
                         BackfillOutcome result = write_capture_date_embedded(p, exif_str, is_video);
                         if (!result.ok) {
                             ++backfill_failed;
