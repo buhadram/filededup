@@ -44,12 +44,9 @@ struct FilenameDateMatch {
 std::optional<FilenameDate> parse_filename_date(const std::string& stem);
 
 // Like parse_filename_date, but also reports the token's byte range and
-// fractional-second digits inside the stem.
+// fractional-second digits inside the stem. Only full timestamps (date + time
+// to seconds) match; partial timestamps such as year-only or date-only tokens
+// never match.
 std::optional<FilenameDateMatch> find_filename_date_token(const std::string& stem);
-
-// Returns the end offset (one past the last digit) of the last standalone
-// 4-digit year token (1970..2099, digit-bounded, not part of a longer
-// number) in the stem, or nullopt when none is present.
-std::optional<std::size_t> find_last_year_token(const std::string& stem);
 
 }  // namespace filededup

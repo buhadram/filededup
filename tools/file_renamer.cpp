@@ -148,15 +148,13 @@ std::string date_part_with_fraction(const std::string& dateprefix, const std::st
 }
 
 // Builds the renamed stem for an effective date:
-// - Stem contains a full timestamp token: the formatted date goes first,
-//   followed by the remaining non-timestamp parts in their original order.
+// - Stem contains a full timestamp token (year+month+day+hour+min+sec): the
+//   formatted date goes first, followed by the remaining non-timestamp parts
+//   in their original order.
 //   ABC_20261227_203801000_iOS -> 2026-12-27_20-38-01-00_ABC_iOS
-// - Otherwise the stem contains a standalone year token (1970..2099):
-//   everything up to and including the last year token is dropped and the
-//   date is prepended to any trailing suffix.
-//   IMG_2024_ISO -> 2025-11-30_12-30-00_ISO
-// - Otherwise: the date is prepended to the whole stem.
-//   IMG_0001 -> 2024-05-17_14-32-45_IMG_0001
+// - Otherwise (including stems with only partial numbers like 4-digit camera
+//   sequence numbers): the date is prepended to the whole stem.
+//   IMG_2024_ISO -> 2025-11-30_12-30-00_IMG_2024_ISO
 //
 // Every output of build_renamed_stem is a fixed point of build_renamed_stem
 // for the same (dateprefix, fraction), so callers detect idempotent no-ops by
@@ -172,10 +170,6 @@ std::string build_renamed_stem(const std::string& stem,
         if (!before.empty()) out += "_" + before;
         if (!after.empty()) out += "_" + after;
         return out;
-    }
-    if (auto year_end = filededup::find_last_year_token(stem)) {
-        const std::string trailing = trim_stem_separators(stem.substr(*year_end));
-        return trailing.empty() ? date_part : date_part + "_" + trailing;
     }
     const std::string clean = trim_stem_separators(stem);
     return clean.empty() ? date_part : date_part + "_" + clean;

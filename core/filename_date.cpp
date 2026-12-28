@@ -65,9 +65,6 @@ const std::regex kTier2(std::string("(?:^|[^0-9])") + kYear + "[-_.]" + kMonth +
 const std::regex kTier3(std::string("(?:^|[^0-9])") + kYear + kMonth + kDay + kHour +
                         kMinute + kSecond + "([0-9]{1,3})?" + kBound);
 
-// Standalone 4-digit year token (1970..2099), digit-bounded.
-const std::regex kYearToken(std::string("(?:^|[^0-9])((?:19|20)[0-9]{2})(?:[^0-9]|$)"));
-
 }  // namespace
 
 std::string FilenameDate::to_exif() const {
@@ -119,19 +116,6 @@ std::optional<FilenameDateMatch> find_filename_date_token(const std::string& ste
         }
     }
     return std::nullopt;
-}
-
-std::optional<std::size_t> find_last_year_token(const std::string& stem) {
-    std::smatch m;
-    std::size_t search_from = 0;
-    std::optional<std::size_t> last_end;
-    while (std::regex_search(stem.cbegin() + static_cast<std::ptrdiff_t>(search_from),
-                             stem.cend(), m, kYearToken)) {
-        last_end = search_from + static_cast<std::size_t>(m.position(1)) + m[1].length();
-        search_from += static_cast<std::size_t>(m.position(0)) + m[0].length();
-        if (search_from >= stem.size()) break;
-    }
-    return last_end;
 }
 
 }  // namespace filededup

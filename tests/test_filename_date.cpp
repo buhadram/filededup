@@ -190,21 +190,18 @@ TEST(FilenameDateParseTest, TokenPositionsAndFraction) {
     EXPECT_EQ(already->fraction, "00");
 }
 
-TEST(FilenameDateParseTest, LastYearToken) {
-    auto img = filededup::find_last_year_token("IMG_2024_ISO");
-    ASSERT_TRUE(img.has_value());
-    EXPECT_EQ(*img, 8u);  // end offset, one past "2024"
+TEST(FilenameDateParseTest, PartialTimestampsRejected) {
+    // Year-only / 4-digit camera sequence numbers must never match.
+    EXPECT_FALSE(filededup::parse_filename_date("IMG_2024_ISO").has_value());
+    EXPECT_FALSE(filededup::find_filename_date_token("IMG_2024_ISO").has_value());
+    EXPECT_FALSE(filededup::parse_filename_date("2024").has_value());
+    EXPECT_FALSE(filededup::parse_filename_date("DSC_1985").has_value());
 
-    auto wa = filededup::find_last_year_token("IMG-20261227-WA0001");
-    // "2026" is part of an 8-digit run; no standalone year token.
-    EXPECT_FALSE(wa.has_value());
-
-    auto none = filededup::find_last_year_token("IMG_1234_ISO");
-    EXPECT_FALSE(none.has_value());
-
-    auto multi = filededup::find_last_year_token("IMG_2024_ISO_2025");
-    ASSERT_TRUE(multi.has_value());
-    EXPECT_EQ(*multi, 17u);  // last year token ("2025") wins
+    // Date-only (no HH:MM:SS) must never match either.
+    EXPECT_FALSE(filededup::parse_filename_date("2026-12-27").has_value());
+    EXPECT_FALSE(filededup::parse_filename_date("20261227").has_value());
+    EXPECT_FALSE(filededup::parse_filename_date("IMG-20261227-WA0001").has_value());
+    EXPECT_FALSE(filededup::find_filename_date_token("IMG-20261227-WA0001").has_value());
 }
 
 // ---------------------------------------------------------------------------
@@ -407,10 +404,32 @@ TEST_F(FilenameDateBackfillTest, RenameUsesFilenameDateWhenMetadataMissing) {
     EXPECT_TRUE(store_.check_integrity().ok);
 }
 
-TEST_F(FilenameDateBackfillTest, MetadataDateStripsYearTokenKeepingTrailingSuffix) {
+TEST_F(FilenameDateBackfillTest, PartialTimestampWithoutMetadataIsNotRenamed) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    // "2024" may be a 4-digit camera sequence number; without embedded timestamp
+    // metadata it must NOT be treated as a date, backfilled, or renamed.
+    const fs::path path = dir_ / "IMG_2024_ISO.JPG";
+    const fs::path sugg = dir_ / "sug.json";
+    const auto id_opt = add_jpeg("IMG_2024_ISO.JPG", std::nullopt);
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+    const std::string before_hash = hex_sha256(path);
+
+    EXPECT_EQ(run("--fill-date-from-filename --suggestions " + sugg.string()), 0);
+
+    EXPECT_TRUE(fs::exists(path));
+    EXPECT_EQ(hex_sha256(path), before_hash);
+    EXPECT_EQ(store_.get_file_by_id(id)->path, path.string());
+    auto meta_rec = store_.get_metadata(id);
+    EXPECT_TRUE(!meta_rec.has_value() || meta_rec->date_time_original.empty());
+    EXPECT_TRUE(fs::exists(sugg));
+    EXPECT_TRUE(store_.check_integrity().ok);
+}
+
+TEST_F(FilenameDateBackfillTest, MetadataDatePreservesFourDigitSequenceNumber) {
     if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
     const fs::path old_path = dir_ / "IMG_2024_ISO.JPG";
-    const fs::path new_path = dir_ / "2025-11-30_12-30-00_ISO.JPG";
+    const fs::path new_path = dir_ / "2025-11-30_12-30-00_IMG_2024_ISO.JPG";
     const auto id_opt = add_jpeg("IMG_2024_ISO.JPG", std::string("2025:11:30 12:30:00"));
     ASSERT_TRUE(id_opt.has_value());
     const uint64_t id = *id_opt;
@@ -426,7 +445,7 @@ TEST_F(FilenameDateBackfillTest, MetadataDateStripsYearTokenKeepingTrailingSuffi
 
     // Re-running with --lowercase converts the already-dated filename in place
     // without double-prefixing.
-    const fs::path lower_path = dir_ / "2025-11-30_12-30-00_iso.jpg";
+    const fs::path lower_path = dir_ / "2025-11-30_12-30-00_img_2024_iso.jpg";
     EXPECT_EQ(run("--lowercase"), 0);
     EXPECT_FALSE(fs::exists(new_path));
     EXPECT_TRUE(fs::exists(lower_path));
