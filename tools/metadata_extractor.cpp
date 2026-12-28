@@ -108,6 +108,36 @@ json get_field(const json& o, const std::vector<std::string>& keys) {
     return nullptr;
 }
 
+// True when a capture-date JSON value is usable: a non-empty string that is
+// not a zero sentinel such as "0000:00:00 00:00:00" (written by
+// ffmpeg/ExifTool for "no date"). Mirrors file_renamer's
+// is_missing_capture_date so both tools agree on what counts as a date.
+bool is_usable_date_value(const json& v) {
+    if (!v.is_string()) return false;
+    const std::string s = v.get<std::string>();
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c >= '0' && c <= '9') {
+            if (c != '0') return true;  // any non-zero digit: a real date
+        } else if (c != ':' && c != '-' && c != ' ' && c != 'T' && c != 'Z' && c != '.' &&
+                   c != '+') {
+            return true;  // real content, not a zero sentinel
+        }
+    }
+    return false;  // all-zero digits (with date separators): no usable date
+}
+
+// Returns the first capture-date tag whose value is usable. Unlike
+// get_field, zero-sentinel values (e.g. DateTimeOriginal="0000:00:00
+// 00:00:00") do not shadow later fallback tags such as CreateDate.
+json get_first_usable_date_field(const json& o, const std::vector<std::string>& keys) {
+    if (!o.is_object()) return nullptr;
+    for (const auto& k : keys) {
+        if (o.contains(k) && !o[k].is_null() && is_usable_date_value(o[k])) return o[k];
+    }
+    return nullptr;
+}
+
 std::string json_to_string_opt(const json& v) {
     if (v.is_string()) return v.get<std::string>();
     if (v.is_number_integer()) return std::to_string(v.get<long long>());
@@ -254,7 +284,7 @@ std::vector<ExtractionOutput> extract_chunk(const std::vector<ExtractionInput>& 
             auto h = get_field(out.exif, {"ImageHeight", "ExifImageHeight"});
             if (!w.is_null()) meta["width"] = w;
             if (!h.is_null()) meta["height"] = h;
-            auto dto = get_field(out.exif, {"DateTimeOriginal", "CreateDate", "MediaCreateDate", "CreationDate"});
+            auto dto = get_first_usable_date_field(out.exif, {"DateTimeOriginal", "CreateDate", "MediaCreateDate", "CreationDate"});
             if (!dto.is_null()) meta["date_time_original"] = dto;
             auto make = get_field(out.exif, {"Make"});
             if (!make.is_null()) meta["make"] = make;
