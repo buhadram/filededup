@@ -140,6 +140,15 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Store absolute destination paths in the catalog/journal so downstream
+    // tools (reporter, list_duplicates.py) display full paths instead of a
+    // relative "File_Review/..." prefix.
+    {
+        std::error_code ec;
+        const fs::path abs_review = fs::absolute(fs::path(review), ec);
+        if (!ec) review = abs_review.lexically_normal().string();
+    }
+
     logger.info("organizer", std::string("Starting organize: storage=") +
                                      (storage == StorageMode::Lmdb ? "lmdb" : "json") +
                                      " dry_run=" + (dryrun ? "1" : "0") +
@@ -221,8 +230,9 @@ int main(int argc, char** argv) {
                                   ? (fs::path(review) / "zero_size")
                                   : (fs::path(review) / "duplicates" / review_subdir_for(frec->path));
             const std::string dst = unique_dest(subdir, fs::path(frec->path).filename().string());
+            std::string move_detail;
             const auto outcome = filededup::execute_journaled_move(
-                store, *frec, dst, "organize", reason, dryrun);
+                store, *frec, dst, "organize", reason, dryrun, &move_detail);
             switch (outcome) {
                 case filededup::JournalMoveOutcome::Planned:
                     ++planned;
@@ -235,12 +245,14 @@ int main(int argc, char** argv) {
                 case filededup::JournalMoveOutcome::Failed:
                     ++failed;
                     logger.error("organizer", "move failed (" + reason + "): " + frec->path +
-                                                  " -> " + dst);
+                                                  " -> " + dst +
+                                                  (move_detail.empty() ? "" : ": " + move_detail));
                     break;
                 case filededup::JournalMoveOutcome::NeedsReview:
                     ++needs_review;
                     logger.warn("organizer", "needs review (" + reason + "): " + frec->path +
-                                                 " -> " + dst);
+                                                 " -> " + dst +
+                                                 (move_detail.empty() ? "" : ": " + move_detail));
                     break;
             }
         }

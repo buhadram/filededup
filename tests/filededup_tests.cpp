@@ -1170,6 +1170,55 @@ TEST_F(FileDedupCliTest, OrganizerLogLevelAndLogFileFlags) {
               0);
 }
 
+TEST_F(FileDedupCliTest, OrganizerStoresAbsoluteReviewPaths) {
+    const fs::path db = temp_dir / "organizer_abs.lmdb";
+    const fs::path empty_file = temp_dir / "empty.txt";
+    {
+        std::ofstream ofs(empty_file);
+        ASSERT_TRUE(ofs.good());
+    }
+    uint64_t file_id = 0;
+    {
+        filededup::CatalogConfig cat_cfg;
+        cat_cfg.open_mode = filededup::CatalogOpenMode::CreateIfMissing;
+        filededup::CatalogStore store;
+        ASSERT_TRUE(store.open(db, cat_cfg));
+        filededup::CatalogFileRecord rec;
+        rec.path = empty_file.string();
+        rec.size_bytes = 0;
+        rec.category = filededup::FileCategory::Other;
+        // Durable intents require an expected SHA-256; give the empty file its real digest.
+        const auto digest = filededup::sha256_hex_to_raw(
+            filededup::sha256_bytes(reinterpret_cast<const uint8_t*>(""), 0));
+        ASSERT_TRUE(digest.has_value());
+        rec.has_full_sha256 = true;
+        rec.full_sha256 = *digest;
+        rec.hash_state = filededup::HashState::Full;
+        const auto id = store.upsert_file(rec);
+        ASSERT_TRUE(id.has_value());
+        file_id = *id;
+        store.close();
+    }
+
+    // Run from temp_dir with a RELATIVE --review-root: the catalog must store
+    // the absolute destination path, not "File_Review/...".
+    const std::string cmd = "cd " + shell_quote(temp_dir.string()) + " && " +
+                            shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --db " +
+                            shell_quote(db.string()) + " --review-root File_Review >/dev/null";
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    const fs::path expected = temp_dir / "File_Review" / "zero_size" / "empty.txt";
+    EXPECT_TRUE(fs::exists(expected));
+    EXPECT_FALSE(fs::exists(empty_file));
+
+    filededup::CatalogStore store;
+    ASSERT_TRUE(store.open(db));
+    const auto frec = store.get_file_by_id(file_id);
+    ASSERT_TRUE(frec.has_value());
+    EXPECT_EQ(frec->path, expected.string());
+    EXPECT_TRUE(store.check_integrity().ok);
+}
+
 TEST_F(FileDedupCliTest, M3OperationJournalReconcilesInterruptedMovesAndRefusesConflicts) {
     const fs::path db = temp_dir / "journal.lmdb";
     filededup::CatalogConfig cat_cfg;
