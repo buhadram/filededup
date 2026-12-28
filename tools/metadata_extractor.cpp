@@ -120,7 +120,7 @@ bool is_usable_date_value(const json& v) {
         if (c >= '0' && c <= '9') {
             if (c != '0') return true;  // any non-zero digit: a real date
         } else if (c != ':' && c != '-' && c != ' ' && c != 'T' && c != 'Z' && c != '.' &&
-                   c != '+') {
+                   c != '+' && c != '/' && c != ',' && c != 't' && c != 'z') {
             return true;  // real content, not a zero sentinel
         }
     }
