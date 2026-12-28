@@ -168,8 +168,9 @@ def write_zero_size_listing(paths, out_path):
 
     The format is deliberately bare — no headers, indentation, or comments —
     so the file can be fed directly to ``rm`` via xargs. Paths containing
-    a newline or carriage return cannot be represented in this format and
-    are omitted. Returns ``(written, skipped)``.
+    a newline (LF) cannot be represented in this format and are omitted;
+    a carriage return is just path data for ``xargs -d '\\n'`` and is
+    preserved. Returns ``(written, skipped)``.
     """
     out_path = Path(out_path)
     parent = out_path.parent if str(out_path.parent) else Path(".")
@@ -183,7 +184,7 @@ def write_zero_size_listing(paths, out_path):
         ) as fh:
             tmp = Path(fh.name)
             for path in paths:
-                if "\n" in path or "\r" in path:
+                if "\n" in path:
                     skipped += 1
                     continue
                 fh.write(f"{path}\n")
@@ -274,8 +275,8 @@ def main():
         if not args.quiet:
             print(f"Wrote {written} zero-size file path(s) to {output}")
         if skipped:
-            print(f"Warning: {skipped} zero-size path(s) contained a newline or "
-                  "carriage return and were omitted", file=sys.stderr)
+            print(f"Warning: {skipped} zero-size path(s) contained a newline "
+                  "and were omitted", file=sys.stderr)
         return 0
 
     if args.types:
