@@ -232,6 +232,22 @@ json exiftool_json_single(const std::vector<std::string>& args, bool& ok) {
     return nullptr;
 }
 
+// True when a capture-date string is empty or a zero sentinel such as
+// "0000:00:00 00:00:00" (written by ffmpeg/ExifTool for "no date").
+bool is_missing_capture_date(const std::string& s) {
+    if (s.empty()) return true;
+    bool saw_digit = false;
+    for (char c : s) {
+        if (c >= '0' && c <= '9') {
+            saw_digit = true;
+            if (c != '0') return false;
+        } else if (c != ':' && c != '-' && c != ' ' && c != 'T' && c != 'Z' && c != '.') {
+            return false;  // real content, not a zero sentinel
+        }
+    }
+    return saw_digit;
+}
+
 // Returns true when any embedded capture-date tag is already present on disk.
 bool embedded_capture_date_present(const fs::path& path, std::string* error_out) {
     bool ok = false;
@@ -244,7 +260,8 @@ bool embedded_capture_date_present(const fs::path& path, std::string* error_out)
         return true;  // Cannot prove absence: do not write.
     }
     for (const auto* k : {"DateTimeOriginal", "CreateDate", "MediaCreateDate", "CreationDate"}) {
-        if (rec.contains(k) && rec[k].is_string() && !rec[k].get<std::string>().empty()) {
+        if (rec.contains(k) && rec[k].is_string() &&
+            !is_missing_capture_date(rec[k].get<std::string>())) {
             return true;
         }
     }
@@ -274,12 +291,14 @@ BackfillOutcome write_capture_date_embedded(const fs::path& src,
     BackfillOutcome out;
     static std::atomic<unsigned> counter{0};
     const fs::path parent = src.parent_path().empty() ? fs::path(".") : src.parent_path();
-    const std::string fname = src.filename().string();
+    const std::string stem = src.stem().string();
+    const std::string ext = src.extension().string();
     fs::path tmp;
     bool found = false;
     for (int attempt = 0; attempt < 1000; ++attempt) {
-        tmp = parent / ("." + fname + ".filededup_meta." + std::to_string(::getpid()) + "." +
-                        std::to_string(counter.fetch_add(1)));
+        // Preserve the extension at the end so ExifTool recognizes the format.
+        tmp = parent / ("." + stem + ".filededup_meta." + std::to_string(::getpid()) + "." +
+                        std::to_string(counter.fetch_add(1)) + ext);
         std::error_code ec;
         if (!fs::exists(tmp, ec) && !ec) {
             found = true;
@@ -528,7 +547,8 @@ int main(int argc, char** argv) {
 
                 std::optional<filededup::CatalogMediaMetadata> meta_rec = store.get_metadata(rec.file_id);
                 const bool catalog_date_empty =
-                    !meta_rec.has_value() || meta_rec->date_time_original.empty();
+                    !meta_rec.has_value() ||
+                    is_missing_capture_date(meta_rec->date_time_original);
 
                 if (!catalog_date_empty) {
                     ++backfill_skipped;
@@ -840,11 +860,13 @@ int main(int argc, char** argv) {
                 const bool writable = is_writable_media_path(p, is_video);
                 const std::string stem = p.stem().string();
                 const auto fname_date = filededup::parse_filename_date(stem);
-                const bool meta_date_empty =
-                    !(m.is_object() && m.contains("metadata") && m["metadata"].is_object() &&
-                      m["metadata"].contains("date_time_original") &&
-                      m["metadata"]["date_time_original"].is_string() &&
-                      !m["metadata"]["date_time_original"].get<std::string>().empty());
+                std::string cur_meta_date;
+                if (m.is_object() && m.contains("metadata") && m["metadata"].is_object() &&
+                    m["metadata"].contains("date_time_original") &&
+                    m["metadata"]["date_time_original"].is_string()) {
+                    cur_meta_date = m["metadata"]["date_time_original"].get<std::string>();
+                }
+                const bool meta_date_empty = is_missing_capture_date(cur_meta_date);
                 if (!meta_date_empty) {
                     ++backfill_skipped;
                 } else if (!fname_date.has_value()) {

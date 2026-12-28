@@ -1,6 +1,6 @@
 # Plan: Extend `file_renamer` to Backfill Missing Capture Date (`date_time_original`) from Filename Timestamps
 
-**Status:** Implemented on branch `feature/feature_renamer_ext` (see commit history): `core/filename_date.*` (full-timestamp parser + token span/fraction; partial timestamps such as year-only/4-digit sequence numbers and date-only tokens are rejected), `file_renamer --fill-date-from-filename`/`--no-rename` + timestamp-first stem construction + full-timestamp filename-date rename fallback, `metadata_extractor` capture-tag fallback & ExifTool batch map-insertion fix, `tests/test_filename_date.cpp` (24 tests; ExifTool-gated integration tests skip when `exiftool` is unavailable), README and development-plan §3.6/§9.C updates.
+**Status:** Implemented on branch `feature/feature_renamer_ext` (see commit history): `core/filename_date.*` (full-timestamp parser + token span/fraction; partial timestamps such as year-only/4-digit sequence numbers and date-only tokens are rejected), `file_renamer --fill-date-from-filename`/`--no-rename` + timestamp-first stem construction + full-timestamp filename-date rename fallback, `metadata_extractor` capture-tag fallback & ExifTool batch map-insertion fix, `tests/test_filename_date.cpp` (29 tests; ExifTool-gated integration tests skip when `exiftool` is unavailable), README and development-plan §3.6/§9.C updates.
 **Target branch:** `feature/feature_renamer_ext`
 **Date:** 2026-12-27
 

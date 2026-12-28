@@ -7,6 +7,7 @@
 #include "catalog_store.hpp"
 #include "filename_date.hpp"
 #include "hashing.hpp"
+#include "json.hpp"
 
 #include <gtest/gtest.h>
 
@@ -50,6 +51,10 @@ const unsigned char kTinyJpeg[] = {
 
 bool exiftool_available() {
     return filededup::run_process_binary({"exiftool", "-ver"}).exit_code == 0;
+}
+
+bool ffmpeg_available() {
+    return filededup::run_process_binary({"ffmpeg", "-version"}).exit_code == 0;
 }
 
 std::string hex_sha256(const fs::path& path) {
@@ -274,6 +279,32 @@ protected:
         return std::system((std::string(FILE_RENAMER_EXECUTABLE) + " --db " + db_.string() +
                             " " + extra_args)
                                .c_str());
+    }
+
+    int run_json(const fs::path& inv, const fs::path& meta, const fs::path& ops,
+                 const fs::path& sugg, const std::string& extra_args) {
+        return std::system((std::string(FILE_RENAMER_EXECUTABLE) +
+                            " --storage json --input " + inv.string() + " --metadata " +
+                            meta.string() + " --output " + ops.string() + " --suggestions " +
+                            sugg.string() + " " + extra_args)
+                               .c_str());
+    }
+
+    // Registers an existing file (already written to disk with its final
+    // bytes) under the given category, without any metadata record.
+    std::optional<uint64_t> add_existing_file(const fs::path& path,
+                                              filededup::FileCategory category) {
+        filededup::CatalogFileRecord rec;
+        rec.path = path.string();
+        rec.size_bytes = size_of(path);
+        rec.category = category;
+        rec.metadata_state = filededup::MetadataState::Done;
+        rec.hash_state = filededup::HashState::Full;
+        auto digest = filededup::sha256_hex_to_raw(hex_sha256(path));
+        if (!digest.has_value()) return std::nullopt;
+        rec.has_full_sha256 = true;
+        rec.full_sha256 = *digest;
+        return store_.upsert_file(rec);
     }
 };
 
@@ -532,6 +563,166 @@ TEST_F(FilenameDateBackfillTest, NonMediaFilesAreSkipped) {
     EXPECT_EQ(run("--fill-date-from-filename --no-rename"), 0);
 
     EXPECT_EQ(hex_sha256(path), before_hash);
+}
+
+TEST_F(FilenameDateBackfillTest, ParentDirectoryTimestampIsIgnored) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path sub = dir_ / "20261227_203801000";
+    fs::create_directories(sub);
+    const fs::path path = sub / "IMG_1234.jpg";
+    write_bytes(path, kTinyJpeg, sizeof(kTinyJpeg));
+    const auto id_opt = add_existing_file(path, filededup::FileCategory::Image);
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+    const std::string before_hash = hex_sha256(path);
+
+    EXPECT_EQ(run("--fill-date-from-filename"), 0);
+
+    // The stem has no timestamp; the parent directory's must not be parsed,
+    // written into the file, or used for renaming.
+    EXPECT_TRUE(fs::exists(path));
+    EXPECT_EQ(hex_sha256(path), before_hash);
+    EXPECT_EQ(store_.get_file_by_id(id)->path, path.string());
+    auto meta_rec = store_.get_metadata(id);
+    EXPECT_TRUE(!meta_rec.has_value() || meta_rec->date_time_original.empty());
+}
+
+TEST_F(FilenameDateBackfillTest, OnDiskDatePresentIsNotOverwritten) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path path = dir_ / "IMG_20261227_203801000.jpg";
+    write_bytes(path, kTinyJpeg, sizeof(kTinyJpeg));
+    // Give the file a real embedded date on disk first, then catalog it with
+    // NO metadata record (catalog date empty, on-disk date present).
+    const auto w = filededup::run_process_binary(
+        {"exiftool", "-overwrite_original", "-DateTimeOriginal=2024:01:02 03:04:05",
+         path.string()});
+    ASSERT_EQ(w.exit_code, 0);
+    const auto id_opt = add_existing_file(path, filededup::FileCategory::Image);
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+    const std::string before_hash = hex_sha256(path);
+
+    EXPECT_EQ(run("--fill-date-from-filename --no-rename"), 0);
+
+    EXPECT_EQ(hex_sha256(path), before_hash);
+    auto meta_rec = store_.get_metadata(id);
+    EXPECT_TRUE(!meta_rec.has_value() || meta_rec->date_time_original.empty());
+}
+
+TEST_F(FilenameDateBackfillTest, CorruptMediaFailsGracefullyWithoutTempLeftovers) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path path = dir_ / "IMG_20261227_203801000.jpg";
+    {
+        std::ofstream ofs(path, std::ios::binary);
+        ofs << "this is not a jpeg file at all, just garbage bytes for exiftool to reject........";
+    }
+    const auto id_opt = add_existing_file(path, filededup::FileCategory::Image);
+    ASSERT_TRUE(id_opt.has_value());
+    const std::string before_hash = hex_sha256(path);
+
+    EXPECT_EQ(run("--fill-date-from-filename --no-rename"), 0);
+
+    EXPECT_TRUE(fs::exists(path));
+    EXPECT_EQ(hex_sha256(path), before_hash);
+    for (const auto& de : fs::directory_iterator(dir_)) {
+        EXPECT_EQ(de.path().filename().string().find(".filededup_meta."), std::string::npos)
+            << "leftover temp file: " << de.path();
+    }
+}
+
+TEST_F(FilenameDateBackfillTest, JsonModeBackfillThenRename) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    const fs::path path = dir_ / "IMG_20261227_203801000.jpg";
+    const fs::path new_path = dir_ / "2026-12-27_20-38-01-00_IMG.jpg";
+    write_bytes(path, kTinyJpeg, sizeof(kTinyJpeg));
+    const fs::path inv = dir_ / "inventory.json";
+    const fs::path meta = dir_ / "metadata.json";
+    const fs::path ops = dir_ / "ops.json";
+    const fs::path sugg = dir_ / "sugg.json";
+    {
+        std::ofstream ofs(inv);
+        ofs << "{\"schema_version\":\"1.0\",\"tool\":\"file_scanner\",\"files\":[{"
+               "\"file_id\":\"1\",\"path\":\""
+            << path.string() << "\",\"size_bytes\":" << size_of(path) << "}]}";
+    }
+    {
+        std::ofstream ofs(meta);
+        ofs << "{\"schema_version\":\"1.0\",\"tool\":\"metadata_extractor\",\"files\":[{"
+               "\"file_id\":\"1\",\"path\":\""
+            << path.string() << "\",\"category\":\"image\",\"metadata\":{}}]}";
+    }
+    const std::string before_hash = hex_sha256(path);
+
+    // Dry run: file untouched, ops contain a planned backfill and a planned rename.
+    EXPECT_EQ(run_json(inv, meta, ops, sugg, "--fill-date-from-filename --dry-run"), 0);
+    EXPECT_TRUE(fs::exists(path));
+    EXPECT_EQ(hex_sha256(path), before_hash);
+    {
+        std::ifstream ifs(ops);
+        nlohmann::json man;
+        ASSERT_TRUE(ifs >> man);
+        ASSERT_TRUE(man.contains("operations"));
+        std::size_t planned_backfill = 0, planned_rename = 0;
+        for (const auto& op : man.at("operations")) {
+            if (op.value("status", "") == "planned" && op.value("metadata_backfill", false)) {
+                ++planned_backfill;
+                EXPECT_EQ(op.value("inferred_date", ""), "2026:12:27 20:38:01");
+            } else if (op.value("status", "") == "planned") {
+                ++planned_rename;
+            }
+        }
+        EXPECT_EQ(planned_backfill, 1u);
+        EXPECT_EQ(planned_rename, 1u);
+    }
+
+    // Real run: EXIF written, file renamed, ops record the backfill.
+    EXPECT_EQ(run_json(inv, meta, ops, sugg, "--fill-date-from-filename"), 0);
+    EXPECT_FALSE(fs::exists(path));
+    EXPECT_TRUE(fs::exists(new_path));
+    const auto chk = filededup::run_process_binary(
+        {"exiftool", "-j", "-n", "-DateTimeOriginal", new_path.string()});
+    std::string chk_text(reinterpret_cast<const char*>(chk.stdout_data.data()),
+                         chk.stdout_data.size());
+    EXPECT_NE(chk_text.find("2026:12:27 20:38:01"), std::string::npos);
+    {
+        std::ifstream ifs(ops);
+        nlohmann::json man;
+        ASSERT_TRUE(ifs >> man);
+        EXPECT_EQ(man.value("backfilled", 0u), 1u);
+        bool saw_backfilled = false;
+        for (const auto& op : man.at("operations")) {
+            if (op.value("status", "") == "backfilled") saw_backfilled = true;
+            if (op.value("status", "") == "renamed") {
+                EXPECT_EQ(op.value("new_path", ""), new_path.string());
+            }
+        }
+        EXPECT_TRUE(saw_backfilled);
+    }
+}
+
+TEST_F(FilenameDateBackfillTest, VideoMp4Backfill) {
+    if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
+    if (!ffmpeg_available()) GTEST_SKIP() << "ffmpeg not available";
+    const fs::path path = dir_ / "VID_20261227_203801.mp4";
+    const auto gen = filededup::run_process_binary(
+        {"ffmpeg", "-y", "-v", "quiet", "-f", "lavfi", "-i", "color=blue:s=16x16:d=0.1",
+         "-frames:v", "1", path.string()});
+    if (gen.exit_code != 0 || !fs::exists(path)) GTEST_SKIP() << "ffmpeg could not create mp4";
+    const auto id_opt = add_existing_file(path, filededup::FileCategory::Video);
+    ASSERT_TRUE(id_opt.has_value());
+    const uint64_t id = *id_opt;
+
+    EXPECT_EQ(run("--fill-date-from-filename --no-rename"), 0);
+
+    auto meta_rec = store_.get_metadata(id);
+    ASSERT_TRUE(meta_rec.has_value());
+    EXPECT_EQ(meta_rec->date_time_original, "2026:12:27 20:38:01");
+    const auto chk = filededup::run_process_binary(
+        {"exiftool", "-j", "-n", "-CreateDate", path.string()});
+    std::string chk_text(reinterpret_cast<const char*>(chk.stdout_data.data()),
+                         chk.stdout_data.size());
+    EXPECT_NE(chk_text.find("2026:12:27 20:38:01"), std::string::npos);
+    EXPECT_TRUE(store_.check_integrity().ok);
 }
 
 TEST_F(FilenameDateBackfillTest, NoRenameWithoutFillFlagIsAUsageError) {
