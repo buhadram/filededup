@@ -12,7 +12,8 @@ changes; run it by hand with:
 
     python3 misc/markdown_to_text.py
 
-Conversion rules: headings underlined with '=' (level 1) or '-' (level 2);
+Conversion rules: headings underlined with a '#' line (level 1), an '='
+line (level 2), or a '-' line (level 3 and below);
 internal anchor links keep only their text, external links render as
 "text <url>"; tables render as bordered ASCII boxes with wrapped,
 padded columns fitted to 80 columns; blockquotes indent by four spaces; Markdown emphasis/backticks are stripped while
@@ -163,8 +164,10 @@ def convert(lines):
                     out.append("")
             out.append(title)
             if level == 1:
-                out.append("=" * len(title))
+                out.append("#" * len(title))
             elif level == 2:
+                out.append("=" * len(title))
+            else:
                 out.append("-" * len(title))
             out.append("")
             i += 1
