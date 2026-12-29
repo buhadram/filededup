@@ -33,9 +33,11 @@ if(PANDOC_EXECUTABLE)
         COMMAND ${PANDOC_EXECUTABLE}
             --from=markdown
             --to=plain
-            --wrap=80
+            --wrap=auto
+            --columns=80
             --output=${CMAKE_SOURCE_DIR}/README.txt
             ${CMAKE_SOURCE_DIR}/README.md
+        COMMAND sed -i "s/[[:space:]]*$//" ${CMAKE_SOURCE_DIR}/README.txt
         DEPENDS ${CMAKE_SOURCE_DIR}/README.md
         COMMENT "Generating README.txt from README.md (pandoc)"
         VERBATIM
