@@ -16,7 +16,8 @@ Conversion rules: headings underlined with a '#' line (level 1), an '='
 line (level 2), or a '-' line (level 3 and below);
 internal anchor links keep only their text, external links render as
 "text <url>"; tables render as bordered ASCII boxes with wrapped,
-padded columns fitted to 80 columns; blockquotes indent by four spaces; Markdown emphasis/backticks are stripped while
+padded columns fitted to 80 columns; blockquotes indent by four spaces;
+code blocks are copied verbatim indented by four spaces; Markdown emphasis/backticks are stripped while
 <placeholder> arguments are preserved; code blocks are copied verbatim;
 non-ASCII punctuation is mapped to ASCII equivalents.
 """
@@ -144,7 +145,8 @@ def convert(lines):
             i += 1
             continue
         if in_fence:
-            out.append(line.rstrip())
+            # Indent code by four spaces (blank lines stay empty).
+            out.append("    " + line.rstrip() if line.strip() else "")
             i += 1
             continue
 
