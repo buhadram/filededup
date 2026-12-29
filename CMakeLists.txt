@@ -50,6 +50,9 @@ target_link_libraries(filededup_foundation PUBLIC
 )
 
 add_executable(filededup tools/scanner.cpp)
+target_compile_definitions(filededup PRIVATE
+    FILEDEDUP_DEFAULT_SYSCONFDIR="${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup"
+)
 target_link_libraries(filededup PRIVATE filededup_foundation filededup_hashing)
 
 if(LMDB_FOUND)

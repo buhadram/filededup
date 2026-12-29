@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <regex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -28,12 +29,13 @@ enum class StatSyncMode : uint8_t {
 
 struct ScannerConfig {
     std::vector<std::string> roots;
-    std::vector<std::string> exclude_patterns;
+    std::vector<std::string> exclude_patterns = {
+        ".git", "build", "node_modules", "*.tmp", "cache", "@eaDir"
+    };
     std::vector<std::string> include_patterns;
     bool follow_symlinks = false;
-    bool ignore_eadir = true;
-    bool compute_hash = false;
-    std::size_t threads = 1;
+    bool compute_hash = true;
+    std::size_t threads = 0;  // 0 = auto (see resolve_worker_threads).
     NetworkFsMode network_fs = NetworkFsMode::Auto;
     StatSyncMode stat_sync = StatSyncMode::AsStat;
     std::size_t io_retries = 3;     // Bounded retries for transient ESTALE/network errors.
@@ -46,14 +48,18 @@ struct ScannerConfig {
 };
 
 // Loads scanner settings from a JSON configuration file into `config`.
-// Only fields present in the JSON object are updated.
+// Only fields present in the JSON object are updated. Patterns in
+// exclude_patterns/include_patterns are validated and compiled during loading.
+// If the obsolete "ignore_eadir" key is present, *saw_legacy_ignore_eadir is set
+// to true when provided; the key itself is ignored.
 bool load_scanner_config(const std::filesystem::path& path,
                          ScannerConfig& config,
-                         std::string* error_out = nullptr);
+                         std::string* error_out = nullptr,
+                         bool* saw_legacy_ignore_eadir = nullptr);
 
-// Returns true if `path` has a component named exactly "@eaDir" (Synology DSM
-// system-metadata directory) at any depth, including the trailing component.
-bool is_eadir_path(const std::filesystem::path& path);
+// Resolves the scanner's local hashing worker count. `requested > 0` is returned
+// as-is; `requested == 0` means auto: max(1, CPU threads - 1).
+std::size_t resolve_worker_threads(std::size_t requested);
 
 // Returns true when `path` resides on a network-mounted filesystem (CIFS/SMB or
 // NFS) as reported by statfs(2). Returns false when the filesystem cannot be
@@ -66,6 +72,31 @@ std::optional<StatSyncMode> parse_stat_sync_mode(std::string_view value);
 
 // Glob matching supporting `*` (zero or more characters) and `?` (single character).
 bool matches_glob(std::string_view pattern, std::string_view text);
+
+// Holds compiled scanner patterns (case-sensitive globs by default, plus
+// `glob:`, `re:`/`regex:`, and `ire:`/`iregex:` prefixed patterns).
+class PatternMatcher {
+public:
+    // Compiles every pattern once; returns false and sets error_out on the first
+    // empty or invalid pattern. Error messages name the field, index and pattern.
+    bool compile(const std::vector<std::string>& patterns,
+                 std::string_view field_name = "patterns",
+                 std::string* error_out = nullptr);
+
+    // Returns true if any pattern matches either `filename` or `relative_path`.
+    bool matches(std::string_view filename, std::string_view relative_path = {}) const;
+
+    bool empty() const { return patterns_.empty(); }
+    std::size_t size() const { return patterns_.size(); }
+
+private:
+    struct CompiledPattern {
+        bool is_regex = false;
+        std::string glob;
+        std::regex regex;
+    };
+    std::vector<CompiledPattern> patterns_;
+};
 
 // Returns true if any pattern matches either `filename` or `relative_path`.
 bool matches_any_pattern(const std::vector<std::string>& patterns,
