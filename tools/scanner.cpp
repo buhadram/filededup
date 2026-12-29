@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -341,8 +342,8 @@ void print_usage() {
         << "  --db <path>              Existing LMDB catalog path (default: filededup.lmdb)\n"
         << "  --batch-size <N>         LMDB write batch size (default: 1000)\n"
         << "  --config <path>          Scanner settings JSON (default lookup:\n"
-        << "                           ./config/settings.json, then " << installed_settings
-        << ", then built-in defaults)\n"
+        << "                           ${HOME}/.config/filededup/settings.json, then "
+        << installed_settings << ", then built-in defaults)\n"
         << "  --output <path>          Output inventory manifest for JSON mode (default: file_inventory.json)\n"
         << "  --progress-file <path>   Atomically write live scan progress JSON for monitoring\n"
         << "  --follow-symlinks        Follow symbolic links during traversal\n"
@@ -489,7 +490,10 @@ int main(int argc, char** argv) {
         loaded_config = config_path;
     } else {
         std::vector<fs::path> config_candidates;
-        config_candidates.emplace_back("config/settings.json");
+        if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+            config_candidates.emplace_back(
+                fs::path(home) / ".config" / "filededup" / "settings.json");
+        }
 #ifdef FILEDEDUP_DEFAULT_SYSCONFDIR
         config_candidates.emplace_back(fs::path(FILEDEDUP_DEFAULT_SYSCONFDIR) / "settings.json");
 #endif

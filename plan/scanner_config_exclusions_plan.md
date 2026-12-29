@@ -10,7 +10,7 @@ Simplify the `filededup` scanner CLI, centralize all include/exclude rules (incl
 
 1. Remove `--include-eadir`, `--ignore-eadir`, `--exclude`, and `--include` CLI flags from `filededup`.
 2. Move `@eaDir` exclusion into `exclude_patterns` in `config/settings.json` (which is installed to `${CMAKE_INSTALL_SYSCONFDIR}/filededup/settings.json`, default `/usr/local/etc/filededup/settings.json`).
-3. Automatically load the default `settings.json` when `--config` is not passed on the command line.
+3. Automatically load the default `settings.json` when `--config` is not passed on the command line: `${HOME}/.config/filededup/settings.json`, then `<installation root>/etc/filededup/settings.json` (default `/usr/local/etc/filededup/settings.json`), then built-in defaults if neither exists.
 4. Enhance `exclude_patterns` and `include_patterns` to support **regular expressions** (case-sensitive and case-insensitive, pre-compiled once and validated at startup) in addition to existing `*`/`?` globs.
 5. Enable SHA-256 hashing by default (`compute_hash`), remove the now-redundant `--hash` flag, and add a `--no-hash` opt-out.
 6. Change the `--threads` default from `1` to **auto**: `max(1, CPU threads - 1)`, applied to local-file hashing workers.
@@ -75,20 +75,20 @@ Update `config/settings.json` (installed to `/usr/local/etc/filededup/settings.j
   ```
 - `"compute_hash": true` — SHA-256 hashing is on by default; set `false` here (or pass the new `--no-hash` flag) to skip it for a run.
 - `"threads": 0` — auto: resolved to `max(1, CPU threads - 1)` (see [Hash On By Default & Auto Worker Threads](#5-hash-on-by-default--auto-worker-threads)). Any integer `>= 1` uses that many local hashing workers.
-- Users who want to add or remove patterns (including opting in to `@eaDir` or adding `include_patterns`) edit `/usr/local/etc/filededup/settings.json` or pass `--config /path/to/custom_settings.json`.
+- Users who want to add or remove patterns (including opting in to `@eaDir` or adding `include_patterns`) edit `${HOME}/.config/filededup/settings.json` (per-user, loaded first), the installed `/usr/local/etc/filededup/settings.json` (system-wide), or pass `--config /path/to/custom_settings.json`.
 
 ### 2. Automatic Default Config Lookup in `filededup`
 
-Mirror `duplicate_evaluator`'s resolution order in `tools/scanner.cpp`:
+Use the same compile-time install location as `duplicate_evaluator`, but a user-first lookup order in `tools/scanner.cpp`:
 
 1. **Compile-time sysconfdir (`CMakeLists.txt`):**
-   Add `FILEDEDUP_DEFAULT_SYSCONFDIR="${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup"` as a **PRIVATE** compile definition on the `filededup` executable only (`add_executable(filededup tools/scanner.cpp)`), the same way `duplicate_evaluator` gets it. Do not put it on `filededup_foundation` — tests and other tools must not inherit the scanner's install path.
+   Add `FILEDEDUP_DEFAULT_SYSCONFDIR="${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup"` as a **PRIVATE** compile definition on the `filededup` executable only (`add_executable(filededup tools/scanner.cpp)`), the same way `duplicate_evaluator` gets it. Do not put it on `filededup_foundation` — tests and other tools must not inherit the scanner's install path. This resolves the installed candidate to `<installation root>/etc/filededup/settings.json` (default `/usr/local/etc/filededup/settings.json`).
 2. **Resolution order in `tools/scanner.cpp`:**
-   The first candidate is **CWD-relative** `config/settings.json`, not "the repository root". `ctest` runs with the build directory as CWD, so CLI tests do not automatically see the repo's `config/settings.json`.
+   The process CWD is not searched (there is no `./config/settings.json` fallback).
    - If `--config <path>` is explicitly provided: load `<path>` and exit `2` if missing or invalid (unchanged).
    - If `--config` is **not** provided:
-     1. If `config/settings.json` exists relative to the process CWD, load it.
-     2. Otherwise, if `${FILEDEDUP_DEFAULT_SYSCONFDIR}/settings.json` exists (e.g. `/usr/local/etc/filededup/settings.json`), load it.
+     1. If `${HOME}/.config/filededup/settings.json` exists, load it. If `HOME` is unset or empty, skip this candidate.
+     2. Otherwise, if `${FILEDEDUP_DEFAULT_SYSCONFDIR}/settings.json` exists (i.e. `<installation root>/etc/filededup/settings.json`, default `/usr/local/etc/filededup/settings.json`), load it.
      3. A candidate that exists (including a dangling symlink, detected via `symlink_status`) but is malformed JSON, has invalid field types, or fails pattern compilation exits `2` with the file path and error. Do not fall through to the next candidate. A stat error other than ENOENT likewise exits `2`.
      4. If neither file exists, use built-in `ScannerConfig` defaults.
 3. **Built-in `ScannerConfig` fallback defaults (`core/config.hpp`):**
@@ -166,10 +166,10 @@ Prefixes are matched **case-sensitively** and only at the start of the string. `
 | File | Planned Changes |
 | --- | --- |
 | `config/settings.json` | Remove `"ignore_eadir"`; set `"exclude_patterns"` to `".git"`, `"build"`, `"node_modules"`, `"*.tmp"`, `"cache"`, `"@eaDir"`; set `"compute_hash": true` and `"threads": 0` (auto). |
-| `CMakeLists.txt` | Define `FILEDEDUP_DEFAULT_SYSCONFDIR="${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup"` on `filededup` (matching `duplicate_evaluator`). |
+| `CMakeLists.txt` | Define `FILEDEDUP_DEFAULT_SYSCONFDIR="${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup"` on `filededup` (matching `duplicate_evaluator`; installed settings path `<installation root>/etc/filededup/settings.json`, default `/usr/local/etc/filededup/settings.json`). |
 | `core/config.hpp` | Remove `ignore_eadir` field and `is_eadir_path()`; initialize `exclude_patterns` with built-in defaults including `"@eaDir"`; declare `PatternMatcher` (glob + `re:`/`regex:`/`ire:`/`iregex:`/`glob:` support); default `compute_hash = true` and `threads = 0`; declare `resolve_worker_threads()`. |
 | `core/config.cpp` | Remove `ignore_eadir` parsing and `is_eadir_path()`; implement `PatternMatcher::compile()` and `PatternMatcher::matches()` using `<regex>`, and validate patterns in `load_scanner_config()`; accept `"threads": 0`; implement `resolve_worker_threads()` with `std::thread::hardware_concurrency()`. |
-| `tools/scanner.cpp` | Auto-load `./config/settings.json` → `${FILEDEDUP_DEFAULT_SYSCONFDIR}/settings.json` → built-in defaults when `--config` is omitted; remove `--exclude`, `--include`, `--include-eadir`, `--ignore-eadir`; compile `PatternMatcher` instances once for exclude/include; generalize root-level exclusion check using the exclude matcher; remove `--hash`, add `--no-hash`; resolve auto threads once via `resolve_worker_threads()`; update startup log & `--help`. |
+| `tools/scanner.cpp` | Auto-load `${HOME}/.config/filededup/settings.json` → `<installation root>/etc/filededup/settings.json` (`${FILEDEDUP_DEFAULT_SYSCONFDIR}/settings.json`) → built-in defaults when `--config` is omitted; remove `--exclude`, `--include`, `--include-eadir`, `--ignore-eadir`; compile `PatternMatcher` instances once for exclude/include; generalize root-level exclusion check using the exclude matcher; remove `--hash`, add `--no-hash`; resolve auto threads once via `resolve_worker_threads()`; update startup log & `--help`. |
 | `tests/filededup_tests.cpp` | See [Testing](#testing). Required, not optional. |
 | `README.md` | See [README documentation](#readme-documentation). Required in the same change as the code. |
 | `plan/Intelligent_File_Deduplication_Development_Plan.md` | Note the superseding change moving `@eaDir` and include/exclude patterns (with glob + regex support) exclusively to `settings.json`; update Phase 7B (threads now auto = CPU threads - 1, not 1) and the `sha256` inventory row (hashes computed by default; `--hash` removed in favor of `--no-hash`). |
@@ -178,7 +178,7 @@ Prefixes are matched **case-sensitively** and only at the start of the string. `
 
 ## Testing
 
-Tests live in `tests/filededup_tests.cpp` and run with `ctest --test-dir build --output-on-failure`. `ctest` uses the build directory as CWD, so a CLI test does **not** see the repo's `config/settings.json` unless it `chdir`s or passes `--config`. Do not assert "no `--config`" behavior against the host's `/usr/local/etc/filededup/settings.json`.
+Tests live in `tests/filededup_tests.cpp` and run with `ctest --test-dir build --output-on-failure`. Scanner auto-load reads `${HOME}/.config/filededup/settings.json` and then `<installation root>/etc/filededup/settings.json` (default `/usr/local/etc/filededup/settings.json`); it does not search the process CWD. CLI tests that exercise auto-load must isolate `HOME` (point it at a temp directory) and must not depend on host user or installed settings.
 
 ### Unit tests (no scan, no host config)
 
@@ -200,7 +200,7 @@ Tests live in `tests/filededup_tests.cpp` and run with `ctest --test-dir build -
 
 Existing tests to rewrite:
 
-- `ScannerIgnoresEadirByDefaultAndHonorsIncludeEadirFlag` — drop `--include-eadir`. Default exclusion of `@eaDir` is asserted with an explicit `--config` whose `exclude_patterns` includes `@eaDir` (or by unit-testing built-in defaults, not by hoping the host sysconfdir matches). A second run with `--config` that omits `@eaDir` must inventory the file inside `@eaDir`.
+- `ScannerIgnoresEadirByDefaultAndHonorsIncludeEadirFlag` — drop `--include-eadir`. Default exclusion of `@eaDir` is asserted with an explicit `--config` whose `exclude_patterns` includes `@eaDir` (or by unit-testing built-in defaults, not by relying on host user/installed settings). A second run with `--config` that omits `@eaDir` must inventory the file inside `@eaDir`.
 - `ScannerRejectsCombiningIncludeAndIgnoreEadir` — replace with rejection of each removed flag (`--exclude`, `--include`, `--include-eadir`, `--ignore-eadir`, and `--hash`), exit code `2`.
 - `ScannerEmitsValidatedInventoryWithMetadataExcludeIncludeHashAndLogs` already passes `--config`; keep it, drop its `--hash` (hashing is default-on, so hashes are still present in the inventory), and add a regex variant rather than relying on removed CLI flags.
 - Existing scans that pass `--hash --threads N` drop the `--hash` (results unchanged). The "second scan without `--hash`" (modified-file resets to Pending and clears the hash) becomes a `--no-hash` scan and keeps its assertions.
@@ -210,12 +210,12 @@ New CLI tests, each with its own `--config` under `temp_dir`:
 - Exclude regex prunes a directory (`re:(^|/)skip_me(/|$)` or `re:^skip_me$` on the directory name) so a file nested under it is absent, while a sibling file is present.
 - Include regex does **not** prune directories: `include_patterns: ["ire:\\.txt$"]` still finds `keep/abc.txt` and skips `keep/photo.jpg`.
 - Invalid `re:[unterminated` and empty `re:` in `--config` exit `2` before creating an inventory, and stderr names the pattern.
-- Auto-load: `chdir` to a temp directory that contains `config/settings.json` with a distinctive exclude (a fixture filename that built-in defaults would keep), run `filededup` **without** `--config`, and assert that file is absent. A malformed `config/settings.json` in that CWD exits `2` and must not fall through to built-in defaults.
-- Positional roots still override `roots` from the loaded settings file.
+- Auto-load: set `HOME` to a temp directory containing `.config/filededup/settings.json` with a distinctive exclude (a fixture filename that built-in defaults would keep), run `filededup` **without** `--config`, and assert that file is absent. A malformed `.config/filededup/settings.json` in that isolated `HOME` exits `2` and must not fall through to the installed file or built-in defaults.
+- Positional roots still override `roots` from the loaded settings file (using the isolated `HOME` user config).
 - Hash on by default: a scan with no `--hash`/`--no-hash` still stores hashes; `--no-hash` stores none. `--threads 0` exits `2` (must be `>= 1`).
 - Auto threads: with no `--threads`/config value, the startup log reports `threads=<max(1, std::thread::hardware_concurrency() - 1)>` (expected computed in the test). Explicit `--threads 4` still reports `local_threads=4` in the "Computing SHA-256 hashes" log line.
 
-Do not add a CLI test whose result depends on whether `/usr/local/etc/filededup/settings.json` is installed.
+Do not add a CLI test whose result depends on whether host `${HOME}/.config/filededup/settings.json` or `/usr/local/etc/filededup/settings.json` is present; isolate `HOME` and/or pass explicit `--config`.
 
 ## README documentation
 
@@ -225,7 +225,7 @@ Update `README.md` in the same change. The scanner section is the source of trut
 
 After the paragraph that describes `duplicate_evaluator` falling back to `/usr/local/etc/filededup/scoring_rules.json`, add the same rule for the scanner:
 
-- With no `--config`, `filededup` loads CWD-relative `config/settings.json`, then `/usr/local/etc/filededup/settings.json`, then built-in defaults.
+- With no `--config`, `filededup` loads `${HOME}/.config/filededup/settings.json`, then `<installation root>/etc/filededup/settings.json` (default `/usr/local/etc/filededup/settings.json`), then built-in defaults if neither file exists.
 - A file that exists but is invalid is an error (exit `2`). It is not skipped in favor of the next candidate.
 - Say that include/exclude rules, including `@eaDir`, are edited in that JSON file; pattern and `@eaDir` rules are not CLI flags (worded without naming the removed flags, so the Verification grep stays clean).
 
@@ -234,7 +234,7 @@ After the paragraph that describes `duplicate_evaluator` falling back to `/usr/l
 - Delete the four bullets for `--exclude`, `--include`, `--include-eadir`, and `--ignore-eadir`.
 - Replace the `--hash` bullet: SHA-256 hashing is on by default; `--no-hash` disables it for a run (persistently: `"compute_hash": false` in `settings.json`).
 - Replace the `--threads` bullet: default is auto, `max(1, CPU threads - 1)` (one core left for the OS); `"threads": 0` in `settings.json` means auto; `--threads <N>` still requires `>= 1`; network files always use one worker.
-- Change the `--config` bullet so it is optional, and state the lookup order and the built-in default exclude list (`.git`, `build`, `node_modules`, `*.tmp`, `cache`, `@eaDir`).
+- Change the `--config` bullet so it is optional, and state the lookup order (`${HOME}/.config/filededup/settings.json`, then `<installation root>/etc/filededup/settings.json` (default `/usr/local/etc/filededup/settings.json`), then built-in defaults) and the built-in default exclude list (`.git`, `build`, `node_modules`, `*.tmp`, `cache`, `@eaDir`).
 - Add a short subsection **Include and exclude patterns** under the scanner section, with a copy-paste `settings.json` fragment and these rules:
   - Patterns are JSON strings. Globs are the default (`*`, `?`), case-sensitive, and must match the whole filename or the whole `/`-separated relative path.
   - `@eaDir` in `exclude_patterns` is what skips Synology metadata directories. Removing it from the array scans them. `"ignore_eadir"` is no longer read.
@@ -243,33 +243,35 @@ After the paragraph that describes `duplicate_evaluator` falling back to `/usr/l
   - JSON escaping: a regex backslash is `\\` in the file (`"ire:\\.(jpe?g|heic)$"`).
   - Exclude matches on a directory prune that subtree. Include patterns apply only to files; an empty `include_patterns` means all non-excluded files.
   - One-off rules: copy `settings.json` and pass `--config /path/to/copy.json`. Flags cannot add a pattern for a single run.
-- Mention that `sudo cmake --install` overwrites `/usr/local/etc/filededup/settings.json`, so local edits there should be merged or kept in a separate file passed with `--config`.
+- Mention that `sudo cmake --install` overwrites `/usr/local/etc/filededup/settings.json`, so system-wide edits there should be merged back after installing; per-user overrides belong in `${HOME}/.config/filededup/settings.json` (loaded first) or a separate file passed with `--config`.
 
-`--help` (`print_usage()`) must list the same lookup order in one or two lines, list `--no-hash` (not `--hash`) with hashing stated as default-on, show `--threads` default as `auto = CPU threads - 1`, and must not mention the removed flags (`--exclude`, `--include`, `--include-eadir`, `--ignore-eadir`, `--hash`).
+`--help` (`print_usage()`) must list the lookup order (`${HOME}/.config/filededup/settings.json`, then `<installation root>/etc/filededup/settings.json`, then built-in defaults) in one or two lines, list `--no-hash` (not `--hash`) with hashing stated as default-on, show `--threads` default as `auto = CPU threads - 1`, and must not mention the removed flags (`--exclude`, `--include`, `--include-eadir`, `--ignore-eadir`, `--hash`).
 
 ---
 
 ## Edge Cases & Risks
 
-1. **Test isolation against host `/usr/local/etc/filededup/settings.json`:**  
-   If a developer has already run `sudo cmake --install build`, running `filededup` in a temporary directory without `--config` will load `/usr/local/etc/filededup/settings.json`. Tests that assert specific scan results without `--config` should either pass an explicit `--config` or be aware of the default `exclude_patterns` (e.g., none of their fixture paths match `.git`, `build`, `node_modules`, `*.tmp`, `cache`, `@eaDir`).
+1. **Test isolation against host user/installed settings:**  
+   If a developer has `${HOME}/.config/filededup/settings.json` or has run `sudo cmake --install build` (installing `/usr/local/etc/filededup/settings.json`), running `filededup` without `--config` will load one of those files (user file first). Tests that assert specific scan results without `--config` should isolate `HOME`, pass an explicit `--config`, or be aware of the effective `exclude_patterns` (e.g., none of their fixture paths match `.git`, `build`, `node_modules`, `*.tmp`, `cache`, `@eaDir`).
 2. **Catastrophic backtracking in user-supplied `std::regex`:**  
    libstdc++'s `std::regex` uses backtracking; complex nested quantifiers can be slow or stack-heavy on very long paths. Pre-compiling with `std::regex::optimize` handles normal patterns cleanly, and keeping globs as the default avoids regex overhead for simple exclusions.
 3. **Existing scripts / docs:**  
    Checked `misc/dedup_synonas_photos.sh` and `deployment/container_smoke.sh`: neither passes `--exclude`, `--include`, `--include-eadir`, or `--ignore-eadir`. `deployment/container_smoke.sh` copies `config/settings.json` and passes `--config /config/settings.json`, so it will pick up the updated format automatically.
-4. **Existing user `/usr/local/etc/filededup/settings.json`:**  
-   Re-running `sudo cmake --install build` will overwrite `/usr/local/etc/filededup/settings.json` with the updated default. Users with custom patterns should either merge their changes or pass a separate file via `--config`.
+4. **Existing installed `/usr/local/etc/filededup/settings.json` and user overrides:**  
+   Re-running `sudo cmake --install build` overwrites the installed configuration with the updated default. Per-user custom patterns should live in `${HOME}/.config/filededup/settings.json` (loaded first and unaffected by install) or in a separate file passed via `--config`; system-wide customizations should be merged back after installing.
 5. **Default-on hashing cost:**  
    A plain scan now hashes every file, so first NAS/datacenter scans are heavier than the old default. Metadata-only runs must pass `--no-hash` or set `"compute_hash": false`. Checked `misc/dedup_synonas_photos.sh` (never passes `--hash`) and `deployment/container_smoke.sh` (scanner invoked with explicit `--threads 1`, so immune to the auto-threads change, but it gains hash work by default — its assertions and runtime must still hold).
 6. **Thread detection robustness:**  
    `std::thread::hardware_concurrency()` may return `0` on constrained runtimes/containers; `resolve_worker_threads()` clamps to `1`. Single-core hosts also resolve to `1`, so "CPU threads - 1" never drops below one worker.
+7. **`HOME` unset or empty:**  
+   Skip the `${HOME}/.config/filededup/settings.json` candidate and continue to `<installation root>/etc/filededup/settings.json`, then built-in defaults.
 
 ---
 
 ## Verification Plan
 
 1. `cmake --build build -j` — clean build with no warnings.
-2. `ctest --test-dir build --output-on-failure` — the [Testing](#testing) cases pass. Do not treat a host `/usr/local/etc/filededup/settings.json` as the fixture.
-3. README check: `README.md` scanner section and `filededup --help` no longer mention `--exclude`, `--include`, `--include-eadir`, `--ignore-eadir`, or `--hash`; both describe CWD-relative `config/settings.json`, then the installed settings file, then built-in defaults; both state hashing is default-on with a `--no-hash` opt-out and that `--threads` defaults to auto (CPU threads - 1); the README pattern subsection shows a glob, `re:`/`regex:`, `ire:`/`iregex:`, `glob:`, and a JSON-escaped backslash.
+2. `ctest --test-dir build --output-on-failure` — the [Testing](#testing) cases pass. Isolate `HOME` in auto-load tests; do not treat host `${HOME}/.config/filededup/settings.json` or `/usr/local/etc/filededup/settings.json` as fixtures.
+3. README check: `README.md` scanner section and `filededup --help` no longer mention `--exclude`, `--include`, `--include-eadir`, `--ignore-eadir`, or `--hash`; both describe `${HOME}/.config/filededup/settings.json`, then `<installation root>/etc/filededup/settings.json` (default `/usr/local/etc/filededup/settings.json`), then built-in defaults; both state hashing is default-on with a `--no-hash` opt-out and that `--threads` defaults to auto (CPU threads - 1); the README pattern subsection shows a glob, `re:`/`regex:`, `ire:`/`iregex:`, `glob:`, and a JSON-escaped backslash.
 4. Staged install check (`cmake --install build --prefix /tmp/opencode/stage`) confirms `etc/filededup/settings.json` contains `"cache"` and `"@eaDir"` in `exclude_patterns`, has no `"ignore_eadir"`, has `"compute_hash": true`, and has `"threads": 0`.
-5. Manual run: `filededup <dir> --db /tmp/test.lmdb` on a multi-core host logs `hash=true` and `threads=<CPU threads - 1>` without any `--hash`/`--threads` flags; `--no-hash` logs `hash=false`; `--threads 4` logs `threads=4`.
+5. Manual run in a clean environment (no overriding `${HOME}/.config/filededup/settings.json`; updated installed defaults or built-in fallback): `filededup <dir> --db /tmp/test.lmdb` on a multi-core host logs `hash=true` and `threads=<CPU threads - 1>` without any `--hash`/`--threads` flags; `--no-hash` logs `hash=false`; `--threads 4` logs `threads=4`.

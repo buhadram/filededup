@@ -109,7 +109,7 @@ display_metadata.py --help
 
 When run outside the repository without `--config`, `duplicate_evaluator` automatically falls back to `/usr/local/etc/filededup/scoring_rules.json` if `./config/scoring_rules.json` does not exist (and then to built-in defaults if neither is present).
 
-With no `--config`, `filededup` (the scanner) loads `config/settings.json` relative to the current working directory, then `/usr/local/etc/filededup/settings.json`, and finally built-in defaults. A candidate file that exists but is malformed or contains invalid patterns is an error (exit `2`); the scanner does not skip it in favor of the next candidate. Include/exclude rules, including `@eaDir`, are edited in that `settings.json` file; pattern and `@eaDir` rules are not CLI flags. The default settings enable SHA-256 hashing (`"compute_hash": true`, skip with `--no-hash`) and auto worker threads (`"threads": 0`, resolved to `max(1, CPU threads - 1)`; `--threads <N>` requires `N >= 1`).
+With no `--config`, `filededup` (the scanner) loads `${HOME}/.config/filededup/settings.json`, then `<installation root>/etc/filededup/settings.json` (default `/usr/local/etc/filededup/settings.json`), and finally built-in defaults if neither file exists. A candidate file that exists but is malformed or contains invalid patterns is an error (exit `2`); the scanner does not skip it in favor of the next candidate. Include/exclude rules, including `@eaDir`, are edited in that `settings.json` file; pattern and `@eaDir` rules are not CLI flags. The default settings enable SHA-256 hashing (`"compute_hash": true`, skip with `--no-hash`) and auto worker threads (`"threads": 0`, resolved to `max(1, CPU threads - 1)`; `--threads <N>` requires `N >= 1`).
 
 ### Docker on Synology DS923+
 
@@ -339,7 +339,7 @@ Then `./build/filescanner /mnt/synonas/photo --db filededup.lmdb` works the same
 - `--storage <lmdb|json>` — storage backend (default: `lmdb`; opens existing catalog only)
 - `--db <path>` — existing LMDB catalog path (default: `filededup.lmdb`)
 - `--batch-size <N>` — LMDB write batch size (default: `1000`)
-- `--config <path>` — optional scanner settings JSON. With no `--config`, lookup order is `./config/settings.json`, then `/usr/local/etc/filededup/settings.json`, then built-in defaults (built-in default `exclude_patterns`: `.git`, `build`, `node_modules`, `*.tmp`, `cache`, `@eaDir`)
+- `--config <path>` — optional scanner settings JSON. With no `--config`, lookup order is `${HOME}/.config/filededup/settings.json`, then `/usr/local/etc/filededup/settings.json` (`<installation root>/etc/filededup/settings.json`), then built-in defaults if neither file exists (built-in default `exclude_patterns`: `.git`, `build`, `node_modules`, `*.tmp`, `cache`, `@eaDir`)
 - `--output <path>` — output inventory path for `--storage json` (default: `file_inventory.json`)
 - `--progress-file <path>` — atomically write live scan progress JSON for monitoring (also configurable as `"progress_file"` in `--config`)
 - `--follow-symlinks` — follow symbolic links (default: skip)
@@ -381,7 +381,7 @@ Include/exclude rules live in `settings.json`. A minimal copy-paste fragment:
 - JSON escaping: a regex backslash is `\\` in the file, for example `"ire:\\.(jpe?g|heic)$"`.
 - An exclude match on a directory prunes that subtree. Include patterns apply only to files; an empty `include_patterns` array means all non-excluded files.
 - For a one-off rule set, copy `settings.json`, edit it, and pass `--config /path/to/copy.json`; flags cannot add a pattern for a single run.
-- `sudo cmake --install` overwrites `/usr/local/etc/filededup/settings.json`; merge local edits back after installing or keep them in a separate file passed with `--config`.
+- `sudo cmake --install` overwrites `/usr/local/etc/filededup/settings.json`; merge system-wide edits back after installing. Per-user overrides belong in `${HOME}/.config/filededup/settings.json` (loaded first and unaffected by install) or in a separate file passed with `--config`.
 
 ### 2. Metadata Extractor (`build/metadata_extractor`)
 

@@ -77,8 +77,10 @@ TEST_F(FileDedupCliTest, HelpPrintsUsage) {
     EXPECT_NE(text.find("Usage: filededup"), std::string::npos);
     EXPECT_NE(text.find("--no-hash"), std::string::npos);
     EXPECT_NE(text.find("auto = CPU threads - 1"), std::string::npos);
-    EXPECT_NE(text.find("./config/settings.json"), std::string::npos);
+    EXPECT_NE(text.find("${HOME}/.config/filededup/settings.json"), std::string::npos);
+    EXPECT_NE(text.find("/etc/filededup/settings.json"), std::string::npos);
     EXPECT_NE(text.find("built-in defaults"), std::string::npos);
+    EXPECT_EQ(text.find("./config/settings.json"), std::string::npos);
     for (const char* removed : {"--exclude", "--include", "--include-eadir",
                                 "--ignore-eadir", "--hash"}) {
         EXPECT_EQ(text.find(removed), std::string::npos) << removed;
@@ -926,10 +928,13 @@ TEST_F(FileDedupCliTest, ScannerInvalidPatternsExitTwoBeforeInventory) {
     }
 }
 
-TEST_F(FileDedupCliTest, ScannerAutoLoadsCwdConfigAndPositionalRootsOverrideIt) {
+TEST_F(FileDedupCliTest, ScannerAutoLoadsHomeConfigAndPositionalRootsOverrideIt) {
+    const fs::path home = temp_dir / "home";
     const fs::path cwd = temp_dir / "auto_cwd";
     const fs::path root = temp_dir / "scan_root";
     const fs::path other_root = temp_dir / "other_root";
+    const fs::path user_cfg = home / ".config" / "filededup" / "settings.json";
+    fs::create_directories(user_cfg.parent_path());
     fs::create_directories(cwd / "config");
     fs::create_directories(root);
     fs::create_directories(other_root);
@@ -939,18 +944,24 @@ TEST_F(FileDedupCliTest, ScannerAutoLoadsCwdConfigAndPositionalRootsOverrideIt) 
         std::ofstream(other_root / "other.txt", std::ios::binary) << "other";
     }
     {
-        std::ofstream ofs(cwd / "config" / "settings.json");
+        std::ofstream ofs(user_cfg);
         ofs << json{
             {"roots", {other_root.string()}},
             {"exclude_patterns", {"auto_skip.txt"}},
             {"include_patterns", json::array()}
         }.dump(2);
     }
+    // The process CWD is not searched; a malformed CWD config must be ignored.
+    {
+        std::ofstream ofs(cwd / "config" / "settings.json");
+        ofs << "{ this is not valid json";
+    }
 
     const fs::path output = temp_dir / "inventory.json";
     const fs::path log_file = temp_dir / "scan.log";
-    const std::string cmd = "cd " + shell_quote(cwd.string()) + " && " +
-        shell_quote(FILEDEDUP_EXECUTABLE) + " " + shell_quote(root.string()) +
+    const std::string cmd = "cd " + shell_quote(cwd.string()) + " && env HOME=" +
+        shell_quote(home.string()) + " " + shell_quote(FILEDEDUP_EXECUTABLE) + " " +
+        shell_quote(root.string()) +
         " --storage json --output " + shell_quote(output.string()) +
         " --log-file " + shell_quote(log_file.string());
     ASSERT_EQ(std::system(cmd.c_str()), 0);
@@ -963,15 +974,16 @@ TEST_F(FileDedupCliTest, ScannerAutoLoadsCwdConfigAndPositionalRootsOverrideIt) 
 
     std::ifstream log_stream(log_file);
     const std::string log_text((std::istreambuf_iterator<char>(log_stream)), {});
-    EXPECT_NE(log_text.find("config=config/settings.json"), std::string::npos);
+    EXPECT_NE(log_text.find("config=" + user_cfg.string()), std::string::npos);
     EXPECT_NE(log_text.find("exclude_patterns=1"), std::string::npos);
     EXPECT_NE(log_text.find("include_patterns=0"), std::string::npos);
 }
 
-TEST_F(FileDedupCliTest, ScannerMalformedCwdConfigExitsTwoWithoutFallback) {
-    const fs::path cwd = temp_dir / "malformed_cwd";
+TEST_F(FileDedupCliTest, ScannerMalformedHomeConfigExitsTwoWithoutFallback) {
+    const fs::path home = temp_dir / "malformed_home";
     const fs::path root = temp_dir / "scan_root";
-    fs::create_directories(cwd / "config");
+    const fs::path user_cfg = home / ".config" / "filededup" / "settings.json";
+    fs::create_directories(user_cfg.parent_path());
     fs::create_directories(root);
     std::ofstream(root / "keep.txt", std::ios::binary) << "keep";
 
@@ -981,14 +993,14 @@ TEST_F(FileDedupCliTest, ScannerMalformedCwdConfigExitsTwoWithoutFallback) {
     };
     for (std::size_t index = 0; index < bad_contents.size(); ++index) {
         {
-            std::ofstream ofs(cwd / "config" / "settings.json");
+            std::ofstream ofs(user_cfg);
             ofs << bad_contents[index];
         }
         const fs::path output =
             temp_dir / ("inventory_" + std::to_string(index) + ".json");
         const fs::path stderr_path =
             temp_dir / ("stderr_" + std::to_string(index) + ".txt");
-        const std::string cmd = "cd " + shell_quote(cwd.string()) + " && " +
+        const std::string cmd = "env HOME=" + shell_quote(home.string()) + " " +
             shell_quote(FILEDEDUP_EXECUTABLE) + " " + shell_quote(root.string()) +
             " --storage json --output " + shell_quote(output.string()) +
             " 2> " + shell_quote(stderr_path.string());
@@ -996,25 +1008,25 @@ TEST_F(FileDedupCliTest, ScannerMalformedCwdConfigExitsTwoWithoutFallback) {
         EXPECT_FALSE(fs::exists(output));
         std::ifstream err_file(stderr_path);
         const std::string err_text((std::istreambuf_iterator<char>(err_file)), {});
-        EXPECT_NE(err_text.find("config/settings.json"), std::string::npos) << err_text;
+        EXPECT_NE(err_text.find(user_cfg.string()), std::string::npos) << err_text;
     }
 }
 
-TEST_F(FileDedupCliTest, ScannerDanglingCwdConfigSymlinkExitsTwo) {
-    const fs::path cwd = temp_dir / "dangling_cwd";
+TEST_F(FileDedupCliTest, ScannerDanglingHomeConfigSymlinkExitsTwo) {
+    const fs::path home = temp_dir / "dangling_home";
     const fs::path root = temp_dir / "scan_root";
-    fs::create_directories(cwd / "config");
+    const fs::path user_cfg = home / ".config" / "filededup" / "settings.json";
+    fs::create_directories(user_cfg.parent_path());
     fs::create_directories(root);
     std::ofstream(root / "keep.txt", std::ios::binary) << "keep";
     std::error_code link_ec;
-    fs::create_symlink("no_such_target.json", cwd / "config" / "settings.json",
-                       link_ec);
+    fs::create_symlink("no_such_target.json", user_cfg, link_ec);
     if (link_ec) {
         GTEST_SKIP() << "Symbolic links are unavailable: " << link_ec.message();
     }
 
     const fs::path output = temp_dir / "dangling_inventory.json";
-    const std::string cmd = "cd " + shell_quote(cwd.string()) + " && " +
+    const std::string cmd = "env HOME=" + shell_quote(home.string()) + " " +
         shell_quote(FILEDEDUP_EXECUTABLE) + " " + shell_quote(root.string()) +
         " --storage json --output " + shell_quote(output.string()) +
         " >/dev/null 2>&1";
@@ -1581,7 +1593,7 @@ TEST_F(FileDedupCliTest, LmdbMetadataExtractorResumesHashesDualLookupRawOptInAnd
                            shell_quote(db.string())).c_str()), 0);
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
                            shell_quote(root.string()) + " --db " +
-                           shell_quote(db.string())).c_str()), 0);
+                           shell_quote(db.string()) + " --no-hash").c_str()), 0);
 
     // Delete one file before extraction to trigger an explicit hash error.
     fs::remove(gone);
