@@ -1,3 +1,4 @@
+#include "config.hpp"
 #include "json.hpp"
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 #include "catalog_store.hpp"
@@ -149,12 +150,23 @@ int main(int argc, char** argv) {
     }
 
     if (!cfg_explicit && !fs::exists(cfg)) {
-#ifdef FILEDEDUP_DEFAULT_SYSCONFDIR
-        const fs::path installed_cfg = fs::path(FILEDEDUP_DEFAULT_SYSCONFDIR) / "scoring_rules.json";
-        if (fs::exists(installed_cfg)) {
-            cfg = installed_cfg.string();
-        }
+#ifdef FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR
+        constexpr std::string_view relative = FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR;
+#else
+        constexpr std::string_view relative;
 #endif
+#ifdef FILEDEDUP_DEFAULT_SYSCONFDIR
+        constexpr std::string_view baked = FILEDEDUP_DEFAULT_SYSCONFDIR;
+#else
+        constexpr std::string_view baked;
+#endif
+        for (const auto& installed_cfg : filededup::installed_config_candidates(
+                 argc > 0 ? argv[0] : nullptr, relative, baked, "scoring_rules.json")) {
+            if (fs::exists(installed_cfg)) {
+                cfg = installed_cfg.string();
+                break;
+            }
+        }
     }
 
     const ScoringWeights sw = load_weights(cfg);

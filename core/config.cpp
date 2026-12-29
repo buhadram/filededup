@@ -3,6 +3,7 @@
 #include "json.hpp"
 
 #include <array>
+#include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <sstream>
@@ -209,6 +210,48 @@ bool load_scanner_config(const std::filesystem::path& path,
     }
 
     return true;
+}
+
+std::optional<std::filesystem::path> executable_directory(const char* argv0) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec && exe.is_absolute() && exe.has_parent_path()) {
+        return exe.parent_path();
+    }
+    if (argv0 != nullptr && *argv0 != '\0') {
+        const fs::path arg_path(argv0);
+        if (arg_path.has_parent_path()) {
+            const fs::path abs_path =
+                arg_path.is_absolute() ? arg_path : fs::absolute(arg_path, ec);
+            if (!ec && abs_path.has_parent_path()) {
+                return abs_path.parent_path();
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<std::filesystem::path> installed_config_candidates(
+    const char* argv0, std::string_view relative_to_bindir,
+    std::string_view baked_dir, const std::string& filename) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> candidates;
+    const auto append = [&candidates](fs::path path) {
+        path = path.lexically_normal();
+        if (std::find(candidates.begin(), candidates.end(), path) == candidates.end()) {
+            candidates.push_back(std::move(path));
+        }
+    };
+    if (!relative_to_bindir.empty()) {
+        if (const auto exe_dir = executable_directory(argv0); exe_dir.has_value()) {
+            append(*exe_dir / fs::path(relative_to_bindir) / filename);
+        }
+    }
+    if (!baked_dir.empty()) {
+        append(fs::path(baked_dir) / filename);
+    }
+    return candidates;
 }
 
 std::size_t resolve_worker_threads(std::size_t requested) {

@@ -1092,6 +1092,73 @@ TEST_F(FileDedupCliTest, ScannerResolvesInstalledSettingsFromRelocatedPrefix) {
     EXPECT_NE(log_text.find("config=" + installed_cfg.string()), std::string::npos);
 }
 
+TEST_F(FileDedupCliTest, DuplicateEvaluatorResolvesInstalledConfigFromRelocatedPrefix) {
+#ifdef DUPLICATE_EVALUATOR_EXECUTABLE
+    if (!fs::exists("/proc/self/exe")) {
+        GTEST_SKIP() << "/proc/self/exe is unavailable for executable-relative resolution";
+    }
+    const fs::path prefix = temp_dir / "evaluator_prefix";
+    const fs::path bin_dir = prefix / "bin";
+    const fs::path installed_cfg = prefix / "etc" / "filededup" / "scoring_rules.json";
+    const fs::path work = temp_dir / "evaluator_work";
+    fs::create_directories(bin_dir);
+    fs::create_directories(installed_cfg.parent_path());
+    fs::create_directories(work);
+    {
+        // Only information_richness counts: scores equal the size ratios
+        // (100 and 50), unlike the built-in/host defaults.
+        std::ofstream ofs(installed_cfg);
+        ofs << json{{"weights", {
+            {"metadata_completeness", 0.0}, {"original_date", 0.0},
+            {"resolution", 0.0}, {"format_quality", 0.0},
+            {"information_richness", 1.0}, {"filesystem_timestamp", 0.0},
+            {"filename_quality", 0.0}}}}.dump(2);
+    }
+    const fs::path relocated_exe = bin_dir / "duplicate_evaluator";
+    std::error_code copy_ec;
+    fs::copy_file(DUPLICATE_EVALUATOR_EXECUTABLE, relocated_exe, copy_ec);
+    ASSERT_FALSE(copy_ec) << copy_ec.message();
+    fs::permissions(relocated_exe,
+                    fs::perms::owner_read | fs::perms::owner_write |
+                        fs::perms::owner_exec | fs::perms::group_read |
+                        fs::perms::group_exec | fs::perms::others_read |
+                        fs::perms::others_exec,
+                    copy_ec);
+    ASSERT_FALSE(copy_ec) << copy_ec.message();
+
+    const fs::path inv = work / "inv.json";
+    const fs::path grps = work / "grps.json";
+    const fs::path recs = work / "recs.json";
+    {
+        std::ofstream(inv) << json{{"files", json::array({
+            {{"file_id", "file_000001"}, {"path", "/photos/big.jpg"}, {"size_bytes", 100}},
+            {{"file_id", "file_000002"}, {"path", "/photos/small.jpg"}, {"size_bytes", 50}}
+        })}}.dump(2);
+        std::ofstream(grps) << json{{"duplicate_groups", json::array({
+            {{"group_id", "g1"}, {"detection_type", "exact"},
+             {"files", {"file_000001", "file_000002"}}}
+        })}}.dump(2);
+    }
+    // No ./config/scoring_rules.json in the working directory and no
+    // --config: the relocated installed rules must be picked up.
+    const std::string cmd = "cd " + shell_quote(work.string()) + " && " +
+        shell_quote(relocated_exe.string()) +
+        " --storage json --groups " + shell_quote(grps.string()) +
+        " --inventory " + shell_quote(inv.string()) +
+        " --metadata " + shell_quote((work / "missing_meta.json").string()) +
+        " --output " + shell_quote(recs.string());
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    json out;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(recs, out, &err)) << err;
+    ASSERT_EQ(out.at("recommendations").size(), 1u);
+    const auto& scores = out.at("recommendations")[0].at("scores");
+    EXPECT_EQ(scores.at("file_000001"), 100);
+    EXPECT_EQ(scores.at("file_000002"), 50);
+#endif
+}
+
 TEST_F(FileDedupCliTest, ScannerSkipsExplicitRootExcludedByComponentOnly) {
     const fs::path photos = temp_dir / "photos";
     fs::create_directories(photos / "@eaDir" / "sub");
