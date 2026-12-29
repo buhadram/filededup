@@ -19,6 +19,7 @@ Start with one worker and the supplied 2 GiB memory limit on a base 4 GB DS923+.
 deployment/
 ├── Dockerfile
 ├── Dockerfile.dockerignore
+├── .gitignore
 ├── compose.synology.yaml
 ├── synology.env.example
 ├── filededup-entrypoint.sh
@@ -32,6 +33,7 @@ Create these NAS locations, preferably through Control Panel and File Station:
 | Host path | Container path | Purpose |
 | --- | --- | --- |
 | `/volume1/docker/filededup/` | Not mounted | Source checkout and deployment workspace |
+| `/volume1/docker/filededup/deployment/` | Not mounted | Dockerfile, Compose file, `.env`, ignore rules, helper scripts, and deployment documentation |
 | `/volume1/filededup/state/` | `/state/` | Active LMDB catalog |
 | `/volume1/filededup/config/` | `/config/` | Reviewed configuration |
 | `/volume1/filededup/logs/` | `/logs/` | Application logs |
@@ -175,10 +177,23 @@ docker compose --env-file deployment/.env -f deployment/compose.synology.yaml ru
   filededup-backup-catalog \
   --db /state/filededup.lmdb \
   --backup-root /backups \
+  --keep 14 \
+  --min-free-mb 2048 \
   --export-json
 ```
 
 The utility uses `mdb_copy -c`, initializes the snapshot lock file, runs `catalog check`, optionally exports `file_catalog.json`, writes `SHA256SUMS`, and atomically publishes a UTC-timestamped directory. It never overwrites an existing backup.
+
+Retention and disk protection are built in:
+
+- `--keep N` (default `14`) retains the `N` newest `filededup-<timestamp>` snapshot directories and prunes older ones, but only after the new snapshot has been published. `--keep 0` disables pruning. Only directories that match the exact snapshot naming are ever removed; everything else under `/backups` is left untouched, and the snapshot published by the current run is never pruned.
+- `--min-free-mb M` (default `2048`) is a preflight guard: the run refuses to start unless the backup filesystem has at least `max(M, 2 × the catalog's current on-disk size)` MiB free. A `--export-json` run needs additional space for `file_catalog.json`; raise the threshold when exporting large catalogs.
+- If `/volume1/filededup/backups/` is already too full for a new snapshot, reclaim space first with a prune-only run:
+
+```bash
+docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
+  filededup-backup-catalog --backup-root /backups --prune-only --keep 7
+```
 
 Verify a particular backup:
 
@@ -191,6 +206,16 @@ docker compose --env-file deployment/.env -f deployment/compose.synology.yaml ru
 ```
 
 Back up media independently. A catalog backup does not restore moved, renamed, or lost media. Restore into a new directory and run `catalog check` before replacing an active catalog.
+
+### Hyper Backup of snapshots and configuration
+
+Hyper Backup complements the native snapshots: it versions and copies the *published* snapshot directories and the reviewed configuration to another location. It is not a substitute for `filededup-backup-catalog`, because a live `data.mdb` copied file-by-file is not a consistent LMDB backup.
+
+1. **Scope the task.** In DSM, open **Hyper Backup → Create → Data backup task**, choose a destination (a local shared folder, an external drive, a remote NAS, or a cloud provider), and select the shared folder that contains `/volume1/filededup`. Everything under it — `backups/` (native snapshots and JSON exports), `config/`, `logs/`, and `reports/` — is included. `/volume1/filededup` must be a shared folder to be selectable; if it is a plain directory, create a dedicated shared folder for it in Control Panel or back up a parent shared folder that contains it. Optionally add the `docker` shared folder to also version the deployment workspace (`/volume1/docker/filededup`, including `deployment/.env`).
+2. **Never restore the catalog from `state/`.** The `state/` directory is the *active* LMDB environment; a Hyper Backup copy of it is at best a crash-consistent file copy. Catalog restores always start from a `backups/filededup-<timestamp>/` snapshot created by the native backup utility.
+3. **Schedule after the native snapshot.** Configure the Hyper Backup schedule so every run starts after the scheduled `filededup-backup-catalog` task finishes (for example, the native backup at 02:00 and Hyper Backup at 04:00). A Hyper Backup run that overlaps or precedes the native job must not be assumed to contain the newest snapshot. Keep the version retention consistent with the on-NAS policy: at least as many Hyper Backup versions as `--keep` on-NAS snapshots.
+4. **Enable transfer encryption** for remote destinations and **notifications** for task failures.
+5. **Restore drill.** Periodically restore a snapshot directory to a staging location, verify `SHA256SUMS` and run `catalog check` on the restored copy, then follow the restore guidance above. Do the full drill — catalog integrity, representative file lookups, and a read-only report — before depending on Hyper Backup in an emergency.
 
 ## 8. Organizer and renamer safety gate
 
@@ -224,6 +249,7 @@ Use DSM Task Scheduler for separate scan/metadata, detection/evaluation, and bac
 - Run from `/volume1/docker/filededup` with the same `deployment/.env` and Compose file.
 - Schedule stages sequentially with enough separation.
 - The image entrypoint holds `/state/.filededup-operation.lock` for every container using a writable `/state`; an overlapping job waits rather than accessing the catalog concurrently.
+- Schedule any Hyper Backup task (see §7) to start only after the native backup task completes, never before or during it.
 - Do not schedule organizer/renamer mutations automatically during initial deployment.
 - Capture output in `/logs` and alert on nonzero exits, integrity failures, extraction errors, low disk space, and OOM kills.
 - Observe Container Manager statistics and DSM Resource Monitor during initial runs.
@@ -265,7 +291,7 @@ The reports appear under `/volume1/filededup/reports/` on the NAS. Record DSM, C
 - **Renamer cannot write suggestions:** pass `--suggestions /reports/rename_suggestions.json`; `/work` and the root filesystem are read-only.
 - **A job appears to wait:** another container may hold `/state/.filededup-operation.lock`. Inspect active tasks before stopping anything.
 - **OOM or DSM pressure:** keep one worker, lower the batch size, reduce memory-heavy JSON use, and review container/DSM resource statistics before increasing limits.
-- **Backup fails:** confirm `/backups` is writable and that no same-second destination already exists. The utility leaves the source catalog unchanged.
+- **Backup fails:** confirm `/backups` is writable and that no same-second destination already exists. An `insufficient free space` failure is the preflight guard: reclaim space with `--prune-only` or lower `--min-free-mb` only after verifying real headroom. A `retention could not remove` failure means the new snapshot was published but an old one could not be deleted; fix permissions on the old snapshot directory and rerun. The utility leaves the source catalog unchanged.
 
 ## 13. References
 

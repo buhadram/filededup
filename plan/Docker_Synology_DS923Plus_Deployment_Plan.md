@@ -144,8 +144,8 @@ Implemented artifact: [deployment/compose.synology.yaml](../deployment/compose.s
 - [x] **`deployment/.gitignore`** — ignore the local `.env`, generated image archives, checksums, and other machine-specific deployment artifacts.
 - [x] **`deployment/Synology_DS923Plus_Docker.md`** — provide end-user installation and operating documentation.
 - [x] **`deployment/filededup-entrypoint.sh`** — default empty arguments to `filededup --help`; when a writable `/state` mount is present, hold the shared LMDB lock (fd 9) across `exec` so it is held until the tool exits.
-- [x] **`deployment/backup_catalog.sh`** (installed in the image as `filededup-backup-catalog`) — create a timestamped snapshot with `mdb_copy -c` into a staging directory (`umask 027`, mode `0750`), initialize the snapshot lock file, run `catalog check`, optionally export `file_catalog.json` with `--export-json`, write `SHA256SUMS`, and atomically publish the timestamped directory (never overwriting an existing backup). Flags: `--db`, `--backup-root`, `--export-json`. Verify with `sha256sum -c SHA256SUMS` inside the backup directory (see guide).
-- [x] **`deployment/container_smoke.sh`** — verify dependencies and final-image contents (architecture, non-root user, no source/compiler/CMake), `--help` for all installed tools, the container workflow, backup creation with `SHA256SUMS` and JSON counts, read-only media enforcement (a write attempt must fail), and cross-container locking. It does **not** compare against a native run or restore into a new catalog.
+- [x] **`deployment/backup_catalog.sh`** (installed in the image as `filededup-backup-catalog`) — create a timestamped snapshot with `mdb_copy -c` into a staging directory (`umask 027`, mode `0750`), initialize the snapshot lock file, run `catalog check`, optionally export `file_catalog.json` with `--export-json`, write `SHA256SUMS`, and atomically publish the timestamped directory (never overwriting an existing backup). Flags: `--db`, `--backup-root`, `--export-json`, `--keep N` (retention; default 14, `0` disables; prunes only directories matching the exact `filededup-<UTC timestamp>` naming, after publishing, never the current run's snapshot), `--min-free-mb M` (preflight free-space guard; default 2048; requires `max(M, twice the catalog's current on-disk size)` MiB free on the backup filesystem), and `--prune-only` (apply retention without creating a snapshot). Verify with `sha256sum -c SHA256SUMS` inside the backup directory (see guide).
+- [x] **`deployment/container_smoke.sh`** — verify dependencies and final-image contents (architecture, non-root user, no source/compiler/CMake), `--help` for all installed tools, the container workflow, backup creation with `SHA256SUMS` and JSON counts, retention pruning (`--keep 1` leaves exactly the newest snapshot, which passes `catalog check`) and the free-space guard refusal (`--min-free-mb 99999999` must exit nonzero), read-only media enforcement (a write attempt must fail), and cross-container locking. It does **not** compare against a native run or restore into a new catalog.
 - [x] **CI container job** — validate Compose, `sh -n` syntax-check all three shell scripts, build the final image, inspect its architecture, run CLI/dependency smoke tests, and verify that no compiler or source tree is shipped.
 
 Pin base images and application image versions by documented convention (guide/`.env`); Compose does not enforce digests or reject an unversioned `latest` tag.
@@ -347,10 +347,11 @@ Omitting `--dry-run` can change media files. Never expose the `mutate` service t
 
   ```bash
   docker compose --env-file deployment/.env -f deployment/compose.synology.yaml run --rm cli \
-    filededup-backup-catalog --db /state/filededup.lmdb --backup-root /backups --export-json
+    filededup-backup-catalog --db /state/filededup.lmdb --backup-root /backups \
+    --keep 14 --min-free-mb 2048 --export-json
   ```
 
-  This atomically publishes a UTC-timestamped directory (`/backups/filededup-<timestamp>/`) containing the snapshot, an optional `file_catalog.json` interchange export, and `SHA256SUMS`; it never overwrites an existing backup. Verify with `catalog check` on the snapshot and `sha256sum -c SHA256SUMS` inside its directory.
+  This atomically publishes a UTC-timestamped directory (`/backups/filededup-<timestamp>/`) containing the snapshot, an optional `file_catalog.json` interchange export, and `SHA256SUMS`; it never overwrites an existing backup. Retention and a preflight free-space guard are built in: `--keep N` prunes the oldest timestamped snapshots after publishing (default 14; `--keep 0` disables), `--min-free-mb M` refuses to start when the backup filesystem holds less than `max(M, twice the current catalog size)` MiB (default 2048), and `--prune-only` applies retention without creating a snapshot. Verify with `catalog check` on the snapshot and `sha256sum -c SHA256SUMS` inside its directory.
 - Run `db_to_json --db /state/filededup.lmdb --output /backups/file_catalog.json` only for a direct portable interchange export, not as a substitute for the native backup procedure above.
 - Run `filededup catalog check` against every restored snapshot before it becomes active.
 - Restore into a new directory first. Never overwrite the only active catalog during a restore test.
@@ -363,6 +364,7 @@ Omitting `--dry-run` can change media files. Never expose the `mutate` service t
 Create separate scheduled tasks for scan/metadata, detection/evaluation, and backup:
 
 - Run tasks under the dedicated account and use the same Compose project and `deployment/.env` file as manual runs.
+- Schedule Hyper Backup (if used; see §7.2) to start only after the native backup task completes, so every off-box copy includes the newest snapshot.
 - Schedule them sequentially with sufficient separation. When a writable `/state` mount is present, the implemented image entrypoint also holds `/state/.filededup-operation.lock` across each command, so an overlapping container waits for the active job to exit.
 - Do not schedule organizer or renamer mutations automatically during initial deployment.
 - Capture stdout/stderr by redirecting task output (or passing tool `--log-file`) into `/logs`; Compose mounts `/logs` but does not itself redirect output there. Docker's own json-file logs are separate and rotated per §4.2.
@@ -371,8 +373,8 @@ Create separate scheduled tasks for scan/metadata, detection/evaluation, and bac
 ### 7.2 Backup and restore
 
 - Take a consistent native catalog snapshot before each mutation batch and before upgrades.
-- Keep timestamped snapshots under a documented retention policy with a free-space guard. *(Not yet implemented: `backup_catalog.sh` has no retention/free-space logic — TODO; prune old timestamped directories manually/scripted until it lands.)*
-- Include catalog snapshots and configuration in Hyper Backup only after the native snapshot has been created; do not treat a live filesystem copy as a consistent LMDB backup. *(Hyper Backup procedure not yet documented in the guide — TODO.)*
+- Keep timestamped snapshots under a documented retention policy with a free-space guard. *(Implemented: `backup_catalog.sh --keep N --min-free-mb M` prunes old `filededup-<timestamp>` snapshots after publishing and refuses to start when the backup filesystem has less than `max(M, 2 × current catalog size)` MiB free; defaults `--keep 14`, `--min-free-mb 2048`; `--prune-only` reclaims space without creating a snapshot. Documented in the guide's §7 and covered by `container_smoke.sh`.)*
+- Include catalog snapshots and configuration in Hyper Backup only after the native snapshot has been created; do not treat a live filesystem copy as a consistent LMDB backup. *(Documented: the guide's §7 includes a Hyper Backup procedure covering task scoping, the `state/` live-copy caveat, scheduling after the native snapshot job, version retention, and the restore drill.)*
 - Perform a restore drill that verifies catalog integrity, representative file lookups, and a read-only report.
 
 ### 7.3 Upgrade and rollback
@@ -416,7 +418,7 @@ Still to demonstrate on the NAS:
 - [ ] Backup and restore are demonstrated on the NAS, including a successful `catalog check` on the restored copy.
 - [ ] Scheduled jobs cannot overlap and never perform unsupervised organizer/renamer mutations by default.
 - [ ] DS923+ resource measurements are published and schedules/limits are tuned to those results.
-- [x] Installation, daily operation, backup, restore, upgrade, rollback, and troubleshooting documentation is available in `deployment/Synology_DS923Plus_Docker.md`. (Minor sync TODO: the guide's file-layout listing omits `deployment/.gitignore` and its storage table omits the `/volume1/docker/filededup/deployment/` host row from §3.2.)
+- [x] Installation, daily operation, backup, restore, upgrade, rollback, and troubleshooting documentation is available in `deployment/Synology_DS923Plus_Docker.md`.
 
 ## 10. Official references
 
