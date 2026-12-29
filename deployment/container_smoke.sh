@@ -141,6 +141,24 @@ assert catalog['counts']['metadata'] == 3, catalog['counts']
 assert catalog['counts']['duplicate_groups'] == 1, catalog['counts']
 PY
 
+# Retention and the free-space guard. Sleep so the second snapshot gets a
+# distinct UTC timestamp from the first.
+first_name=$(basename "$backup")
+sleep 1
+run_tool filededup-backup-catalog --db /state/filededup.lmdb \
+  --backup-root /backups --keep 1
+retained_count=$(find "$test_dir/backups" -mindepth 1 -maxdepth 1 -type d -name 'filededup-*' | wc -l)
+[ "$retained_count" -eq 1 ]
+retained=$(find "$test_dir/backups" -mindepth 1 -maxdepth 1 -type d -name 'filededup-*' -print)
+[ "$(basename "$retained")" != "$first_name" ]
+[ -f "$retained/data.mdb" ]
+run_tool filededup catalog check --db "/backups/$(basename "$retained")"
+if run_tool filededup-backup-catalog --db /state/filededup.lmdb \
+  --backup-root /backups --min-free-mb 99999999 >/dev/null 2>&1; then
+  echo 'Free-space guard did not refuse an impossible threshold' >&2
+  exit 1
+fi
+
 if run_tool sh -c 'touch "$1/unexpected-write"' sh "$test_dir/media" >/dev/null 2>&1; then
   echo 'Read-only media mount unexpectedly allowed a write' >&2
   exit 1

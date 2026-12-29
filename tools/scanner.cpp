@@ -325,22 +325,48 @@ private:
     std::size_t errors_ = 0;
 };
 
+// Directory containing the running executable, used to resolve the installed
+// settings relative to it so installs relocated with
+// `cmake --install <dir> --prefix <prefix>` are found at runtime.
+std::optional<fs::path> executable_directory(const char* argv0) {
+    std::error_code ec;
+    const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec && exe.is_absolute() && exe.has_parent_path()) {
+        return exe.parent_path();
+    }
+    if (argv0 != nullptr && *argv0 != '\0') {
+        const fs::path arg_path(argv0);
+        if (arg_path.has_parent_path()) {
+            const fs::path abs_path =
+                arg_path.is_absolute() ? arg_path : fs::absolute(arg_path, ec);
+            if (!ec && abs_path.has_parent_path()) {
+                return abs_path.parent_path();
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 // Installed settings.json candidates in preference order: first relative to
 // the executable location (honors an install-time --prefix override), then
 // the configure-time absolute sysconfdir as a fallback.
 std::vector<fs::path> installed_settings_candidates(const char* argv0) {
+    std::vector<fs::path> candidates;
+    const auto append = [&candidates](fs::path path) {
+        path = path.lexically_normal();
+        if (std::find(candidates.begin(), candidates.end(), path) == candidates.end()) {
+            candidates.push_back(std::move(path));
+        }
+    };
 #ifdef FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR
-    constexpr std::string_view relative = FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR;
-#else
-    constexpr std::string_view relative;
+    if (const auto exe_dir = executable_directory(argv0); exe_dir.has_value()) {
+        append(*exe_dir / FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR / "settings.json");
+    }
 #endif
 #ifdef FILEDEDUP_DEFAULT_SYSCONFDIR
-    constexpr std::string_view baked = FILEDEDUP_DEFAULT_SYSCONFDIR;
-#else
-    constexpr std::string_view baked;
+    append(fs::path(FILEDEDUP_DEFAULT_SYSCONFDIR) / "settings.json");
 #endif
-    return filededup::installed_config_candidates(argv0, relative, baked,
-                                                  "settings.json");
+    return candidates;
 }
 
 void print_usage(const char* argv0 = nullptr) {
