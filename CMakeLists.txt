@@ -332,6 +332,13 @@ install(FILES
     schemas/catalog.schema.json
     DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/schemas
 )
+# Example of the runtime-generated missing-date suggestions document
+# (file_renamer writes the real one to --suggestions, default
+# ./rename_suggestions.json; this installed copy is format reference only).
+install(FILES
+    examples/rename_suggestions.json
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/examples
+)
 install(FILES
     man/man1/filededup.1
     man/man1/metadata_extractor.1
