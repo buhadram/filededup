@@ -49,9 +49,19 @@ target_link_libraries(filededup_foundation PUBLIC
     Threads::Threads
 )
 
+# Path from the executable directory (bindir) to the installed config
+# directory, used at runtime so `cmake --install <dir> --prefix <prefix>`
+# installs are found even though the prefix can differ from the
+# configure-time CMAKE_INSTALL_PREFIX baked into FILEDEDUP_DEFAULT_SYSCONFDIR.
+file(RELATIVE_PATH FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR
+    "${CMAKE_INSTALL_FULL_BINDIR}"
+    "${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup"
+)
+
 add_executable(filededup tools/scanner.cpp)
 target_compile_definitions(filededup PRIVATE
     FILEDEDUP_DEFAULT_SYSCONFDIR="${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup"
+    FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR="${FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR}"
 )
 target_link_libraries(filededup PRIVATE filededup_foundation filededup_hashing)
 
