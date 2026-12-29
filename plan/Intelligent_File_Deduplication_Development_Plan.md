@@ -910,6 +910,7 @@ sudo cmake --install build
 | `CMAKE_INSTALL_BINDIR` | `/usr/local/bin` | All compiled CLI executables (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, plus LMDB utilities `json_to_db`, `db_to_json`, `benchmark_catalog`) and executable Python helpers `display_metadata.py`, `list_duplicates.py`, and `progress_server.py` |
 | `CMAKE_INSTALL_SYSCONFDIR/filededup` | `/usr/local/etc/filededup` | Default JSON configuration files (`settings.json`, `scoring_rules.json`, `file_types.json`) |
 | `CMAKE_INSTALL_DATADIR/filededup/schemas` | `/usr/local/share/filededup/schemas` | JSON Schema definitions (`inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json`) |
+| `CMAKE_INSTALL_MANDIR/man{1,5,7}` | `/usr/local/share/man/man{1,5,7}` | Unix reference manuals for every tool (`man1`), config formats (`man5`: `filededup-settings.5`, `filededup-scoring-rules.5`), and the toolkit overview (`man7`: `filededup.7`); installed from the `man/` tree by both `make install` and `cmake --install`, and validated by `tests/test_manpages.py` under `ctest` |
 
 ### 14.3 Packaging Hygiene & Runtime Behavior
 
@@ -917,6 +918,7 @@ sudo cmake --install build
 - `duplicate_evaluator` searches `./config/scoring_rules.json` first when `--config` is not explicitly provided, then falls back to the installed rules resolved relative to the executable location (bindir-relative `FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR`, so `cmake --install --prefix` overrides are honored; configure-time `${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup/scoring_rules.json` is a fallback), and finally to built-in default weights.
 - `filededup` searches `${HOME}/.config/filededup/settings.json` first when `--config` is not provided, then the installed settings resolved relative to the executable location (bindir-relative `FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR`, so `cmake --install --prefix` overrides are honored; configure-time `${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup/settings.json` is a fallback), and finally built-in defaults if neither file exists; a candidate that exists but is invalid exits `2` without falling through.
 - Installed tools can be invoked by name from any directory without `./build/` prefixes.
+- **Documentation formats:** The project documentation is maintained in two README formats that carry the same content: `README.md` (Markdown, the canonical rendered version used by GitHub and other web renderers) and `README.txt` (plain text version for terminals, email, and printing, wrapped at 80 columns with code blocks verbatim). When `README.md` changes, the build regenerates `README.txt` from it automatically on every build (`make` / `cmake --build`, via `pandoc` when it is installed on the host, otherwise via the in-tree `misc/markdown_to_text.py` converter which is retained as the fallback; `README.md` is authoritative, `README.txt` is always its product, never the other way around) so the two versions stay in sync.
 
 ### 14.4 Verification & Uninstall
 
@@ -926,7 +928,11 @@ Verify the installation from any working directory:
 which filededup
 filededup --help
 display_metadata.py --help
+man filededup
+man duplicate_evaluator
 ```
+
+Manuals under `${CMAKE_INSTALL_MANDIR}` (default `/usr/local/share/man`) are found by `man <tool>` immediately after installing; run `sudo mandb -q` to refresh `apropos`/`man -k` caches.
 
 To uninstall files installed via CMake, remove entries listed in `build/install_manifest.txt`:
 

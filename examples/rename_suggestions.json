@@ -1,0 +1,15 @@
+{
+  "date_source": "embedded",
+  "schema_version": "1.0",
+  "suggestions": [
+    {
+      "candidate_date_source": "none",
+      "candidate_name": null,
+      "file_id": 1,
+      "path": "/photos/2024/IMG_1234.jpg",
+      "reason": "No valid date from selected source: embedded",
+      "suggestion_only": true
+    }
+  ],
+  "tool": "file_renamer"
+}

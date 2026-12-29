@@ -1,0 +1,389 @@
+.\" Man page for filededup (the scanner/catalog command)
+.\" Part of the filededup toolkit.
+.TH FILEDEDUP 1 "2026-12-29" "filededup" "User Commands"
+.SH NAME
+filededup \- scan files into a catalog, and initialize/check LMDB catalogs
+.SH SYNOPSIS
+.B filededup
+.RI [ roots... ]
+.RB [ options ]
+.br
+.B filededup catalog init
+.RB [ [\-\-]db
+.IR path ]
+.br
+.B filededup catalog check
+.RB [ [\-\-]db
+.IR path ]
+.RB [ \-\-json ]
+.br
+.B filededup
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B filededup
+is the file scanner of the
+.B filededup
+toolkit.
+It walks one or more directory roots, records every regular file it finds
+(name, absolute path, size, timestamps, permissions, device/inode identity,
+and category), optionally computes a full SHA-256 content hash for each
+file, and stores the result either in the shared LMDB catalog (the default)
+or in a JSON inventory manifest.
+It never modifies, moves, or deletes the files it scans.
+.PP
+In its default LMDB mode the scanner opens an
+.B existing
+catalog only and performs an incremental rescan:
+files whose device, inode, size, and modification time are unchanged keep
+their existing record, metadata state, and cached hash; modified files keep
+their `file_id` but have metadata and hash state reset to pending; renamed
+or moved files detected by (device, inode) keep their `file_id`, hash, and
+metadata state with only the path updated; and new files are added as
+pending records.
+Files deleted from disk are not pruned or marked missing by the scanner;
+their catalog records simply remain.
+.PP
+The
+.B catalog init
+subcommand creates a new LMDB catalog.
+The
+.B catalog check
+subcommand verifies the integrity of an existing catalog in human-readable
+form, or as JSON with
+.BR \-\-json .
+.PP
+SHA-256 hashing is enabled by default and feeds exact-duplicate detection
+and exported inventories.
+Pass
+.B \-\-no\-hash
+(or set
+.B "compute_hash": false
+in the settings file) for a metadata-only run.
+Hashing workers default to auto (all CPU threads minus one, clamped to at
+least one for local files; network-filesystem files always use one worker).
+Use
+.B \-\-threads
+to set an explicit local worker count, or
+.BI \-\-progress\-file
+to publish live scan progress JSON for monitoring with
+.BR progress_server.py (1).
+.SH OPTIONS
+.TP
+.BI \-\-storage " mode"
+Storage backend:
+.B lmdb
+(default) or
+.BR json .
+In JSON mode the result is written to the file given by
+.B \-\-output
+instead of an LMDB catalog.
+.RS
+.EX
+filededup /mnt/photos \-\-storage json \-\-output inventory.json
+.EE
+.RE
+.TP
+.BI \-\-db " path"
+Existing LMDB catalog directory to open (default:
+.IR filededup.lmdb ).
+The directory is never created implicitly in scan mode; initialize it first
+with
+.B "filededup catalog init".
+.RS
+.EX
+filededup /mnt/photos \-\-db /var/lib/filededup/photos.lmdb
+.EE
+.RE
+.TP
+.BI \-\-batch\-size " N"
+LMDB write batch size:
+.IR N
+records per write transaction (default: 1000, must be >= 1).
+.RS
+.EX
+filededup /mnt/photos \-\-batch\-size 5000
+.EE
+.RE
+.TP
+.BI \-\-config " path"
+Scanner settings JSON file (see
+.BR filededup\-settings (5)).
+When omitted, the lookup order is:
+.IR ${HOME}/.config/filededup/settings.json ,
+then the installed settings resolved relative to the executable location
+(default
+.IR /usr/local/etc/filededup/settings.json ;
+the configure\-time sysconfdir is a fallback),
+then built\-in defaults if neither file exists.
+A candidate that exists but is malformed or contains invalid patterns is an
+error (exit 2); the scanner does not fall through to the next candidate.
+.RS
+.EX
+filededup /mnt/photos \-\-config ~/my_scan_settings.json
+.EE
+.RE
+.TP
+.BI \-\-output " path"
+Output inventory manifest path for JSON mode (default:
+.IR file_inventory.json ).
+Ignored in LMDB mode.
+.RS
+.EX
+filededup /mnt/photos \-\-storage json \-\-output /tmp/inventory.json
+.EE
+.RE
+.TP
+.BI \-\-progress\-file " path"
+Atomically write live scan progress JSON to
+.IR path
+for monitoring, e.g. by
+.BR progress_server.py (1).
+Also configurable as
+.B "progress_file"
+in the settings file.
+.RS
+.EX
+filededup /mnt/photos \-\-progress\-file /tmp/scan-progress.json
+.EE
+.RE
+.TP
+.B \-\-follow\-symlinks
+Follow symbolic links during traversal (default: skip symlinks).
+.RS
+.EX
+filededup /mnt/photos \-\-follow\-symlinks
+.EE
+.RE
+.TP
+.BI \-\-network\-fs " mode"
+Network filesystem handling mode:
+.BR auto | on | off
+(default: auto).
+Auto detects CIFS/SMB/NFS mounts with
+.BR statfs (2)
+and applies remount\-safe (path, size, mtime) matching, bounded stale\-handle
+retries, and a single hash worker to those roots.
+Overrides
+.B "network_fs_mode"
+in the settings file.
+.RS
+.EX
+filededup //nas/photos \-\-network\-fs on
+.EE
+.RE
+.TP
+.BI \-\-stat\-sync " mode"
+statx(2) attribute\-cache synchronization mode:
+.BR default | dont\-sync | force\-sync
+(default: default).
+Overrides
+.B "stat_sync"
+in the settings file.
+.RS
+.EX
+filededup /mnt/photos \-\-stat\-sync force\-sync
+.EE
+.RE
+.TP
+.BI \-\-io\-retries " N"
+Bounded retries for transient ESTALE/network errors on network roots
+(default: 3, must be >= 1).
+.RS
+.EX
+filededup //nas/photos \-\-io\-retries 5
+.EE
+.RE
+.TP
+.BI \-\-io\-retry\-delay\-ms " N"
+Initial backoff delay between I/O retries, in milliseconds
+(default: 100, must be >= 0).
+.RS
+.EX
+filededup //nas/photos \-\-io\-retry\-delay\-ms 250
+.EE
+.RE
+.TP
+.B \-\-no\-hash
+Skip SHA-256 content hashing during the scan (hashing is on by default).
+Equivalent to setting
+.B "compute_hash": false
+in the settings file, for a single run only.
+.RS
+.EX
+filededup /mnt/photos \-\-no\-hash
+.EE
+.RE
+.TP
+.BI \-\-threads " N"
+Local\-file hashing workers.
+.IR N
+must be >= 1 (default: auto =
+.BR "CPU threads - 1" ,
+clamped to at least 1; configured with
+.BI \&"threads":\ 0
+in the settings file).
+Network files always use one worker regardless of this setting.
+.RS
+.EX
+filededup /mnt/photos \-\-threads 4
+.EE
+.RE
+.TP
+.BI \-\-workflow\-id " id"
+Override the generated workflow identifier recorded in the catalog/output.
+.RS
+.EX
+filededup /mnt/photos \-\-workflow\-id 2026-photos-audit
+.EE
+.RE
+.TP
+.BI \-\-log\-level " level"
+Log verbosity:
+.BR debug | info | warn | error
+(default: info).
+.RS
+.EX
+filededup /mnt/photos \-\-log\-level debug
+.EE
+.RE
+.TP
+.BI \-\-log\-file " path"
+Append structured logs to
+.IR path
+in addition to standard error.
+.RS
+.EX
+filededup /mnt/photos \-\-log\-file ~/scan.log
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Print usage help and exit successfully.
+.RS
+.EX
+filededup \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+Create a catalog once, then scan into it (the normal LMDB workflow).
+Hashing is on by default and worker threads are automatic:
+.RS
+.EX
+filededup catalog init \-\-db filededup.lmdb
+filededup /mnt/photos \-\-db filededup.lmdb
+.EE
+.RE
+.PP
+Verify catalog integrity (human readable, or JSON):
+.RS
+.EX
+filededup catalog check \-\-db filededup.lmdb
+filededup catalog check \-\-db filededup.lmdb \-\-json
+.EE
+.RE
+.PP
+Incremental rescan of the same roots (unchanged files are skipped):
+.RS
+.EX
+filededup /mnt/photos /mnt/videos \-\-db filededup.lmdb
+.EE
+.RE
+.PP
+Metadata\-only scan without hashing, with a custom settings file, batched
+writes, four hash workers (unused with
+.BR \-\-no\-hash ),
+and live progress for the dashboard:
+.RS
+.EX
+filededup /mnt/photos \-\-db filededup.lmdb \e
+    \-\-config ~/settings.json \-\-no\-hash \-\-batch\-size 2000 \e
+    \-\-progress\-file /tmp/scan-progress.json \e
+    \-\-log\-level debug \-\-log\-file ~/scan.log
+.EE
+.RE
+.PP
+JSON mode with network\-filesystem tuning demonstrations for the remaining
+options:
+.RS
+.EX
+filededup //nas/photos \-\-storage json \-\-output inv.json \e
+    \-\-network\-fs on \-\-stat\-sync force\-sync \e
+    \-\-io\-retries 5 \-\-io\-retry\-delay\-ms 250 \e
+    \-\-follow\-symlinks \-\-threads 2 \-\-workflow\-id nas-scan-1
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Scan, catalog initialization/check, or help completed successfully.
+.TP
+.B 1
+Operational failure (catalog cannot be opened, LMDB write failure, or
+catalog integrity check failed).
+.TP
+.B 2
+Usage error: unknown argument, missing option value, invalid option value,
+invalid or malformed configuration file, or LMDB support unavailable in
+this build.
+.SH ENVIRONMENT
+.TP
+.B HOME
+Used to locate the per\-user settings file
+.IR ${HOME}/.config/filededup/settings.json
+when
+.B \-\-config
+is omitted.
+If
+.B HOME
+is unset or empty, that candidate is skipped.
+.SH FILES
+.TP
+.I ${HOME}/.config/filededup/settings.json
+Per\-user scanner settings; first lookup candidate (see
+.BR filededup\-settings (5)).
+.TP
+.I <prefix>/etc/filededup/settings.json
+Installed scanner settings fallback (default
+.IR /usr/local/etc/filededup/settings.json ),
+resolved relative to the executable location.
+.TP
+.I filededup.lmdb/
+Default LMDB catalog directory opened by LMDB mode.
+Create it explicitly with
+.B "filededup catalog init".
+.TP
+.I file_inventory.json
+Default JSON inventory manifest written in JSON mode.
+.SH NOTES
+Include/exclude patterns (including Synology
+.B @eaDir
+handling) live only in the settings file; there are no pattern CLI flags.
+Removing
+.B @eaDir
+from
+.B exclude_patterns
+scans those directories.
+.PP
+Keep the LMDB catalog on local storage, never on a network share being
+scanned.
+Back up catalogs with
+.BR mdb_copy (1)
+(then run
+.B "filededup catalog init"
+on the snapshot to create its lock file).
+.PP
+An alias named
+.B filescanner
+may be created as a symlink to
+.BR filededup ;
+both names run the same program.
+.SH "SEE ALSO"
+.BR metadata_extractor (1),
+.BR duplicate_detector (1),
+.BR duplicate_evaluator (1),
+.BR file_organizer (1),
+.BR reporter (1),
+.BR progress_server.py (1),
+.BR filededup\-settings (5),
+.BR filededup (7)

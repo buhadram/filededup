@@ -1,0 +1,283 @@
+.\" Man page for file_renamer
+.\" Part of the filededup toolkit.
+.TH FILE_RENAMER 1 "2026-12-29" "filededup" "User Commands"
+.SH NAME
+file_renamer \- rename media files with a date prefix, optionally backfilling missing capture dates
+.SH SYNOPSIS
+.B file_renamer
+.RB [ options ]
+.br
+.B file_renamer
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B file_renamer
+renames image and video files in place by prefixing their names with a
+capture timestamp formatted as
+.RI YYYY\-MM\-DD_HH\-MM\-SS
+(e.g.,
+.IR 2026\-12\-27_20\-38\-01_IMG_1234.JPG
+becomes temporally sortable).
+If the original stem already contains a full filename timestamp token, the
+formatted date is moved first and the remaining name parts follow it; the
+result is a fixed point, so rerunning is a no\-op.
+Name collisions are resolved with
+.RI _1 ,
+.RI _2 ,
+and so on.
+.PP
+The rename date source is controlled by
+.BR \-\-date\-source :
+embedded EXIF/media capture dates by default, or filesystem creation or
+modification timestamps.
+Files without a usable date are skipped and recorded in the missing\-date
+suggestions manifest.
+With
+.B \-\-fill\-date\-from\-filename
+the tool additionally infers a capture date from a timestamp embedded in
+the filename and writes it into the file's embedded metadata using
+.BR exiftool (1)
+(temp file, read\-back verification, permissions preservation, SHA\-256
+recompute, and a recoverable hard\-link backup that is removed only after
+the catalog update commits).
+Combined with
+.B \-\-no\-rename
+it backfills dates only without renaming.
+.PP
+In LMDB mode planned operations are journaled before execution and pending
+operations from interrupted runs are reconciled at startup.
+Use
+.B \-\-dry\-run
+to record planned renames without changing any files.
+.SH OPTIONS
+.TP
+.BI \-\-storage " mode"
+Storage backend:
+.B lmdb
+(default) or
+.BR json .
+.RS
+.EX
+file_renamer \-\-storage json \-\-input inv.json \e
+    \-\-metadata meta.json \-\-output rename_ops.json \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-db " path"
+Existing LMDB catalog directory (default:
+.IR filededup.lmdb ).
+Opened existing only.
+.RS
+.EX
+file_renamer \-\-db /var/lib/filededup/photos.lmdb \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-input " path"
+Inventory manifest for JSON mode (default:
+.IR file_inventory.json ).
+.RS
+.EX
+file_renamer \-\-storage json \-\-input /tmp/inv.json \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-metadata " path"
+Metadata manifest for JSON mode (default:
+.IR file_metadata.json ).
+Supplies embedded capture dates in JSON mode.
+.RS
+.EX
+file_renamer \-\-storage json \-\-metadata /tmp/meta.json \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-output " path"
+Rename operations manifest for JSON mode (default:
+.IR rename_operations.json ).
+Ignored in LMDB mode.
+.RS
+.EX
+file_renamer \-\-storage json \-\-output /tmp/rename_ops.json \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-suggestions " path"
+Missing\-date suggestions JSON output (default:
+.IR rename_suggestions.json ).
+Lists files skipped for lack of a usable date.
+.RS
+.EX
+file_renamer \-\-suggestions /tmp/missing_dates.json \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-date\-source " src"
+Date source for the rename prefix:
+.BR embedded | filesystem\-created | filesystem\-modified
+(default: embedded).
+Filesystem sources are labeled in the operation record.
+.RS
+.EX
+file_renamer \-\-date\-source filesystem\-modified \-\-dry\-run
+.EE
+.RE
+.TP
+.B \-\-lowercase
+Lowercase the entire renamed filename, including its extension.
+.RS
+.EX
+file_renamer \-\-lowercase \-\-dry\-run
+.EE
+.RE
+.TP
+.B \-\-dry\-run
+Record planned renames (and any date backfills) without modifying files.
+.RS
+.EX
+file_renamer \-\-dry\-run
+.EE
+.RE
+.TP
+.B \-\-fill\-date\-from\-filename
+For image/video files with no embedded capture date, infer the date from
+a timestamp in the filename and write it into the file's embedded metadata
+with ExifTool, updating the catalog accordingly.
+Supported writable formats are images (.jpg .jpeg .tif .tiff .png .webp
+\&.heic .heif) and videos (.mp4 .mov .m4v .3gp).
+Requires
+.BR exiftool (1)
+on
+.BR PATH
+when not in dry\-run mode.
+.RS
+.EX
+file_renamer \-\-fill\-date\-from\-filename \-\-dry\-run
+file_renamer \-\-fill\-date\-from\-filename
+.EE
+.RE
+.TP
+.B \-\-no\-rename
+Do not rename files.
+Requires
+.B \-\-fill\-date\-from\-filename
+(renaming disabled without backfill would do nothing and is a usage
+error, exit 2).
+.RS
+.EX
+file_renamer \-\-fill\-date\-from\-filename \-\-no\-rename
+.EE
+.RE
+.TP
+.BI \-\-progress\-file " path"
+Atomically write live rename progress JSON to
+.IR path
+for monitoring with
+.BR progress_server.py (1)
+(status, files processed/total, current file, errors).
+Updates are throttled; the final update always records the completed
+status and totals.
+.RS
+.EX
+file_renamer \-\-progress\-file /tmp/rename-progress.json \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-log\-level " level"
+Log verbosity:
+.BR debug | info | warn | error
+(default: info).
+Debug level additionally logs every planned/completed/failed rename
+with its source and destination paths.
+.RS
+.EX
+file_renamer \-\-log\-level debug \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-log\-file " path"
+Append structured logs to
+.IR path
+(in addition to standard error).
+.RS
+.EX
+file_renamer \-\-log\-file ~/rename.log \-\-dry\-run
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Print usage help and exit successfully.
+.RS
+.EX
+file_renamer \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+Preview date\-prefix renames using embedded capture dates, then apply:
+.RS
+.EX
+file_renamer \-\-dry\-run
+file_renamer
+.EE
+.RE
+.PP
+Rename by filesystem modification time instead, lowercasing names:
+.RS
+.EX
+file_renamer \-\-date\-source filesystem\-modified \-\-lowercase \-\-dry\-run
+.EE
+.RE
+.PP
+Backfill missing embedded dates from filename timestamps without renaming:
+.RS
+.EX
+file_renamer \-\-fill\-date\-from\-filename \-\-no\-rename \-\-dry\-run
+file_renamer \-\-fill\-date\-from\-filename \-\-no\-rename
+.EE
+.RE
+.PP
+Backfill dates and then rename in one run (JSON mode):
+.RS
+.EX
+file_renamer \-\-storage json \-\-input inv.json \-\-metadata meta.json \e
+    \-\-output rename_ops.json \-\-suggestions /tmp/suggestions.json \e
+    \-\-fill\-date\-from\-filename \-\-lowercase \-\-db ignored.lmdb
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Renaming (or dry\-run planning) completed.
+.TP
+.B 1
+Operational failure (missing/invalid catalog, wrong storage mode inputs,
+ExifTool unavailable for backfill, or a rename/backfill failed).
+.TP
+.B 2
+Usage error: unknown argument, invalid
+.BR \-\-date\-source
+value,
+.B \-\-no\-rename
+without
+.BR \-\-fill\-date\-from\-filename ,
+or LMDB support unavailable in this build.
+.SH FILES
+.TP
+.I rename_operations.json
+Default operations manifest (JSON mode).
+.TP
+.I rename_suggestions.json
+Default missing\-date suggestions manifest.
+.TP
+.I filededup.lmdb/
+LMDB catalog updated with rename operations in LMDB mode.
+.SH NOTES
+Renames are idempotent: files already carrying the correct date prefix
+(including the optional two\-digit subsecond fraction derived from the
+filename) are left untouched.
+Parent directory timestamps are never used as a date source.
+.SH "SEE ALSO"
+.BR file_organizer (1),
+.BR metadata_extractor (1),
+.BR reporter (1),
+.BR filededup (7)

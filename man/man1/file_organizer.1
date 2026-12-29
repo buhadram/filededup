@@ -1,0 +1,206 @@
+.\" Man page for file_organizer
+.\" Part of the filededup toolkit.
+.TH FILE_ORGANIZER 1 "2026-12-29" "filededup" "User Commands"
+.SH NAME
+file_organizer \- move duplicate copies proposed by the evaluator into a review folder
+.SH SYNOPSIS
+.B file_organizer
+.RB [ options ]
+.br
+.B file_organizer
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B file_organizer
+executes the move recommendations produced by
+.BR duplicate_evaluator (1):
+every file marked with action
+.B Move
+is relocated into the review folder (organized into category
+subdirectories
+.BR images ,
+.BR videos ,
+.BR audio ,
+.BR documents ,
+and
+.BR other
+based on file extension), while keeper files stay in place.
+.B file_organizer
+never deletes files; review is done by the user afterwards.
+.PP
+Destination name collisions are resolved by appending
+.RI _1 ,
+.RI _2 ,
+and so on to the filename stem.
+Moves use an atomic rename within the same filesystem and fall back to
+copy, size verification, and source removal across filesystems.
+In LMDB mode every planned move is recorded in the operation journal
+before it is performed, and pending operations from an interrupted run are
+reconciled at startup, so partial state can be inspected and resolved
+rather than silently duplicated.
+Use
+.B \-\-dry\-run
+to record planned operations without touching any files.
+.SH OPTIONS
+.TP
+.BI \-\-storage " mode"
+Storage backend:
+.B lmdb
+(default) or
+.BR json .
+.RS
+.EX
+file_organizer \-\-storage json \-\-inventory inv.json \e
+    \-\-recommendations recs.json \-\-output ops.json \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-db " path"
+Existing LMDB catalog directory (default:
+.IR filededup.lmdb ).
+Opened existing only.
+.RS
+.EX
+file_organizer \-\-db /var/lib/filededup/photos.lmdb \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-inventory " path"
+Inventory manifest for JSON mode (default:
+.IR file_inventory.json ).
+.RS
+.EX
+file_organizer \-\-storage json \-\-inventory /tmp/inv.json \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-recommendations " path"
+Recommendations manifest for JSON mode (default:
+.IR duplicate_recommendations.json ).
+.RS
+.EX
+file_organizer \-\-storage json \e
+    \-\-recommendations /tmp/recs.json \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-review\-root " path"
+Destination review directory (default:
+.IR File_Review ,
+relative to the current directory).
+Stored in the catalog/journal as an absolute path.
+.RS
+.EX
+file_organizer \-\-review\-root /mnt/review/File_Review \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-output " path"
+Output operations manifest for JSON mode (default:
+.IR file_operations.json ).
+Ignored in LMDB mode, where operations are journaled in the catalog.
+.RS
+.EX
+file_organizer \-\-storage json \-\-output /tmp/ops.json \-\-dry\-run
+.EE
+.RE
+.TP
+.B \-\-dry\-run
+Record planned operations without moving any files.
+Always preview with this flag before a real run.
+.RS
+.EX
+file_organizer \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-log\-level " level"
+Log verbosity:
+.BR debug | info | warn | error
+(default: info).
+.RS
+.EX
+file_organizer \-\-dry\-run \-\-log\-level debug
+.EE
+.RE
+.TP
+.BI \-\-log\-file " path"
+Append structured logs to
+.IR path .
+.RS
+.EX
+file_organizer \-\-log\-file ~/organize.log
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Print usage help and exit successfully.
+.RS
+.EX
+file_organizer \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+Preview the moves that would be performed, then perform them:
+.RS
+.EX
+file_organizer \-\-dry\-run
+file_organizer
+.EE
+.RE
+.PP
+Use a review folder on the same volume as the photos, with logging:
+.RS
+.EX
+file_organizer \-\-review\-root /mnt/photos/File_Review \e
+    \-\-log\-level debug \-\-log\-file ~/organize.log \-\-dry\-run
+file_organizer \-\-review\-root /mnt/photos/File_Review
+.EE
+.RE
+.PP
+JSON mode with every manifest path explicit:
+.RS
+.EX
+file_organizer \-\-storage json \-\-db ignored.lmdb \e
+    \-\-inventory out/file_inventory.json \e
+    \-\-recommendations out/duplicate_recommendations.json \e
+    \-\-output out/file_operations.json \-\-dry\-run
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Organization completed (with
+.B \-\-dry\-run ,
+planned operations were recorded).
+.TP
+.B 1
+Operational failure (missing/invalid catalog or manifest, or a move
+failed and was recorded as a failed operation).
+.TP
+.B 2
+Usage error: unknown argument or missing option value, or LMDB support
+unavailable in this build.
+.SH FILES
+.TP
+.I File_Review/
+Default review destination (see
+.BR \-\-review\-root ).
+.TP
+.I filededup.lmdb/
+LMDB catalog updated with operation journal records in LMDB mode.
+.TP
+.I file_operations.json
+Default operations manifest (JSON mode).
+.SH NOTES
+This is the first mutating step of the workflow: files are moved, never
+deleted.
+Inspect
+.IR File_Review
+yourself before removing anything, in case the evaluator proposed a copy
+you wanted to keep.
+.SH "SEE ALSO"
+.BR duplicate_evaluator (1),
+.BR file_renamer (1),
+.BR reporter (1),
+.BR filededup (7)

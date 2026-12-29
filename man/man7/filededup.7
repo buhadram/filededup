@@ -1,0 +1,189 @@
+.\" Overview manual for the filededup toolkit
+.\" Part of the filededup toolkit.
+.TH FILEDEDUP 7 "2026-12-29" "filededup" "Miscellaneous Information Manual"
+.SH NAME
+filededup \- intelligent file deduplication toolkit overview
+.SH DESCRIPTION
+.B filededup
+is a suite of independent command\-line tools that share one LMDB catalog
+by default (JSON manifests remain supported everywhere as an alternative).
+The typical workflow is:
+.IP \(bu 2
+Create the catalog once:
+.B "filededup catalog init"
+.IP \(bu 2
+Scan and hash files:
+.BR filededup (1),
+then extract metadata:
+.BR metadata_extractor (1)
+.IP \(bu 2
+Group duplicates:
+.BR duplicate_detector (1)
+.IP \(bu 2
+Score groups and pick keepers:
+.BR duplicate_evaluator (1)
+.IP \(bu 2
+Inspect the outcome:
+.BR reporter (1),
+.BR list_duplicates.py (1),
+.BR display_metadata.py (1)
+.IP \(bu 2
+Move surplus copies to a review folder (preview first):
+.BR file_organizer (1)
+.IP \(bu 2
+Optionally rename survivors by capture date:
+.BR file_renamer (1)
+.IP \(bu 2
+Back up or migrate the catalog:
+.BR db_to_json (1),
+.BR json_to_db (1)
+.IP \(bu 2
+Monitor long scans live in a browser:
+.BR progress_server.py (1)
+.SH "LMDB VERSUS JSON MODE"
+Every tool defaults to LMDB mode and opens the existing catalog without
+creating it: a missing or invalid catalog fails with a clear error and a
+hint to run
+.B "filededup catalog init"
+first.
+JSON mode is selected per run with
+.B "\-\-storage json"
+and the same defaults for manifest paths; JSON implementations remain
+fully maintained, and catalogs can be converted in both directions with
+.BR json_to_db (1)
+and
+.BR db_to_json (1).
+Keep the catalog on local storage, never on a network share being scanned.
+.SH "TOOL SUMMARY"
+.TP
+.B filededup (1)
+Scans directories into the catalog (incremental), optionally with SHA\-256
+hashes; also
+.B catalog init
+and
+.BR "catalog check" .
+Read\-only with respect to scanned files.
+.TP
+.B metadata_extractor (1)
+Fills in EXIF/ffprobe metadata and guarantees full SHA\-256 hashes for
+completed records; resumable.
+.TP
+.B duplicate_detector (1)
+Groups exact duplicates and similar images/videos/audio; caches
+perceptual fingerprints in the catalog.
+.TP
+.B duplicate_evaluator (1)
+Weights duplicate groups and recommends keep/move/review decisions.
+Read\-only with respect to files.
+.TP
+.B file_organizer (1)
+Moves evaluator\-proposed surplus copies into a review folder by category.
+Mutating (moves only; never deletes).
+.TP
+.B file_renamer (1)
+Prefixes filenames with capture dates; can backfill missing embedded
+dates from filename timestamps.
+Mutating (rename and/or embedded\-date rewrite).
+.TP
+.B reporter (1)
+Prints summary counts, or streams every catalog file (--list\-files).
+Read\-only.
+.TP
+.B list_duplicates.py (1)
+Lists duplicate group members, or zero\-size files as bare paths.
+Read\-only.
+.TP
+.B display_metadata.py (1)
+Tabulates catalog metadata for individual files, paths, or hashes.
+Read\-only.
+.TP
+.B json_to_db (1)
+Imports legacy JSON manifests, or a canonical catalog snapshot, into LMDB.
+.TP
+.B db_to_json (1)
+Exports a consistent read\-only catalog snapshot to JSON.
+.TP
+.B benchmark_catalog (1)
+Synthetic LMDB-vs-JSON performance and heap\-stability benchmarks.
+.TP
+.B progress_server.py (1)
+Browser dashboard and JSON API for --progress\-file progress documents.
+.SH "CONFIGURATION FILES"
+.TP
+.BR filededup\-settings (5)
+Scanner roots, include/exclude patterns (globs and regexes), hashing and
+thread defaults, network filesystem mode, and logging.
+Lookup:
+.IR ${HOME}/.config/filededup/settings.json ,
+then installed settings, then built\-in defaults.
+.TP
+.BR filededup\-scoring\-rules (5)
+Evaluator weights and review gap.
+Lookup:
+.IR ./config/scoring_rules.json ,
+then installed rules, then built\-in defaults.
+.TP
+.I file_types.json
+Extension-to-category mapping used for classification; installed with the
+other configuration files.
+.SH "SAFETY CHECKLIST"
+.IP \(bu 2
+Steps up to evaluation are read\-only with respect to your files.
+.IP \(bu 2
+Always preview
+.BR file_organizer (1)
+and
+.BR file_renamer (1)
+with
+.B \-\-dry\-run
+first.
+.IP \(bu 2
+Nothing is ever deleted for you: the organizer only moves copies to the
+review folder.
+.IP \(bu 2
+Back up the catalog with
+.BR mdb_copy (1)
+(then
+.B "filededup catalog init"
+on the snapshot) or
+.BR db_to_json (1)
+before bulk operations.
+.IP \(bu 2
+Re\-running the scanner is harmless: unchanged files are skipped, changed
+files are reset to pending, and moved files keep their identity.
+.SH "SEE ALSO"
+.BR filededup (1),
+.BR metadata_extractor (1),
+.BR duplicate_detector (1),
+.BR duplicate_evaluator (1),
+.BR file_organizer (1),
+.BR file_renamer (1),
+.BR reporter (1),
+.BR list_duplicates.py (1),
+.BR display_metadata.py (1),
+.BR progress_server.py (1),
+.BR json_to_db (1),
+.BR db_to_json (1),
+.BR benchmark_catalog (1),
+.BR filededup\-settings (5),
+.BR filededup\-scoring\-rules (5),
+.BR apropos (1),
+.BR manpath (5)
+.SH NOTES
+Manual pages are installed to
+.I <prefix>/share/man
+(
+.BR CMAKE_INSTALL_MANDIR )
+by
+.B "make install"
+or
+.BR "cmake \-\-install" .
+Refresh keyword caches with
+.B "sudo mandb \-q"
+to make
+.B "man \-k filededup"
+(apropos) list these pages; direct lookups such as
+.B "man duplicate_evaluator"
+work immediately after installation.
+Preview a page straight from a source tree with
+.BI "man \-l man/man1/" tool .1

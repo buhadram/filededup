@@ -6,6 +6,8 @@
 #endif
 #include "filename_date.hpp"
 #include "hashing.hpp"
+#include "logger.hpp"
+#include "progress_writer.hpp"
 
 #include <atomic>
 #include <cctype>
@@ -787,6 +789,9 @@ void print_usage() {
         << "                                 embedded metadata (ExifTool) and the catalog\n"
         << "  --no-rename                    Do not rename files; with --fill-date-from-filename, only\n"
         << "                                 backfill missing capture dates\n"
+        << "  --progress-file <path>         Atomically write live rename progress JSON for monitoring\n"
+        << "  --log-level <level>            Log level: debug|info|warn|error (default: info)\n"
+        << "  --log-file <path>              Append logs to file\n"
         << "  -h, --help                     Show this help message\n";
 }
 
@@ -805,6 +810,9 @@ int main(int argc, char** argv) {
     bool dryrun = false;
     bool fill_date_from_filename = false;
     bool no_rename = false;
+    std::string progress_path;
+    filededup::LogLevel log_level = filededup::LogLevel::Info;
+    std::string log_file;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -848,6 +856,20 @@ int main(int argc, char** argv) {
             fill_date_from_filename = true;
         } else if (a == "--no-rename") {
             no_rename = true;
+        } else if (a == "--progress-file") {
+            if (i + 1 >= argc) { std::cerr << "Missing value for --progress-file\n"; return 2; }
+            progress_path = argv[++i];
+        } else if (a == "--log-level") {
+            if (i + 1 >= argc) { std::cerr << "Missing value for --log-level\n"; return 2; }
+            auto parsed = filededup::parse_log_level(argv[++i]);
+            if (!parsed.has_value()) {
+                std::cerr << "Invalid --log-level value (expected debug|info|warn|error)\n";
+                return 2;
+            }
+            log_level = *parsed;
+        } else if (a == "--log-file") {
+            if (i + 1 >= argc) { std::cerr << "Missing value for --log-file\n"; return 2; }
+            log_file = argv[++i];
         } else {
             std::cerr << "Unknown or incomplete argument: " << a << "\n";
             return 2;
@@ -859,6 +881,32 @@ int main(int argc, char** argv) {
                      "renaming disabled would do nothing)\n";
         return 2;
     }
+
+    filededup::Logger logger;
+    logger.set_level(log_level);
+    if (!log_file.empty()) {
+        std::string log_err;
+        if (!logger.set_file(log_file, &log_err)) {
+            std::cerr << log_err << "\n";
+            return 2;
+        }
+    }
+    filededup::ProgressWriter progress(progress_path, "file_renamer",
+                                       filededup::generate_workflow_id(), logger);
+    const auto progress_update = [&](std::size_t done, std::size_t total,
+                                     const std::string& status,
+                                     const std::string& current,
+                                     std::size_t errors, bool force) {
+        progress.update({
+            {"status", status},
+            {"counter_label", "Files Processed"},
+            {"items_done", done},
+            {"items_total", total == 0 && done == 0 ? json(nullptr) : json(total)},
+            {"current_label", "Current File"},
+            {"current_item", current},
+            {"errors", errors},
+        }, force);
+    };
 
     if (storage == StorageMode::Lmdb) {
 #ifndef FILEDEDUP_HAVE_CATALOG_STORE
@@ -906,12 +954,24 @@ int main(int argc, char** argv) {
             files.push_back(rec);
             return true;
         });
+        logger.info("renamer", "Starting rename: storage=lmdb files=" +
+                                   std::to_string(files.size()) +
+                                   " date_source=" + date_source_name +
+                                   " dry_run=" + (dryrun ? "true" : "false") +
+                                   " lowercase=" + (lowercase ? "true" : "false") +
+                                   " fill_date_from_filename=" +
+                                   (fill_date_from_filename ? "true" : "false"));
+        progress_update(0, files.size(), "renaming", "", 0, true);
 
         json suggestions = json::array();
         std::size_t renamed = 0, planned = 0, skipped = 0, failed = 0, needs_review = 0;
         std::size_t backfilled = 0, backfill_planned = 0, backfill_skipped = 0, backfill_failed = 0;
+        std::size_t processed = 0;
 
         for (const auto& orig : files) {
+            ++processed;
+            progress_update(processed, files.size(), "renaming", orig.path,
+                            failed + needs_review + backfill_failed, false);
             filededup::CatalogFileRecord rec = orig;
             // Capture date read from the file's embedded tags during Phase A;
             // Phase B uses it as the effective rename date when the catalog
@@ -1285,6 +1345,15 @@ int main(int argc, char** argv) {
                 case filededup::JournalMoveOutcome::Failed: ++failed; break;
                 case filededup::JournalMoveOutcome::NeedsReview: ++needs_review; break;
             }
+            logger.debug("renamer",
+                         std::string(outcome == filededup::JournalMoveOutcome::Planned
+                                         ? "planned rename: "
+                                     : outcome == filededup::JournalMoveOutcome::Completed
+                                         ? "renamed: "
+                                     : outcome == filededup::JournalMoveOutcome::Failed
+                                         ? "rename failed: "
+                                         : "rename needs review: ") +
+                             rec.path + " -> " + dst);
         }
 
         if (!suggestions.empty()) {
@@ -1296,10 +1365,23 @@ int main(int argc, char** argv) {
             };
             std::string write_err;
             if (!filededup::write_json_manifest(suggestions_path, smanifest, &write_err)) {
+                logger.warn("renamer", "Failed writing suggestions file: " + write_err);
                 std::cerr << "Warning: failed writing suggestions file: " << write_err << "\n";
             }
         }
 
+        const std::size_t total_errors = failed + needs_review + backfill_failed;
+        progress_update(files.size(), files.size(),
+                        total_errors == 0 ? "completed" : "completed_with_errors",
+                        "Rename complete", total_errors, true);
+        logger.info("renamer",
+                    "Rename complete: files=" + std::to_string(files.size()) +
+                        " renamed=" + std::to_string(renamed) +
+                        " planned=" + std::to_string(planned) +
+                        " skipped=" + std::to_string(skipped) +
+                        " needs_review=" + std::to_string(needs_review) +
+                        " failed=" + std::to_string(failed) +
+                        " backfilled=" + std::to_string(backfilled));
         std::cout << "Rename operations: " << files.size()
                   << " (date_source=" << date_source_name
                   << ", lowercase=" << lowercase
@@ -1347,8 +1429,19 @@ int main(int argc, char** argv) {
     // Pre-replace backups retained until the operations manifest is written.
     std::vector<fs::path> retained_backups;
     std::size_t backfilled = 0, backfill_planned = 0, backfill_skipped = 0, backfill_failed = 0;
+    const std::size_t json_total =
+        (ij.contains("files") && ij["files"].is_array()) ? ij["files"].size() : 0;
+    std::size_t json_processed = 0;
+    logger.info("renamer", "Starting rename: storage=json files=" +
+                               std::to_string(json_total) +
+                               " date_source=" + date_source_name +
+                               " dry_run=" + (dryrun ? "true" : "false"));
+    progress_update(0, json_total, "renaming", "", 0, true);
     if (ij.contains("files")) {
         for (auto& f : ij["files"]) {
+            ++json_processed;
+            progress_update(json_processed, json_total, "renaming",
+                            f.value("path", ""), backfill_failed, false);
             std::string fid = f["file_id"].get<std::string>();
             std::string path = f["path"].get<std::string>();
             json m = id2meta.count(fid) ? id2meta[fid] : json(nullptr);
@@ -1591,6 +1684,13 @@ int main(int argc, char** argv) {
             fs::remove(backup, bec);
         }
     }
+    progress_update(json_processed, json_total,
+                    backfill_failed == 0 ? "completed" : "completed_with_errors",
+                    "Rename complete", backfill_failed, true);
+    logger.info("renamer", "Rename complete: operations=" +
+                               std::to_string(ops.size()) +
+                               " backfilled=" + std::to_string(backfilled) +
+                               " backfill_failed=" + std::to_string(backfill_failed));
     std::cout << "Rename operations: " << ops.size() << " (lowercase=" << lowercase;
     if (fill_date_from_filename) {
         std::cout << ", backfilled=" << backfilled

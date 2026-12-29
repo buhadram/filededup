@@ -1,0 +1,237 @@
+.\" Man page for list_duplicates.py
+.\" Part of the filededup toolkit.
+.TH LIST_DUPLICATES.PY 1 "2026-12-29" "filededup" "User Commands"
+.SH NAME
+list_duplicates.py \- list duplicate group members or zero-size files from an LMDB catalog
+.SH SYNOPSIS
+.B list_duplicates.py
+.RB [ options ]
+.br
+.B list_duplicates.py
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B list_duplicates.py
+exports the LMDB catalog with
+.BR db_to_json (1)
+and joins
+.B duplicate_groups.member_file_ids
+to file paths, writing one group header plus indented member paths per
+group:
+.RS
+.EX
+Group 17 (exact, sha256):
+  /mnt/photos/2021/IMG_1.JPG
+  /mnt/photos/2021 backup/IMG_1.JPG
+.EE
+.RE
+.PP
+Members without a file record print as
+.RI <missing\ file_id\ N>
+and are reported in a stderr warning without aborting the listing.
+Output files are written atomically (temporary sibling file plus rename).
+.PP
+With
+.B \-\-zero\-size
+the script instead writes every catalogued file whose size is zero as one
+absolute path per line, with no headers or decoration, ready to feed to
+.BR rm (1)
+via
+.BR xargs (1);
+paths containing a newline are omitted and counted in a warning.
+.SH OPTIONS
+.TP
+.BI \-\-db " path"
+Existing LMDB catalog directory (default:
+.IR filededup.lmdb ).
+Never modified; the export step opens it read\-only.
+.RS
+.EX
+list_duplicates.py \-\-db /var/lib/filededup/photos.lmdb
+.EE
+.RE
+.TP
+.BI \-\-catalog " path"
+Interchange JSON written by the export step (default:
+.IR file_catalog.json ).
+.RS
+.EX
+list_duplicates.py \-\-catalog /tmp/snapshot.json
+.EE
+.RE
+.TP
+.BI \-\-output " path"
+Text listing to write (default:
+.IR duplicates.txt ,
+or
+.I zero_size.txt
+with
+.BR \-\-zero\-size ).
+The alias spelling
+.B \-\-out
+is accepted with the same meaning.
+.RS
+.EX
+list_duplicates.py \-\-output /tmp/duplicates.txt
+list_duplicates.py \-\-zero\-size \-\-out /tmp/zero.txt
+.EE
+.RE
+.TP
+.BI \-\-db\-to\-json " path"
+Path to the
+.B db_to_json
+executable inherited from
+.BR db_to_json (1).
+When omitted it is auto\-detected on
+.BR PATH ,
+then in
+.I build/db_to_json
+relative to the script directory, then relative to the current directory.
+.RS
+.EX
+list_duplicates.py \-\-db\-to\-json ./build/db_to_json
+.EE
+.RE
+.TP
+.BI \-\-type " type"
+Only list groups of this detection type; repeatable.
+Choices:
+.BR exact ,
+.BR similar_image ,
+.BR similar_video ,
+.BR similar_audio
+(default: all types).
+Cannot be combined with
+.BR \-\-zero\-size .
+.RS
+.EX
+list_duplicates.py \-\-type exact \-\-type similar_image
+.EE
+.RE
+.TP
+.BI \-\-limit " N"
+Stop after
+.I N
+groups (default: no limit, must be positive).
+Cannot be combined with
+.BR \-\-zero\-size .
+.RS
+.EX
+list_duplicates.py \-\-limit 5
+.EE
+.RE
+.TP
+.B \-\-zero\-size
+List zero\-size files instead of duplicate groups: one absolute path per
+line, suitable as input to
+.BR rm (1)
+via
+.BR xargs (1)
+(see
+.BR EXAMPLES ).
+Cannot be combined with
+.B \-\-type
+or
+.BR \-\-limit .
+.RS
+.EX
+list_duplicates.py \-\-zero\-size
+.EE
+.RE
+.TP
+.B \-\-quiet
+Suppress the stdout summary.
+.RS
+.EX
+list_duplicates.py \-\-quiet \-\-output duplicates.txt
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Show the argument help message and exit successfully.
+.RS
+.EX
+list_duplicates.py \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+List every duplicate group for the default catalog:
+.RS
+.EX
+list_duplicates.py
+.EE
+.RE
+.PP
+Only the first five exact groups, written to a custom file:
+.RS
+.EX
+list_duplicates.py \-\-type exact \-\-limit 5 \-\-output /tmp/top5.txt
+.EE
+.RE
+.PP
+Point at a non\-default catalog, snapshot, and exporter:
+.RS
+.EX
+list_duplicates.py \-\-db photos.lmdb \-\-catalog snap.json \e
+    \-\-db\-to\-json /usr/local/bin/db_to_json \-\-quiet
+.EE
+.RE
+.PP
+Zero\-size cleanup, reviewed interactively (deliberately uses
+.B rm \-i
+so each deletion is confirmed):
+.RS
+.EX
+list_duplicates.py \-\-zero\-size
+xargs \-d '\en' \-r \-a zero_size.txt rm \-i \-\-
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Listing written successfully (unresolved member ids, if any, are warnings
+on standard error).
+.TP
+.B 1
+Operational failure (catalog not found, exporter not found or failed, or
+the export is not a valid catalog interchange document).
+.TP
+.B 2
+Usage error (unknown argument, non\-positive
+.BR \-\-limit ,
+empty
+.BR \-\-output ,
+or
+.B \-\-zero\-size
+combined with
+.B \-\-type
+or
+.BR \-\-limit ).
+.SH FILES
+.TP
+.I filededup.lmdb/
+LMDB catalog exported read\-only.
+.TP
+.I file_catalog.json
+Interchange snapshot written by the export step.
+.TP
+.I duplicates.txt
+Default duplicate listing output.
+.TP
+.I zero_size.txt
+Default zero\-size listing output with
+.BR \-\-zero\-size .
+.SH NOTES
+Legacy relative paths stored by older organizer runs are absolutized
+against the current directory when displayed.
+Run
+.BR duplicate_detector (1)
+first if
+.I duplicates.txt
+is empty.
+.SH "SEE ALSO"
+.BR db_to_json (1),
+.BR reporter (1),
+.BR duplicate_detector (1),
+.BR xargs (1),
+.BR filededup (7)

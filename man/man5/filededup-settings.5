@@ -1,0 +1,289 @@
+.\" Man page for filededup scanner settings
+.\" Part of the filededup toolkit.
+.TH FILEDEDUP-SETTINGS 5 "2026-12-29" "filededup" "File Formats Manual"
+.SH NAME
+filededup-settings \- scanner settings file format for filededup(1)
+.SH DESCRIPTION
+The scanner settings file is a JSON object that configures
+.BR filededup (1):
+scan roots, include/exclude patterns, hashing/thread defaults, network
+filesystem behavior, retry tuning, and logging.
+It also serves as the source of the installed default
+.IR /usr/local/etc/filededup/settings.json
+(repository copy:
+.IR config/settings.json ).
+.SH "FILE LOCATION AND LOOKUP"
+When
+.B filededup
+is run without
+.BR \-\-config ,
+the lookup order is:
+.IP \(bu 2
+.IR ${HOME}/.config/filededup/settings.json
+(per\-user override; skipped if
+.B HOME
+is unset or empty),
+.IP \(bu 2
+.I <installation\ root>/etc/filededup/settings.json ,
+resolved relative to the executable location (default
+.IR /usr/local/etc/filededup/settings.json ;
+the configure\-time sysconfdir compiled into the binary is a fallback),
+.IP \(bu 2
+built\-in defaults if neither file exists.
+.PP
+The process current working directory is
+.B not
+searched (there is no
+.I ./config/settings.json
+fallback).
+An explicitly named file
+.RB ( \-\-config )
+that is missing is an error, and so is any existing candidate that is
+malformed JSON, has invalid field types, or contains invalid patterns:
+the scanner exits with status 2 naming the file and error, without falling
+through to the next candidate.
+Unknown keys are ignored (except the obsolete
+.B ignore_eadir
+key, which logs a warning; see
+.BR NOTES ).
+.PP
+Only fields present in the JSON object override the built\-in defaults;
+array fields such as
+.B exclude_patterns
+replace the built\-in array wholesale.
+.SH FIELDS
+.TP
+.BI roots
+.RI [ string... ]
+Directories to scan when no positional roots are given on the command
+line (default: [\".\"]).
+Positional CLI roots override this list.
+.TP
+.BI exclude_patterns
+.RI [ string... ]
+Patterns for entries to skip.
+See
+.BR "PATTERNS" .
+A match on a directory prunes its whole subtree.
+Built\-in default:
+.BR .git ,
+.BR build ,
+.BR node_modules ,
+.BR *.tmp ,
+.BR cache ,
+and
+.BR @eaDir .
+.TP
+.BI include_patterns
+.RI [ string... ]
+Patterns restricting which regular files are inventoried, applied after
+exclusion (default: [] includes every non\-excluded file).
+Include patterns never prune directories.
+.TP
+.BI follow_symlinks
+Boolean (default: false).
+Follow symbolic links during traversal.
+.TP
+.BI network_fs_mode
+String:
+.BR auto | on | off
+(default: auto).
+See the
+.B \-\-network\-fs
+option in
+.BR filededup (1).
+.TP
+.BI stat_sync
+String:
+.BR default | dont\-sync | force\-sync
+(default: default).
+See the
+.B \-\-stat\-sync
+option in
+.BR filededup (1).
+.TP
+.BI io_retries
+Non\-negative integer (default: 3).
+Transient I/O retries on network roots.
+.TP
+.BI io_retry_delay_ms
+Non\-negative integer (default: 100).
+Initial retry backoff delay in milliseconds.
+.TP
+.BI compute_hash
+Boolean (default: true).
+Set false for metadata\-only scans; the
+.B \-\-no\-hash
+command\-line flag overrides this per run.
+.TP
+.BI threads
+Non\-negative integer (default: 0).
+0 means auto: resolved once to
+.BR max(1,\ CPU\ threads\ -\ 1)
+local hashing workers (network files always use 1).
+A value >= 1 fixes the local worker count.
+The
+.B \-\-threads
+command\-line flag instead requires >= 1.
+.TP
+.BI output_path
+String (default:
+.IR file_inventory.json ).
+JSON\-mode manifest path.
+.TP
+.BI progress_file
+String (default: empty).
+Live progress JSON path, same as
+.BR \-\-progress\-file .
+.TP
+.BI workflow_id
+String (default: empty, generated at startup).
+Recorded workflow identifier.
+.TP
+.BI log_level
+String:
+.BR debug | info | warn | error
+(default: info).
+.TP
+.BI log_file
+String (default: empty).
+Append structured logs to this file.
+.TP
+.BI review_root
+String (default:
+.IR File_Review ).
+Default review destination for the organizer step.
+.SH PATTERNS
+Patterns are JSON strings matched against each entry's filename and its
+.BR /\-separated
+relative path.
+Plain patterns are case\-sensitive globs supporting
+.B *
+(zero or more characters, full\-string match) and
+.B ?
+(single character).
+Prefixes (case\-sensitive, only at the start of the pattern) select other
+engines:
+.TP 4
+.BI glob: pattern
+Explicit glob; required when a literal glob begins with
+.BR re: ,
+.BR regex: ,
+.BR ire: ,
+or
+.BR iregex: .
+.TP 4
+.BI re: regex
+Case\-sensitive ECMAScript regular expression, unanchored search
+.RB ( std::regex_search );
+anchor with
+.B ^
+and
+.B $
+for exact matches.
+.TP 4
+.BI regex: regex
+Alias of
+.BR re: .
+.TP 4
+.BI ire: regex
+Case\-insensitive ECMAScript regular expression search.
+.TP 4
+.BI iregex: regex
+Alias of
+.BR ire: .
+.PP
+All patterns are compiled once and validated when the file is loaded:
+empty patterns and empty expressions after a prefix (e.g. "\fBre:\fR") are
+rejected, and invalid regexes report the field name, index, and pattern.
+Backslashes must be JSON\-escaped (write
+.BR \\e
+in the file for one literal backslash in the regex).
+.SH EXAMPLES
+.PP
+Installed default settings (abbreviated):
+.RS
+.EX
+{
+  "roots": ["."],
+  "exclude_patterns": [".git", "build", "node_modules",
+                       "*.tmp", "cache", "@eaDir"],
+  "include_patterns": [],
+  "follow_symlinks": false,
+  "network_fs_mode": "auto",
+  "stat_sync": "default",
+  "io_retries": 3,
+  "io_retry_delay_ms": 100,
+  "compute_hash": true,
+  "threads": 0,
+  "log_level": "info",
+  "log_file": "",
+  "review_root": "File_Review"
+}
+.EE
+.RE
+.PP
+Per\-user override keeping @eaDir, excluding a recycle bin by regex, and
+including only JPEG/HEIC images case\-insensitively:
+.RS
+.EX
+{
+  "exclude_patterns": ["@eaDir", "regex:(^|/)#recycle(/|$)"],
+  "include_patterns": ["ire:\\\\.(jpe?g|heic)$"],
+  "compute_hash": true,
+  "threads": 0
+}
+.EE
+.RE
+.PP
+Opt in to scanning Synology metadata by removing
+.B @eaDir
+from the list (hashing off persistently, two workers):
+.RS
+.EX
+{
+  "exclude_patterns": [".git", "build", "node_modules", "*.tmp", "cache"],
+  "compute_hash": false,
+  "threads": 2
+}
+.EE
+.RE
+.SH NOTES
+.BR cache )
+prunes a directory named
+.BR cache ,
+while
+.B cache/*
+does not prune the directory itself; it only matches entries below it.
+.PP
+The obsolete
+.B ignore_eadir
+key is no longer read.
+If it is present, the scanner logs a warning that the key is ignored and
+.B @eaDir
+is excluded only when it appears in
+.BR exclude_patterns .
+An older file combining
+.B "ignore_eadir": true
+with a short custom exclude list therefore stops protecting
+.BR @eaDir ;
+merge
+.B @eaDir
+into
+.B exclude_patterns
+to keep the protection.
+.PP
+Root exclusion tests each filename component of an explicit scan root
+(empty, ".", and "/" components never match), never the absolute root
+string, so multi\-component regexes such as
+.B re:photos/@eaDir
+do not exclude a root by accident.
+.PP
+Installing overwrites the system\-wide file at
+.IR <prefix>/etc/filededup/settings.json ;
+keep edits there merged across installs, or put per\-user overrides in
+.IR ${HOME}/.config/filededup/settings.json .
+.SH "SEE ALSO"
+.BR filededup (1),
+.BR filededup\-scoring\-rules (5),
+.BR filededup (7)

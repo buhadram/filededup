@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(CTest)
 include(GNUInstallDirs)
 find_package(Threads REQUIRED)
+find_package(Python3 COMPONENTS Interpreter QUIET)
 find_package(OpenSSL QUIET)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
@@ -19,6 +20,51 @@ if(NOT LMDB_FOUND)
         set(LMDB_INCLUDE_DIRS ${LMDB_INCLUDE_DIR})
         set(LMDB_LIBRARIES ${LMDB_LIBRARY})
     endif()
+endif()
+
+# Regenerate README.txt from the authoritative README.md on every build
+# (make / cmake --build) whenever the input changes. Pandoc is preferred
+# when installed on the host; otherwise fall back to the in-tree
+# misc/markdown_to_text.py converter (kept in the repo either way).
+find_program(PANDOC_EXECUTABLE NAMES pandoc)
+if(PANDOC_EXECUTABLE)
+    add_custom_command(
+        OUTPUT ${CMAKE_SOURCE_DIR}/README.txt
+        COMMAND ${PANDOC_EXECUTABLE}
+            --from=markdown
+            --to=ansi
+            --reference-links
+            --wrap=auto
+            --columns=80
+            --output=${CMAKE_SOURCE_DIR}/README.txt
+            ${CMAKE_SOURCE_DIR}/README.md
+        COMMAND sed -i
+            -e [=[s/\x1b\][^\x07\x1b]*\(\x07\|\x1b\\\)//g]=]
+            -e [=[s/\x1b\[[0-9;]*[A-Za-z]//g]=]
+            -e "s/[[:space:]]*$//"
+            ${CMAKE_SOURCE_DIR}/README.txt
+        DEPENDS ${CMAKE_SOURCE_DIR}/README.md
+        COMMENT "Generating README.txt from README.md (pandoc)"
+        VERBATIM
+    )
+    add_custom_target(generate_readme_txt ALL
+        DEPENDS ${CMAKE_SOURCE_DIR}/README.txt
+    )
+elseif(Python3_Interpreter_FOUND)
+    add_custom_command(
+        OUTPUT ${CMAKE_SOURCE_DIR}/README.txt
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/misc/markdown_to_text.py
+            ${CMAKE_SOURCE_DIR}/README.md
+            ${CMAKE_SOURCE_DIR}/README.txt
+        DEPENDS ${CMAKE_SOURCE_DIR}/README.md
+                ${CMAKE_SOURCE_DIR}/misc/markdown_to_text.py
+        COMMENT "Generating README.txt from README.md (misc/markdown_to_text.py)"
+        VERBATIM
+    )
+    add_custom_target(generate_readme_txt ALL
+        DEPENDS ${CMAKE_SOURCE_DIR}/README.txt
+    )
 endif()
 
 add_library(filededup_hashing STATIC
@@ -218,6 +264,11 @@ if(BUILD_TESTING)
     gtest_discover_tests(filededup_tests)
     gtest_discover_tests(test_duplicates)
 
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME ManPages
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_manpages.py)
+    endif()
+
     if(HAVE_CATALOG_STORE)
         target_link_libraries(filededup_tests PRIVATE catalog_store operation_journal)
         target_compile_definitions(filededup_tests PRIVATE
@@ -306,4 +357,44 @@ install(FILES
     schemas/duplicates.schema.json
     schemas/catalog.schema.json
     DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/schemas
+)
+# Example of the runtime-generated missing-date suggestions document
+# (file_renamer writes the real one to --suggestions, default
+# ./rename_suggestions.json; this installed copy is format reference only).
+install(FILES
+    examples/rename_suggestions.json
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/examples
+)
+install(FILES
+    man/man1/filededup.1
+    man/man1/metadata_extractor.1
+    man/man1/duplicate_detector.1
+    man/man1/duplicate_evaluator.1
+    man/man1/file_organizer.1
+    man/man1/file_renamer.1
+    man/man1/reporter.1
+    man/man1/display_metadata.py.1
+    man/man1/display_metadata.1
+    man/man1/list_duplicates.py.1
+    man/man1/list_duplicates.1
+    man/man1/progress_server.py.1
+    man/man1/progress_server.1
+    DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
+)
+if(HAVE_CATALOG_STORE)
+    install(FILES
+        man/man1/json_to_db.1
+        man/man1/db_to_json.1
+        man/man1/benchmark_catalog.1
+        DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
+    )
+endif()
+install(FILES
+    man/man5/filededup-settings.5
+    man/man5/filededup-scoring-rules.5
+    DESTINATION ${CMAKE_INSTALL_MANDIR}/man5
+)
+install(FILES
+    man/man7/filededup.7
+    DESTINATION ${CMAKE_INSTALL_MANDIR}/man7
 )
