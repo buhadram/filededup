@@ -4,6 +4,56 @@ Modular C++20 CLI tools for scanning, extracting metadata, detecting exact/simil
 
 > **Storage migration status:** **Phases M0–M5 are complete.** All 7 C++ tools (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`) and `tools/display_metadata.py` now default to `--storage lmdb` (`--db filededup.lmdb`, opening existing catalogs only) with `--storage json` retained for legacy manifests, plus `db_to_json` and `json_to_db` (legacy imports and the `--catalog` interchange import), `filededup catalog check`, `benchmark_catalog`, CI (`.github/workflows/ci.yml`), and measured 10k/100k/1M benchmarks (`reports/m4_benchmark_report.md`).
 
+## Table of Contents
+
+- [Prerequisites & Setup](#prerequisites--setup)
+  - [Ubuntu / Debian / Linux Mint](#ubuntu--debian--linux-mint)
+- [Build & Test](#build--test)
+  - [LMDB Catalog Notes](#lmdb-catalog-notes)
+- [Installation (Linux)](#installation-linux)
+  - [Installed Directory Layout](#installed-directory-layout)
+  - [Verify Installation](#verify-installation)
+  - [Docker on Synology DS923+](#docker-on-synology-ds923)
+  - [Custom Prefix & Staged Install](#custom-prefix--staged-install)
+  - [Uninstall](#uninstall)
+- [Step-by-Step for Beginners](#step-by-step-for-beginners)
+  - [Step 1: Install and build (one time)](#step-1-install-and-build-one-time)
+  - [Step 2: Create the catalog (one time)](#step-2-create-the-catalog-one-time)
+  - [Step 3: Scan your folders](#step-3-scan-your-folders)
+  - [Step 4: (Recommended) Extract metadata](#step-4-recommended-extract-metadata)
+  - [Step 5: Find duplicates](#step-5-find-duplicates)
+  - [Step 6: Look at what was found](#step-6-look-at-what-was-found)
+  - [Step 7: Decide which copy to keep](#step-7-decide-which-copy-to-keep)
+  - [Step 8: Move the extra copies to a review folder ⚠️](#step-8-move-the-extra-copies-to-a-review-folder-)
+  - [Step 9: (Optional) Rename files by date ⚠️](#step-9-optional-rename-files-by-date-)
+  - [Safety checklist](#safety-checklist)
+- [Tools and Parameters](#tools-and-parameters)
+  - [Which tool does what](#which-tool-does-what)
+  - [Optional: live progress monitoring](#optional-live-progress-monitoring)
+  - [Optional short name: filescanner](#optional-short-name-filescanner)
+  - [1. File Scanner (build/filededup)](#1-file-scanner-buildfilededup)
+    - [Include and exclude patterns](#include-and-exclude-patterns)
+  - [2. Metadata Extractor (build/metadata_extractor)](#2-metadata-extractor-buildmetadata_extractor)
+  - [JSON-to-LMDB Import Utility (build/json_to_db)](#json-to-lmdb-import-utility-buildjson_to_db)
+  - [Catalog Interchange (build/db_to_json, build/json_to_db --catalog)](#catalog-interchange-builddb_to_json-buildjson_to_db---catalog)
+  - [Benchmark Harness (build/benchmark_catalog)](#benchmark-harness-buildbenchmark_catalog)
+  - [3. Duplicate Detector (build/duplicate_detector)](#3-duplicate-detector-buildduplicate_detector)
+  - [4. Duplicate Evaluator (build/duplicate_evaluator)](#4-duplicate-evaluator-buildduplicate_evaluator)
+  - [5. File Organizer (build/file_organizer)](#5-file-organizer-buildfile_organizer)
+  - [6. File Renamer (build/file_renamer)](#6-file-renamer-buildfile_renamer)
+  - [7. Reporter (build/reporter)](#7-reporter-buildreporter)
+  - [Listing duplicate groups (tools/list_duplicates.py)](#listing-duplicate-groups-toolslist_duplicatespy)
+    - [Listing zero-size files (for deletion with rm)](#listing-zero-size-files-for-deletion-with-rm)
+- [Metadata Display](#metadata-display)
+- [Live Progress Monitor](#live-progress-monitor)
+  - [Start the server and scanner](#start-the-server-and-scanner)
+  - [Monitor duplicate detection](#monitor-duplicate-detection)
+  - [Access the monitor](#access-the-monitor)
+  - [API response](#api-response)
+  - [Server options and remote access](#server-options-and-remote-access)
+  - [Known limitations](#known-limitations)
+
+
 ## Prerequisites & Setup
 
 ### Ubuntu / Debian / Linux Mint
