@@ -32,12 +32,17 @@ if(PANDOC_EXECUTABLE)
         OUTPUT ${CMAKE_SOURCE_DIR}/README.txt
         COMMAND ${PANDOC_EXECUTABLE}
             --from=markdown
-            --to=plain
+            --to=ansi
+            --reference-links
             --wrap=auto
             --columns=80
             --output=${CMAKE_SOURCE_DIR}/README.txt
             ${CMAKE_SOURCE_DIR}/README.md
-        COMMAND sed -i "s/[[:space:]]*$//" ${CMAKE_SOURCE_DIR}/README.txt
+        COMMAND sed -i
+            -e [=[s/\x1b\][^\x07\x1b]*\(\x07\|\x1b\\\)//g]=]
+            -e [=[s/\x1b\[[0-9;]*[A-Za-z]//g]=]
+            -e "s/[[:space:]]*$//"
+            ${CMAKE_SOURCE_DIR}/README.txt
         DEPENDS ${CMAKE_SOURCE_DIR}/README.md
         COMMENT "Generating README.txt from README.md (pandoc)"
         VERBATIM
