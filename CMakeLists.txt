@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(CTest)
 include(GNUInstallDirs)
 find_package(Threads REQUIRED)
+find_package(Python3 COMPONENTS Interpreter QUIET)
 find_package(OpenSSL QUIET)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
@@ -19,6 +20,25 @@ if(NOT LMDB_FOUND)
         set(LMDB_INCLUDE_DIRS ${LMDB_INCLUDE_DIR})
         set(LMDB_LIBRARIES ${LMDB_LIBRARY})
     endif()
+endif()
+
+# Regenerate README.txt from the authoritative README.md on every build
+# (make / cmake --build) whenever either file changes.
+if(Python3_Interpreter_FOUND)
+    add_custom_command(
+        OUTPUT ${CMAKE_SOURCE_DIR}/README.txt
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/misc/markdown_to_text.py
+            ${CMAKE_SOURCE_DIR}/README.md
+            ${CMAKE_SOURCE_DIR}/README.txt
+        DEPENDS ${CMAKE_SOURCE_DIR}/README.md
+                ${CMAKE_SOURCE_DIR}/misc/markdown_to_text.py
+        COMMENT "Generating README.txt from README.md (misc/markdown_to_text.py)"
+        VERBATIM
+    )
+    add_custom_target(generate_readme_txt ALL
+        DEPENDS ${CMAKE_SOURCE_DIR}/README.txt
+    )
 endif()
 
 add_library(filededup_hashing STATIC
@@ -218,7 +238,6 @@ if(BUILD_TESTING)
     gtest_discover_tests(filededup_tests)
     gtest_discover_tests(test_duplicates)
 
-    find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME ManPages
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_manpages.py)

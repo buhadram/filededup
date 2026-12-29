@@ -6,8 +6,9 @@ Usage (from the repository root):
     python3 misc/markdown_to_text.py README.md README.txt
 
 README.md is the authoritative document; README.txt is always a product
-of it, never the other way around. Regenerate README.txt whenever
-README.md changes:
+of it, never the other way around. The build regenerates README.txt on
+every build (make / cmake --build) whenever README.md or this script
+changes; run it by hand with:
 
     python3 misc/markdown_to_text.py
 
