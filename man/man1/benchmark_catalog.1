@@ -1,0 +1,174 @@
+.\" Man page for benchmark_catalog
+.\" Part of the filededup toolkit.
+.TH BENCHMARK_CATALOG 1 "2026-12-29" "filededup" "User Commands"
+.SH NAME
+benchmark_catalog \- benchmark LMDB catalog operations against a JSON baseline on synthetic data
+.SH SYNOPSIS
+.B benchmark_catalog
+.RB [ options ]
+.br
+.B benchmark_catalog
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B benchmark_catalog
+is a developer/operator benchmarking tool.
+It generates synthetic catalogs (file records, metadata, fingerprints,
+duplicate groups) at configurable row counts inside a scratch work
+directory, then times LMDB operations (bulk import, point lookups by path
+and by SHA\-256, duplicate\-detector cached runs with cold/warm passes)
+against a JSON DOM baseline, checks JSON-to-LMDB parity and repeated\-run
+stability, verifies catalog integrity, and samples heap growth across
+repeated warm passes.
+Each run also records environment telemetry (kernel, CPU model, memory,
+storage device class, and mount information for the work directory).
+The tool never touches a production catalog; all artifacts live under
+.BR \-\-work\-dir
+and are removed afterwards unless
+.B \-\-keep
+is given.
+.SH OPTIONS
+.TP
+.BI \-\-sizes " csv"
+Comma\-separated row counts to benchmark (default:
+.IR 10000,100000,1000000 ;
+every value must be >= 1).
+.RS
+.EX
+benchmark_catalog \-\-sizes 500,10000,100000
+.EE
+.RE
+.TP
+.BI \-\-work\-dir " path"
+Temporary directory for benchmark artifacts (default:
+.IR ./bench_tmp ).
+Created if missing.
+.RS
+.EX
+benchmark_catalog \-\-work\-dir /tmp/bench-run-1
+.EE
+.RE
+.TP
+.BI \-\-lookups " N"
+Point lookups per measurement phase (default: 10000, must be >= 1).
+.RS
+.EX
+benchmark_catalog \-\-lookups 200
+.EE
+.RE
+.TP
+.BI \-\-json\-max\-rows " N"
+Max rows for the JSON DOM baseline (default: 100000, must be >= 0).
+Sizes above this cap skip the JSON baseline comparison.
+.RS
+.EX
+benchmark_catalog \-\-json\-max\-rows 0
+.EE
+.RE
+.TP
+.BI \-\-detector\-max\-rows " N"
+Max rows for the cached LMDB duplicate\-detector benchmark (default:
+100000); 0 disables that phase (must be >= 0).
+.RS
+.EX
+benchmark_catalog \-\-detector\-max\-rows 0 \-\-sizes 10000
+.EE
+.RE
+.TP
+.BI \-\-heap\-iterations " N"
+Repeated warm passes used for heap\-stability sampling (default: 3,
+must be >= 1).
+.RS
+.EX
+benchmark_catalog \-\-heap\-iterations 5 \-\-sizes 10000
+.EE
+.RE
+.TP
+.BI \-\-output " path"
+Write a JSON benchmark report to
+.IR path .
+.RS
+.EX
+benchmark_catalog \-\-output bench.json
+.EE
+.RE
+.TP
+.BI \-\-markdown " path"
+Write a Markdown benchmark report to
+.IR path .
+.RS
+.EX
+benchmark_catalog \-\-markdown bench.md
+.EE
+.RE
+.TP
+.B \-\-keep
+Keep generated LMDB/JSON artifacts under the work directory after the run
+instead of deleting them.
+.RS
+.EX
+benchmark_catalog \-\-keep \-\-work\-dir /tmp/bench-keep
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Print usage help and exit successfully.
+.RS
+.EX
+benchmark_catalog \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+Quick smoke benchmark at small sizes:
+.RS
+.EX
+benchmark_catalog \-\-sizes 500 \-\-lookups 200 \-\-json\-max\-rows 500 \e
+    \-\-work\-dir /tmp/bench-smoke
+.EE
+.RE
+.PP
+Full default sweep with JSON and Markdown reports:
+.RS
+.EX
+benchmark_catalog \-\-output bench_results.json \e
+    \-\-markdown bench_results.md
+.EE
+.RE
+.PP
+LMDB\-only comparison (JSON baseline disabled), keeping artifacts for
+inspection:
+.RS
+.EX
+benchmark_catalog \-\-sizes 100000,1000000 \-\-json\-max\-rows 0 \e
+    \-\-detector\-max\-rows 100000 \-\-heap\-iterations 5 \e
+    \-\-work\-dir /tmp/bench-large \-\-keep \-\-output /tmp/bench-large.json
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Benchmark completed; check
+.BR parity_ok
+and
+.B integrity_ok
+in the report for correctness signals.
+.TP
+.B 1
+Operational failure (work directory cannot be created, or a benchmark
+phase failed to run).
+.TP
+.B 2
+Usage error: unknown option or option value out of range.
+.SH FILES
+.TP
+.I ./bench_tmp/
+Default scratch directory for generated catalogs and manifests.
+.SH NOTES
+Benchmarks evict OS page cache between cold measurements; run on an idle
+machine for reproducible numbers and keep the work directory on the same
+storage class as the production catalog.
+A successful run does not modify any existing catalog.
+.SH "SEE ALSO"
+.BR db_to_json (1),
+.BR json_to_db (1),
+.BR filededup (7)

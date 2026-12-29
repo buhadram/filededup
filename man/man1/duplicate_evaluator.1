@@ -1,0 +1,222 @@
+'\" t
+.\" Man page for duplicate_evaluator
+.\" Part of the filededup toolkit.
+.TH DUPLICATE_EVALUATOR 1 "2026-12-29" "filededup" "User Commands"
+.SH NAME
+duplicate_evaluator \- score duplicate groups and recommend files to keep or move
+.SH SYNOPSIS
+.B duplicate_evaluator
+.RB [ options ]
+.br
+.B duplicate_evaluator
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B duplicate_evaluator
+reads duplicate file groups produced by
+.BR duplicate_detector (1),
+computes a weighted quality score for every member file in each group, and
+emits a recommendation specifying which copy to keep and which copies are
+candidates to move to a review folder with
+.BR file_organizer (1).
+.B duplicate_evaluator
+never moves, renames, or deletes files on disk.
+.PP
+In the default LMDB storage mode (\fB\-\-storage lmdb\fR) the tool opens an
+existing catalog, reads the duplicate groups, file records, and media
+metadata, and replaces the recommendations table in a single write
+transaction.
+In JSON mode (\fB\-\-storage json\fR) it reads JSON manifests and writes a
+recommendations manifest.
+.PP
+Each member file is scored on a 0\-100 scale using seven weighted criteria
+(see
+.BR filededup\-scoring\-rules (5)).
+The highest\-scoring member is kept.
+For exact groups the rest are proposed for moving; for non\-exact groups
+whose top two scores differ by at most
+.I review_score_gap
+the decision is
+.B REVIEW
+and no files are proposed for moving.
+Similarity groups are reported as
+.BR POSSIBLE_DUPLICATE .
+.PP
+Score factors:
+.TS
+tab (@);
+lb lb
+l r.
+Factor@Default Weight
+_
+metadata_completeness@0.30
+original_date@0.20
+resolution@0.20
+format_quality@0.10
+information_richness@0.10
+filesystem_timestamp@0.05
+filename_quality@0.05
+.TE
+.PP
+Format quality is tiered by extension: RAW (.raw .dng .cr2 .nef) 100,
+PNG/TIFF 90, FLAC/WAV 90, MP4/MOV/MKV/PDF 80, JPEG/MP3 70, other 50.
+Filename quality is 85 for descriptive names (60 for names containing
+IMG_ or DSC), plus 10 when the filename is longer than 20 characters
+(capped at 100).
+.SH OPTIONS
+.TP
+.BI \-\-storage " mode"
+Storage backend:
+.B lmdb
+(default) or
+.BR json .
+.RS
+.EX
+duplicate_evaluator \-\-storage json \-\-groups duplicate_groups.json \e
+    \-\-inventory file_inventory.json \-\-metadata file_metadata.json \e
+    \-\-output duplicate_recommendations.json
+.EE
+.RE
+.TP
+.BI \-\-db " path"
+Existing LMDB catalog directory (default:
+.IR filededup.lmdb ).
+Used only in LMDB mode; the catalog is never created implicitly.
+.RS
+.EX
+duplicate_evaluator \-\-db /var/lib/filededup/photos.lmdb
+.EE
+.RE
+.TP
+.BI \-\-groups " path"
+Duplicate groups manifest for JSON mode (default:
+.IR duplicate_groups.json ).
+.RS
+.EX
+duplicate_evaluator \-\-storage json \-\-groups /tmp/groups.json
+.EE
+.RE
+.TP
+.BI \-\-inventory " path"
+Inventory manifest for JSON mode (default:
+.IR file_inventory.json ).
+Maps file ids to paths and sizes.
+.RS
+.EX
+duplicate_evaluator \-\-storage json \-\-inventory /tmp/inv.json
+.EE
+.RE
+.TP
+.BI \-\-metadata " path"
+Metadata manifest for JSON mode (default:
+.IR file_metadata.json ).
+Files without metadata records score zero on metadata completeness,
+original date, and resolution.
+.RS
+.EX
+duplicate_evaluator \-\-storage json \-\-metadata /tmp/meta.json
+.EE
+.RE
+.TP
+.BI \-\-config " path"
+Scoring rules JSON (see
+.BR filededup\-scoring\-rules (5)).
+When omitted, lookup order is:
+.IR ./config/scoring_rules.json ,
+then the installed rules resolved relative to the executable location
+(default
+.IR /usr/local/etc/filededup/scoring_rules.json ;
+the configure\-time sysconfdir is a fallback),
+then built\-in default weights if neither file exists.
+A missing or malformed file silently falls back to the next source.
+.RS
+.EX
+duplicate_evaluator \-\-config ~/my_scoring_rules.json
+.EE
+.RE
+.TP
+.BI \-\-output " path"
+Output recommendations manifest for JSON mode (default:
+.IR duplicate_recommendations.json ).
+Ignored in LMDB mode, where recommendations are stored in the catalog.
+.RS
+.EX
+duplicate_evaluator \-\-storage json \-\-output /tmp/recs.json
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Print usage help and exit successfully.
+.RS
+.EX
+duplicate_evaluator \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+Evaluate duplicates in the default LMDB catalog using the default scoring
+rules:
+.RS
+.EX
+duplicate_evaluator
+.EE
+.RE
+.PP
+Evaluate a specific catalog with a repository scoring rules file:
+.RS
+.EX
+duplicate_evaluator \-\-db photos.lmdb \-\-config config/scoring_rules.json
+.EE
+.RE
+.PP
+Run in JSON mode specifying every manifest path explicitly:
+.RS
+.EX
+duplicate_evaluator \-\-storage json \e
+    \-\-groups out/duplicate_groups.json \e
+    \-\-inventory out/file_inventory.json \e
+    \-\-metadata out/file_metadata.json \e
+    \-\-config config/scoring_rules.json \e
+    \-\-output out/duplicate_recommendations.json
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Evaluation completed and recommendations were written.
+.TP
+.B 1
+Operational failure (missing/invalid LMDB catalog, LMDB write transaction
+failure, or output write failure).
+.TP
+.B 2
+Usage error: unknown argument, missing option value, or LMDB support
+unavailable in this build.
+.SH FILES
+.TP
+.I ./config/scoring_rules.json
+First scoring rules candidate when
+.B \-\-config
+is omitted (see
+.BR filededup\-scoring\-rules (5)).
+.TP
+.I <prefix>/etc/filededup/scoring_rules.json
+Installed scoring rules fallback (default
+.IR /usr/local/etc/filededup/scoring_rules.json ),
+resolved relative to the executable location.
+.TP
+.I filededup.lmdb/
+LMDB catalog read and updated in LMDB mode.
+.SH NOTES
+Recommendations are advisory only.
+Always preview the subsequent
+.BR file_organizer (1)
+run with its
+.B \-\-dry\-run
+option before moving any files.
+.SH "SEE ALSO"
+.BR filededup (1),
+.BR duplicate_detector (1),
+.BR file_organizer (1),
+.BR reporter (1),
+.BR filededup\-scoring\-rules (5),
+.BR filededup (7)

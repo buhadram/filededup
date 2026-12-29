@@ -1,0 +1,123 @@
+.\" Man page for db_to_json
+.\" Part of the filededup toolkit.
+.TH DB_TO_JSON 1 "2026-12-29" "filededup" "User Commands"
+.SH NAME
+db_to_json \- export a consistent LMDB catalog snapshot to a versioned JSON document
+.SH SYNOPSIS
+.B db_to_json
+.RB [ [\-\-]db
+.IR catalog.lmdb ]
+.RB [ [\-\-]output
+.IR file_catalog.json ]
+.br
+.B db_to_json
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B db_to_json
+exports a consistent, read\-only snapshot of an existing LMDB catalog to a
+canonical, versioned JSON interchange document (schema:
+.IR catalog.schema.json )
+that
+.BR json_to_db (1)
+with
+.B \-\-catalog
+can recreate and fully validate.
+The catalog is opened read\-only and is never created or modified.
+.PP
+The export covers every catalog sub\-database: file records, media
+metadata, raw metadata payloads, perceptual fingerprints, duplicate
+groups, recommendations, recorded operations, errors, and the catalog
+counters/ID allocator, so a restored catalog resumes allocating fresh,
+non\-colliding ids.
+64\-bit ids are emitted as decimal strings in the interchange document.
+On success the tool prints per\-table record counts.
+.SH OPTIONS
+.TP
+.BI \-\-db " path"
+Existing LMDB catalog directory to export (default:
+.IR filededup.lmdb ).
+Opened read\-only; a missing catalog is an error.
+.RS
+.EX
+db_to_json \-\-db /var/lib/filededup/photos.lmdb
+.EE
+.RE
+.TP
+.BI \-\-output " path"
+Interchange document to write (default:
+.IR file_catalog.json ).
+.RS
+.EX
+db_to_json \-\-output /backups/file_catalog.json
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Print usage help and exit successfully.
+.RS
+.EX
+db_to_json \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+Export the default catalog to the default snapshot file:
+.RS
+.EX
+db_to_json
+.EE
+.RE
+.PP
+Nightly backup of a production catalog, then verify and restore it:
+.RS
+.EX
+db_to_json \-\-db /var/lib/filededup/photos.lmdb \e
+    \-\-output /backups/photos-$(date +%F).json
+json_to_db \-\-db /tmp/restore-test.lmdb \e
+    \-\-catalog /backups/photos-$(date +%F).json \-\-create
+filededup catalog check \-\-db /tmp/restore-test.lmdb \-\-json
+.EE
+.RE
+.PP
+Feed the export to
+.BR list_duplicates.py (1)
+without touching the catalog:
+.RS
+.EX
+db_to_json \-\-db filededup.lmdb \-\-output file_catalog.json
+list_duplicates.py \-\-db filededup.lmdb
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Export completed and the snapshot was written.
+.TP
+.B 1
+Operational failure (catalog cannot be opened read\-only, or the export
+failed validation/write).
+.TP
+.B 2
+Usage error: unknown argument or missing option value.
+.SH FILES
+.TP
+.I /usr/local/share/filededup/schemas/catalog.schema.json
+Schema definition for the interchange document (installed location varies
+with the install prefix).
+.TP
+.I file_catalog.json
+Default exported interchange document.
+.SH NOTES
+Because the catalog is opened read\-only, a snapshot taken during an
+active scan still reflects a single consistent transaction view.
+For a byte\-level backup instead, use
+.BR mdb_copy (1)
+followed by
+.B "filededup catalog init"
+on the copy (see
+.BR filededup (7)).
+.SH "SEE ALSO"
+.BR json_to_db (1),
+.BR filededup (1),
+.BR list_duplicates.py (1),
+.BR filededup (7)

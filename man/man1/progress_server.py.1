@@ -1,0 +1,173 @@
+.\" Man page for progress_server.py
+.\" Part of the filededup toolkit.
+.TH PROGRESS_SERVER.PY 1 "2026-12-29" "filededup" "User Commands"
+.SH NAME
+progress_server.py \- serve a live progress dashboard and JSON API for filededup runs
+.SH SYNOPSIS
+.B progress_server.py
+.RB [ options ]
+.br
+.B progress_server.py
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B progress_server.py
+serves a small HTTP dashboard that polls a progress JSON file written by
+.BR filededup (1)
+or
+.BR duplicate_detector (1)
+(via their
+.B \-\-progress\-file
+option) and renders status, counters, current directory/stage, elapsed
+time, error count, and workflow id in the browser.
+.PP
+HTTP endpoints:
+.TP 4
+.B /
+Folder dashboard page (also
+.BR /index.html ).
+.TP 4
+.B /api/status
+Current progress JSON; HTTP 200 with an idle payload before the progress
+file exists, HTTP 503 with an error payload when it cannot be read or is
+not a JSON object.
+.TP 4
+.B /healthz
+Liveness probe returning
+.BR {\&"ok":\ true} .
+.TP 4
+everything else
+HTTP 404 JSON error.
+.PP
+Start the server
+.B before
+the long scan/detection run, passing the
+.B same
+progress file path to both; because progress is written atomically, the
+dashboard only ever shows complete snapshots.
+.SH OPTIONS
+.TP
+.BI \-\-progress\-file " path"
+Path to a JSON progress file written by
+.B filededup
+or
+.B duplicate_detector
+(default:
+.IR scan_progress.json ).
+.RS
+.EX
+progress_server.py \-\-progress\-file /tmp/scan-progress.json
+.EE
+.RE
+.TP
+.BI \-\-host " host"
+Address/interface to bind (default:
+.IR 127.0.0.1 ).
+.RS
+.EX
+progress_server.py \-\-host 0.0.0.0 \-\-port 18080
+.EE
+.RE
+.TP
+.BI \-\-port " N"
+TCP port to listen on (default: 8080, must be 1..65535).
+.RS
+.EX
+progress_server.py \-\-port 18080
+.EE
+.RE
+.TP
+.BI \-\-poll\-ms " N"
+Dashboard polling interval hint in milliseconds, embedded in the served
+page (default: 1000, minimum: 200).
+.RS
+.EX
+progress_server.py \-\-poll\-ms 500
+.EE
+.RE
+.TP
+.B \-\-exit\-on\-complete
+Exit automatically once the watched progress file reports a terminal
+status
+.RB ( completed ,
+.BR completed_with_errors ,
+or
+.BR failed )
+for a run that starts after this server.
+A stale terminal status left by an earlier run does not by itself cause an
+exit.
+.RS
+.EX
+progress_server.py \-\-exit\-on\-complete \-\-progress\-file /tmp/s.json
+.EE
+.RE
+.TP
+.B \-\-quiet
+Suppress per\-request access logs.
+.RS
+.EX
+progress_server.py \-\-quiet
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Show the argument help message and exit successfully.
+.RS
+.EX
+progress_server.py \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+Watch a long scan in a second terminal, then stop the server with Ctrl\-C:
+.RS
+.EX
+python3 tools/progress_server.py \-\-progress\-file /tmp/scan-progress.json &
+filededup /mnt/photos \-\-db filededup.lmdb \e
+    \-\-progress\-file /tmp/scan-progress.json
+xdg-open http://127.0.0.1:8080/
+.EE
+.RE
+.PP
+Watch duplicate detection with a dedicated port and file, exiting when
+the run finishes:
+.RS
+.EX
+progress_server.py \-\-progress\-file /tmp/detect-progress.json \e
+    \-\-port 8081 \-\-exit\-on\-complete \-\-quiet &
+duplicate_detector \-\-progress\-file /tmp/detect-progress.json
+curl \-s http://127.0.0.1:8081/healthz
+curl \-s http://127.0.0.1:8081/api/status
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Server shut down cleanly (Ctrl\-C, or
+.B \-\-exit\-on\-complete
+terminal status reached).
+.TP
+.B 1
+Operational failure (bind failure for the requested host/port).
+.TP
+.B 2
+Usage error (invalid
+.B \-\-port
+or
+.BR \-\-poll\-ms
+value).
+.SH ENVIRONMENT
+No environment variables are consulted; all configuration is via options.
+.SH FILES
+.TP
+.I scan_progress.json
+Default watched progress file.
+.SH NOTES
+The built\-in server has
+.B no authentication or TLS
+and exposes scanned directory paths, so keep the default loopback binding.
+Bind to a trusted LAN interface only behind a firewall or an
+authenticating reverse proxy.
+.SH "SEE ALSO"
+.BR filededup (1),
+.BR duplicate_detector (1),
+.BR filededup (7)

@@ -1,0 +1,175 @@
+.\" Man page for display_metadata.py
+.\" Part of the filededup toolkit.
+.TH DISPLAY_METADATA.PY 1 "2026-12-29" "filededup" "User Commands"
+.SH NAME
+display_metadata.py \- display file metadata from an LMDB catalog or JSON manifest
+.SH SYNOPSIS
+.B display_metadata.py
+.RB [ options ]
+.br
+.B display_metadata.py
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B display_metadata.py
+prints a table of catalogue file records joined with their extracted media
+metadata: file id, category, filename, width, height, original capture
+date, duration, title, author/camera make, a 12\-character SHA\-256 prefix,
+and metadata state.
+.PP
+In the default LMDB mode it opens the catalog read\-only and uses the
+.B by_path
+and
+.B by_sha256
+secondary indexes for
+.B \-\-path
+and
+.B \-\-sha256
+filters; otherwise it streams catalog records in file\-id order applying
+.B \-\-offset
+and
+.BR \-\-limit .
+In JSON mode it reads a metadata manifest of the form produced by
+.BR metadata_extractor (1).
+Output is rendered with the Python
+.B tabulate
+package when available and falls back to tab\-separated text otherwise.
+.SH OPTIONS
+.TP
+.BI \-\-storage " mode"
+Storage backend:
+.B lmdb
+(default) or
+.BR json .
+.RS
+.EX
+display_metadata.py \-\-storage json \-\-input file_metadata.json \-\-limit 5
+.EE
+.RE
+.TP
+.BI \-\-db " path"
+LMDB catalog directory (default:
+.IR filededup.lmdb ).
+Opened read\-only; a missing catalog is an error that suggests running
+.B "filededup catalog init".
+.RS
+.EX
+display_metadata.py \-\-db /var/lib/filededup/photos.lmdb \-\-path /photos/IMG_1.JPG
+.EE
+.RE
+.TP
+.BI \-\-input " path"
+Metadata manifest for JSON mode (default:
+.IR file_metadata.json ).
+.RS
+.EX
+display_metadata.py \-\-storage json \-\-input /tmp/meta.json
+.EE
+.RE
+.TP
+.BI \-\-offset " N"
+Skip the first
+.I N
+matching records (default: 0, must be >= 0).
+.RS
+.EX
+display_metadata.py \-\-offset 10 \-\-limit 10
+.EE
+.RE
+.TP
+.BI \-\-limit " N"
+Print at most
+.I N
+records (default: no limit, must be >= 0 when given).
+.RS
+.EX
+display_metadata.py \-\-limit 1
+.EE
+.RE
+.TP
+.BI \-\-path " path"
+Show only the record(s) whose stored path equals
+.IR path
+exactly (indexed lookup in LMDB mode).
+.RS
+.EX
+display_metadata.py \-\-path "/mnt/photos/2026/IMG_20261227_203801000.jpg"
+.EE
+.RE
+.TP
+.BI \-\-sha256 " hex"
+Show only records whose full SHA\-256 equals the given 64\-character hex
+digest (indexed lookup in LMDB mode; compared case\-insensitively).
+.RS
+.EX
+display_metadata.py \-\-sha256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Show the argument help message and exit successfully.
+.RS
+.EX
+display_metadata.py \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+First page of the default catalog table:
+.RS
+.EX
+display_metadata.py \-\-limit 20
+.EE
+.RE
+.PP
+Inspect one known file by path, and every copy of one known hash:
+.RS
+.EX
+display_metadata.py \-\-path /photos/IMG_1.JPG
+display_metadata.py \-\-sha256 <64-hex-digest>
+.EE
+.RE
+.PP
+JSON mode with paging:
+.RS
+.EX
+display_metadata.py \-\-storage json \-\-input file_metadata.json \e
+    \-\-offset 20 \-\-limit 20
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Table printed successfully.
+.TP
+.B 1
+Operational failure (catalog or input manifest cannot be opened).
+.TP
+.B 2
+Usage error (negative
+.BR \-\-offset /\-\-limit ,
+malformed
+.BR \-\-sha256
+digest, or the Python
+.B lmdb
+module is not installed; install
+.B python3\-lmdb
+or use JSON mode).
+.SH FILES
+.TP
+.I filededup.lmdb/
+LMDB catalog read read\-only in LMDB mode.
+.TP
+.I file_metadata.json
+Default JSON input manifest (JSON mode).
+.SH NOTES
+The
+.B sha256
+column deliberately shows only a 12\-character prefix; use
+.BR reporter (1)
+.B \-\-list\-files
+or the catalog export for full digests.
+.SH "SEE ALSO"
+.BR metadata_extractor (1),
+.BR reporter (1),
+.BR db_to_json (1),
+.BR filededup (7)

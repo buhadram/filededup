@@ -910,6 +910,7 @@ sudo cmake --install build
 | `CMAKE_INSTALL_BINDIR` | `/usr/local/bin` | All compiled CLI executables (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, plus LMDB utilities `json_to_db`, `db_to_json`, `benchmark_catalog`) and executable Python helpers `display_metadata.py`, `list_duplicates.py`, and `progress_server.py` |
 | `CMAKE_INSTALL_SYSCONFDIR/filededup` | `/usr/local/etc/filededup` | Default JSON configuration files (`settings.json`, `scoring_rules.json`, `file_types.json`) |
 | `CMAKE_INSTALL_DATADIR/filededup/schemas` | `/usr/local/share/filededup/schemas` | JSON Schema definitions (`inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json`) |
+| `CMAKE_INSTALL_MANDIR/man{1,5,7}` | `/usr/local/share/man/man{1,5,7}` | Unix reference manuals for every tool (`man1`), config formats (`man5`: `filededup-settings.5`, `filededup-scoring-rules.5`), and the toolkit overview (`man7`: `filededup.7`); installed from the `man/` tree by both `make install` and `cmake --install`, and validated by `tests/test_manpages.py` under `ctest` |
 
 ### 14.3 Packaging Hygiene & Runtime Behavior
 
@@ -926,7 +927,11 @@ Verify the installation from any working directory:
 which filededup
 filededup --help
 display_metadata.py --help
+man filededup
+man duplicate_evaluator
 ```
+
+Manuals under `${CMAKE_INSTALL_MANDIR}` (default `/usr/local/share/man`) are found by `man <tool>` immediately after installing; run `sudo mandb -q` to refresh `apropos`/`man -k` caches.
 
 To uninstall files installed via CMake, remove entries listed in `build/install_manifest.txt`:
 

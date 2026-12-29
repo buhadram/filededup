@@ -96,6 +96,7 @@ sudo cmake --install build
 | `/usr/local/bin/` | All CLI tools: `filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, `json_to_db`, `db_to_json`, `benchmark_catalog`, `display_metadata.py`, `list_duplicates.py`, and `progress_server.py` |
 | `/usr/local/etc/filededup/` | Default configuration files: `settings.json`, `scoring_rules.json`, `file_types.json` |
 | `/usr/local/share/filededup/schemas/` | JSON Schema definitions: `inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json` |
+| `/usr/local/share/man/man{1,5,7}/` | Manual pages for every tool (`man <tool>`), config formats (`filededup-settings(5)`, `filededup-scoring-rules(5)`), and the toolkit overview (`filededup(7)`) |
 
 ### Verify Installation
 
@@ -105,7 +106,13 @@ After installing, run the tools directly by name from any directory without `./b
 which filededup
 filededup --help
 display_metadata.py --help
+man filededup
+man duplicate_evaluator
+man 5 filededup-settings
+man 7 filededup
 ```
+
+`cmake --install build` (or `make -C build install`) also installs the manual pages to `${CMAKE_INSTALL_MANDIR}` (default `/usr/local/share/man`), so `man <tool>` works immediately after installing; run `sudo mandb -q` once if you want `man -k filededup` (`apropos`) to list them too. Preview a page straight from the source tree with `man -l man/man1/<tool>.1`.
 
 When run outside the repository without `--config`, `duplicate_evaluator` automatically falls back to `<installation root>/etc/filededup/scoring_rules.json` (default `/usr/local/etc/filededup/scoring_rules.json`) if `./config/scoring_rules.json` does not exist (and then to built-in defaults if neither is present). Like the scanner, the installed candidate is resolved relative to the executable location, so `cmake --install --prefix` overrides are honored.
 

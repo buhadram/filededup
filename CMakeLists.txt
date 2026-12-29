@@ -218,6 +218,12 @@ if(BUILD_TESTING)
     gtest_discover_tests(filededup_tests)
     gtest_discover_tests(test_duplicates)
 
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME ManPages
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_manpages.py)
+    endif()
+
     if(HAVE_CATALOG_STORE)
         target_link_libraries(filededup_tests PRIVATE catalog_store operation_journal)
         target_compile_definitions(filededup_tests PRIVATE
@@ -306,4 +312,37 @@ install(FILES
     schemas/duplicates.schema.json
     schemas/catalog.schema.json
     DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/schemas
+)
+install(FILES
+    man/man1/filededup.1
+    man/man1/metadata_extractor.1
+    man/man1/duplicate_detector.1
+    man/man1/duplicate_evaluator.1
+    man/man1/file_organizer.1
+    man/man1/file_renamer.1
+    man/man1/reporter.1
+    man/man1/display_metadata.py.1
+    man/man1/display_metadata.1
+    man/man1/list_duplicates.py.1
+    man/man1/list_duplicates.1
+    man/man1/progress_server.py.1
+    man/man1/progress_server.1
+    DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
+)
+if(HAVE_CATALOG_STORE)
+    install(FILES
+        man/man1/json_to_db.1
+        man/man1/db_to_json.1
+        man/man1/benchmark_catalog.1
+        DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
+    )
+endif()
+install(FILES
+    man/man5/filededup-settings.5
+    man/man5/filededup-scoring-rules.5
+    DESTINATION ${CMAKE_INSTALL_MANDIR}/man5
+)
+install(FILES
+    man/man7/filededup.7
+    DESTINATION ${CMAKE_INSTALL_MANDIR}/man7
 )

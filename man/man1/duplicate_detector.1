@@ -1,0 +1,343 @@
+.\" Man page for duplicate_detector
+.\" Part of the filededup toolkit.
+.TH DUPLICATE_DETECTOR 1 "2026-12-29" "filededup" "User Commands"
+.SH NAME
+duplicate_detector \- group exact and similar duplicate files
+.SH SYNOPSIS
+.B duplicate_detector
+.RB [ options ]
+.br
+.B duplicate_detector
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B duplicate_detector
+reads the file inventory and metadata produced by
+.BR filededup (1)
+and
+.BR metadata_extractor (1),
+groups files that are exact byte\-for\-byte copies or perceptually similar
+media, and replaces the duplicate\-groups table (LMDB mode, the default) or
+writes a duplicate groups manifest (JSON mode).
+It never modifies the scanned files.
+.PP
+Detection stages, each independently enable/disableable:
+.IP \(bu 2
+Exact duplicates join on size, then partial SHA\-256 (head/tail), then full
+SHA\-256.
+.IP \(bu 2
+Image similarity uses perceptual hashes (pHash and/or dHash, located with
+multi\-index Hamming lookup) plus a decoded aspect\-ratio tolerance check.
+.IP \(bu 2
+Video similarity compares sampled frame pHashes and optional audio
+fingerprints within a duration tolerance.
+.IP \(bu 2
+Audio similarity compares Chromaprint fingerprints with duration
+tolerance.
+.PP
+Perceptual fingerprints computed by the detector are cached in the LMDB
+catalog and reused on later runs.
+With
+.B \-\-progress\-file
+the tool atomically publishes live detection progress JSON for
+.BR progress_server.py (1).
+.SH OPTIONS
+.SS "Storage and input/output"
+.TP
+.BI \-\-storage " mode"
+Storage backend:
+.B lmdb
+(default) or
+.BR json .
+.RS
+.EX
+duplicate_detector \-\-storage json \-\-inventory inv.json \e
+    \-\-metadata meta.json \-\-output groups.json
+.EE
+.RE
+.TP
+.BI \-\-db " path"
+Existing LMDB catalog directory (default:
+.IR filededup.lmdb ).
+Opened existing only.
+.RS
+.EX
+duplicate_detector \-\-db /var/lib/filededup/photos.lmdb
+.EE
+.RE
+.TP
+.BI \-\-inventory " path"
+Input inventory manifest for JSON mode (default:
+.IR file_inventory.json ).
+The alias spelling
+.B \-\-input
+is accepted with the same meaning.
+.RS
+.EX
+duplicate_detector \-\-storage json \-\-input /tmp/inv.json
+.EE
+.RE
+.TP
+.BI \-\-metadata " path"
+Optional metadata manifest for JSON mode (default:
+.IR file_metadata.json ).
+Similarity stages degrade gracefully with missing or partial metadata.
+.RS
+.EX
+duplicate_detector \-\-storage json \-\-metadata /tmp/meta.json
+.EE
+.RE
+.TP
+.BI \-\-output " path"
+Output duplicate groups manifest for JSON mode (default:
+.IR duplicate_groups.json ).
+.RS
+.EX
+duplicate_detector \-\-storage json \-\-output /tmp/groups.json
+.EE
+.RE
+.TP
+.BI \-\-progress\-file " path"
+Atomically write live detection progress JSON to
+.IR path
+for monitoring with
+.BR progress_server.py (1).
+.RS
+.EX
+duplicate_detector \-\-progress\-file /tmp/detect-progress.json
+.EE
+.RE
+.TP
+.BI \-\-threads " N"
+Worker threads (default: auto).
+.I N
+must be >= 0; 0 selects auto sizing from hardware concurrency.
+.RS
+.EX
+duplicate_detector \-\-threads 4
+.EE
+.RE
+.SS "Detection mode toggles"
+.TP
+.B \-\-exact\-only
+Run only exact SHA\-256 duplicate detection (disables image, video, and
+audio similarity stages).
+.RS
+.EX
+duplicate_detector \-\-exact\-only
+.EE
+.RE
+.TP
+.B \-\-no\-exact
+Disable exact duplicate detection (similarity stages only).
+.RS
+.EX
+duplicate_detector \-\-no\-exact
+.EE
+.RE
+.TP
+.B \-\-no\-images
+Disable image similarity detection.
+.RS
+.EX
+duplicate_detector \-\-no\-images
+.EE
+.RE
+.TP
+.B \-\-no\-videos
+Disable video similarity detection.
+.RS
+.EX
+duplicate_detector \-\-no\-videos
+.EE
+.RE
+.TP
+.B \-\-no\-audio
+Disable audio similarity detection (video audio fingerprinting is
+controlled separately by
+.BR \-\-no\-video\-audio\-fp ).
+.RS
+.EX
+duplicate_detector \-\-no\-audio
+.EE
+.RE
+.SS "Image similarity"
+.TP
+.BI \-\-image\-algorithm " mode"
+Perceptual hash mode:
+.BR both | phash | dhash
+(default: both).
+.RS
+.EX
+duplicate_detector \-\-image\-algorithm phash
+.EE
+.RE
+.TP
+.BI \-\-image\-threshold " N"
+Maximum pHash Hamming distance for candidate image pairs (0..64,
+default: 8).
+.RS
+.EX
+duplicate_detector \-\-image\-threshold 12
+.EE
+.RE
+.TP
+.BI \-\-image\-dhash\-threshold " N"
+Maximum dHash Hamming distance (0..64, default: 10).
+.RS
+.EX
+duplicate_detector \-\-image\-dhash\-threshold 6
+.EE
+.RE
+.TP
+.BI \-\-image\-aspect\-tolerance " float"
+Maximum relative aspect ratio difference for image candidates
+(default: 0.15, must be >= 0).
+.RS
+.EX
+duplicate_detector \-\-image\-aspect\-tolerance 0.25
+.EE
+.RE
+.SS "Video similarity"
+.TP
+.BI \-\-video\-duration\-tolerance " sec"
+Maximum duration difference, in seconds (default: 2.0).
+.RS
+.EX
+duplicate_detector \-\-video\-duration\-tolerance 5
+.EE
+.RE
+.TP
+.BI \-\-video\-frames " N"
+Number of video frames sampled per video for frame pHashes (default: 5,
+must be >= 1).
+.RS
+.EX
+duplicate_detector \-\-video\-frames 9
+.EE
+.RE
+.TP
+.BI \-\-video\-frame\-threshold " N"
+Maximum average frame pHash Hamming distance (0..64, default: 10).
+.RS
+.EX
+duplicate_detector \-\-video\-frame\-threshold 14
+.EE
+.RE
+.TP
+.B \-\-no\-video\-audio\-fp
+Disable optional audio fingerprinting for videos (frame similarity only).
+.RS
+.EX
+duplicate_detector \-\-no\-video\-audio\-fp
+.EE
+.RE
+.SS "Audio similarity"
+.TP
+.BI \-\-audio\-duration\-tolerance " sec"
+Maximum duration difference, in seconds (default: 2.0).
+.RS
+.EX
+duplicate_detector \-\-audio\-duration\-tolerance 3.5
+.EE
+.RE
+.TP
+.BI \-\-audio\-fp\-threshold " float"
+Minimum audio fingerprint similarity (0..1, default: 0.85).
+.RS
+.EX
+duplicate_detector \-\-audio\-fp\-threshold 0.9
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Print usage help and exit successfully.
+.RS
+.EX
+duplicate_detector \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+Full detection (exact plus all similarity stages) against the default
+catalog, with live progress:
+.RS
+.EX
+duplicate_detector \-\-progress\-file /tmp/detect-progress.json
+.EE
+.RE
+.PP
+Exact duplicates only (fast first pass):
+.RS
+.EX
+duplicate_detector \-\-exact\-only
+.EE
+.RE
+.PP
+Similarity only, images via pHash only, with looser thresholds:
+.RS
+.EX
+duplicate_detector \-\-no\-exact \-\-image\-algorithm phash \e
+    \-\-image\-threshold 12 \-\-image\-aspect\-tolerance 0.25
+.EE
+.RE
+.PP
+JSON mode end to end, disabling audio analysis but keeping video frame
+comparison with nine sampled frames:
+.RS
+.EX
+duplicate_detector \-\-storage json \-\-inventory inv.json \e
+    \-\-metadata meta.json \-\-output groups.json \-\-threads 2 \e
+    \-\-no\-audio \-\-video\-frames 9 \-\-video\-frame\-threshold 14 \e
+    \-\-video\-duration\-tolerance 5 \-\-no\-video\-audio\-fp
+.EE
+.RE
+.PP
+Tune the remaining similarity knobs:
+.RS
+.EX
+duplicate_detector \-\-image\-dhash\-threshold 6 \e
+    \-\-audio\-duration\-tolerance 3.5 \-\-audio\-fp\-threshold 0.9 \e
+    \-\-db /var/lib/filededup/photos.lmdb
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Detection completed (per\-file errors are reported in the summary/progress
+and recorded, without failing the whole run).
+.TP
+.B 1
+Operational failure (catalog or input manifest cannot be opened, or the
+output cannot be written).
+.TP
+.B 2
+Usage error: unknown option, missing option value, or option value out of
+range.
+.SH FILES
+.TP
+.I filededup.lmdb/
+LMDB catalog read (and fingerprint cache updated) in LMDB mode.
+.TP
+.I file_inventory.json
+Default input inventory manifest (JSON mode).
+.TP
+.I file_metadata.json
+Default optional metadata manifest (JSON mode).
+.TP
+.I duplicate_groups.json
+Default output groups manifest (JSON mode).
+.SH NOTES
+Image decoding uses
+.BR ffmpeg (1)
+via the toolkit's bundled helpers; run
+.BR metadata_extractor (1)
+first for the richest similarity results.
+Rerunning detection replaces previously stored groups cleanly and reuses
+cached fingerprints in the catalog.
+.SH "SEE ALSO"
+.BR filededup (1),
+.BR metadata_extractor (1),
+.BR duplicate_evaluator (1),
+.BR reporter (1),
+.BR progress_server.py (1),
+.BR filededup (7)

@@ -1,0 +1,217 @@
+.\" Man page for reporter
+.\" Part of the filededup toolkit.
+.TH REPORTER 1 "2026-12-29" "filededup" "User Commands"
+.SH NAME
+reporter \- print catalog summary counts, or list every catalog file
+.SH SYNOPSIS
+.B reporter
+.RB [ options ]
+.br
+.B reporter
+.B \-\-list\-files
+.RB [ \-\-format " table" " | " csv ]
+.br
+.B reporter
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B reporter
+is a read\-only reporting tool for the
+.B filededup
+catalog.
+By default it prints summary counts: total files scanned, exact and similar
+duplicate groups, duplicate files identified, zero\-byte files, files
+without date metadata, and manual\-review recommendations.
+It never creates or modifies the catalog.
+.PP
+With
+.B \-\-list\-files
+(LMDB mode only) it instead streams every catalog file record in
+file\-id order with columns:
+.BR file_id ,
+.BR path ,
+.BR created
+(UTC ISO 8601 creation timestamp, empty when unknown), and
+.BR sha256
+(the first 12 hex characters of the full SHA\-256, empty when absent).
+The listing is produced in constant memory via two streaming passes over
+one read snapshot.
+The default
+.B table
+format draws an aligned ASCII table (control characters and malformed
+UTF\-8 bytes are displayed as
+.BR ? );
+.B csv
+emits RFC 4180 quoted CSV suitable for spreadsheets and scripts.
+.SH OPTIONS
+.TP
+.BI \-\-storage " mode"
+Storage backend:
+.B lmdb
+(default) or
+.BR json .
+.RS
+.EX
+reporter \-\-storage json \-\-inventory inv.json \-\-metadata meta.json \e
+    \-\-groups groups.json \-\-recommendations recs.json
+.EE
+.RE
+.TP
+.BI \-\-db " path"
+Existing LMDB catalog directory (default:
+.IR filededup.lmdb ).
+Opened existing and read\-only; never created implicitly.
+.RS
+.EX
+reporter \-\-db /var/lib/filededup/photos.lmdb
+.EE
+.RE
+.TP
+.BI \-\-inventory " path"
+Inventory manifest for JSON mode (default:
+.IR file_inventory.json ).
+.RS
+.EX
+reporter \-\-storage json \-\-inventory /tmp/inv.json
+.EE
+.RE
+.TP
+.BI \-\-metadata " path"
+Metadata manifest for JSON mode (default:
+.IR file_metadata.json ).
+.RS
+.EX
+reporter \-\-storage json \-\-metadata /tmp/meta.json
+.EE
+.RE
+.TP
+.BI \-\-groups " path"
+Duplicate groups manifest for JSON mode (default:
+.IR duplicate_groups.json ).
+.RS
+.EX
+reporter \-\-storage json \-\-groups /tmp/groups.json
+.EE
+.RE
+.TP
+.BI \-\-recommendations " path"
+Recommendations manifest for JSON mode (default:
+.IR duplicate_recommendations.json ).
+.RS
+.EX
+reporter \-\-storage json \-\-recommendations /tmp/recs.json
+.EE
+.RE
+.TP
+.BI \-\-operations " path"
+Organizer operations manifest for JSON mode (default:
+.IR file_operations.json ).
+.RS
+.EX
+reporter \-\-storage json \-\-operations /tmp/ops.json
+.EE
+.RE
+.TP
+.BI \-\-renames " path"
+Renamer operations manifest for JSON mode (default:
+.IR rename_operations.json ).
+.RS
+.EX
+reporter \-\-storage json \-\-renames /tmp/ren.json
+.EE
+.RE
+.TP
+.B \-\-list\-files
+List every catalog file instead of printing the summary.
+LMDB storage mode only.
+.RS
+.EX
+reporter \-\-list\-files
+.EE
+.RE
+.TP
+.BI \-\-format " fmt"
+Output format for
+.BR \-\-list\-files :
+.BR table | csv
+(default: table).
+Requires
+.BR \-\-list\-files ;
+using it alone is a usage error.
+.RS
+.EX
+reporter \-\-list\-files \-\-format csv > files.csv
+reporter \-\-list\-files \-\-format table
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Print usage help and exit successfully.
+.RS
+.EX
+reporter \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+Summary counts for the default catalog:
+.RS
+.EX
+reporter \-\-db filededup.lmdb
+.EE
+.RE
+.PP
+Dump the full file listing as a table, then as CSV for a spreadsheet:
+.RS
+.EX
+reporter \-\-list\-files
+reporter \-\-list\-files \-\-format csv > all_files.csv
+.EE
+.RE
+.PP
+JSON\-mode summary with every manifest named explicitly:
+.RS
+.EX
+reporter \-\-storage json \-\-inventory inv.json \-\-metadata meta.json \e
+    \-\-groups groups.json \-\-recommendations recs.json \e
+    \-\-operations ops.json \-\-renames ren.json
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Report printed successfully.
+.TP
+.B 1
+Operational failure (missing/invalid LMDB catalog or unreadable input
+manifest).
+.TP
+.B 2
+Usage error: unknown argument, invalid
+.BR \-\-format
+value,
+.B \-\-format
+without
+.BR \-\-list\-files ,
+.B \-\-list\-files
+with JSON storage, or LMDB support unavailable in this build.
+.SH FILES
+.TP
+.I filededup.lmdb/
+LMDB catalog read in LMDB mode.
+.TP
+.I file_inventory.json
+Default JSON inventory manifest (JSON mode).
+.TP
+.I duplicate_groups.json
+Default JSON groups manifest (JSON mode).
+.SH NOTES
+Summary mode prints only counts.
+For full duplicate paths use
+.BR list_duplicates.py (1);
+for embedded media details use
+.BR display_metadata.py (1).
+.SH "SEE ALSO"
+.BR list_duplicates.py (1),
+.BR display_metadata.py (1),
+.BR db_to_json (1),
+.BR filededup (7)

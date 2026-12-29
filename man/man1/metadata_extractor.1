@@ -1,0 +1,227 @@
+.\" Man page for metadata_extractor
+.\" Part of the filededup toolkit.
+.TH METADATA_EXTRACTOR 1 "2026-12-29" "filededup" "User Commands"
+.SH NAME
+metadata_extractor \- extract EXIF/ffprobe metadata and ensure SHA-256 hashes
+.SH SYNOPSIS
+.B metadata_extractor
+.RB [ options ]
+.br
+.B metadata_extractor
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B metadata_extractor
+reads pending files from the shared LMDB catalog (the default) or from a
+JSON inventory manifest, extracts embedded media metadata, ensures every
+completed record has a full SHA-256 content hash, and writes the results
+back transactionally.
+It is resumable: only files still in the
+.B pending
+metadata state are processed, so an interrupted run can simply be repeated
+to finish the remaining files.
+.PP
+For image files the tool invokes
+.BR exiftool (1)
+in batches; for video and audio files it additionally invokes
+.BR ffprobe (1)
+per file and merges format/stream fields (duration, codecs, dimensions).
+A usable capture date is the first of
+.BR DateTimeOriginal ,
+.BR CreateDate ,
+.BR MediaCreateDate ,
+and
+.BR CreationDate
+that parses to a real date; zero\-sentinel values such as
+.RI \&"0000:00:00 00:00:00"
+never shadow a valid fallback tag.
+.PP
+Full SHA\-256 hashing is mandatory for every completed record: a hash
+already stored by the scanner is reused when valid, otherwise the file
+content is hashed directly.
+If hashing fails (for example, the file was deleted after scanning), the
+record is marked with metadata state
+.BR error
+and hash state
+.B error
+and an error record is appended; the record is never marked done.
+With
+.B \-\-store\-raw\-metadata
+in LMDB mode, the raw ExifTool/ffprobe JSON payloads are also persisted.
+.SH OPTIONS
+.TP
+.BI \-\-storage " mode"
+Storage backend:
+.B lmdb
+(default) or
+.BR json .
+.RS
+.EX
+metadata_extractor \-\-storage json \-\-input inventory.json \e
+    \-\-output metadata.json
+.EE
+.RE
+.TP
+.BI \-\-db " path"
+Existing LMDB catalog directory (default:
+.IR filededup.lmdb ).
+Opened existing only; never created implicitly.
+.RS
+.EX
+metadata_extractor \-\-db /var/lib/filededup/photos.lmdb
+.EE
+.RE
+.TP
+.BI \-\-input " path"
+Input inventory manifest for JSON mode (default:
+.IR file_inventory.json ).
+.RS
+.EX
+metadata_extractor \-\-storage json \-\-input /tmp/inv.json
+.EE
+.RE
+.TP
+.BI \-\-output " path"
+Output metadata manifest for JSON mode (default:
+.IR file_metadata.json ).
+The alias spelling
+.B \-\-out
+is accepted with the same meaning.
+.RS
+.EX
+metadata_extractor \-\-storage json \-\-out /tmp/meta.json
+.EE
+.RE
+.TP
+.BI \-\-batch\-size " N"
+Files per extraction chunk (default: 500, must be >= 1).
+.RS
+.EX
+metadata_extractor \-\-batch\-size 100
+.EE
+.RE
+.TP
+.BI \-\-threads " N"
+Worker threads for ExifTool batching, hashing, and ffprobe (default: 1).
+.RS
+.EX
+metadata_extractor \-\-threads 4
+.EE
+.RE
+.TP
+.BI \-\-max\-batches " N"
+Stop after at most
+.IR N
+batches for resumable runs (default: 0 = unlimited, must be >= 0).
+A later run without this limit resumes from the remaining pending files.
+.RS
+.EX
+metadata_extractor \-\-max\-batches 1 \-\-batch\-size 10
+.EE
+.RE
+.TP
+.B \-\-store\-raw\-metadata
+Persist raw ExifTool/ffprobe JSON in the LMDB
+.B metadata_raw
+DBI (LMDB mode only).
+.RS
+.EX
+metadata_extractor \-\-store\-raw\-metadata
+.EE
+.RE
+.TP
+.BI \-\-log\-level " level"
+Log verbosity:
+.BR debug | info | warn | error
+(default: info).
+.RS
+.EX
+metadata_extractor \-\-log\-level debug
+.EE
+.RE
+.TP
+.BI \-\-log\-file " path"
+Append structured logs to
+.IR path .
+.RS
+.EX
+metadata_extractor \-\-log\-file ~/extract.log
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Print usage help and exit successfully.
+.RS
+.EX
+metadata_extractor \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+Extract metadata for every pending file in the default catalog:
+.RS
+.EX
+metadata_extractor
+.EE
+.RE
+.PP
+Resumable, bounded run (process one batch of 50, then stop; rerun to resume):
+.RS
+.EX
+metadata_extractor \-\-max\-batches 1 \-\-batch\-size 50 \-\-threads 4
+metadata_extractor \-\-threads 4
+.EE
+.RE
+.PP
+Keep raw tool payloads for debugging extraction problems:
+.RS
+.EX
+metadata_extractor \-\-store\-raw\-metadata \-\-log\-level debug \e
+    \-\-log\-file ~/extract-debug.log
+.EE
+.RE
+.PP
+JSON mode, reading an inventory and writing a metadata manifest:
+.RS
+.EX
+metadata_extractor \-\-storage json \-\-input file_inventory.json \e
+    \-\-output file_metadata.json
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Extraction completed (individual hash failures are recorded per file and
+do not by themselves change the exit status).
+.TP
+.B 1
+Operational failure (catalog cannot be opened, or an LMDB write
+transaction failed).
+.TP
+.B 2
+Usage error: unknown argument, missing option value, invalid option value,
+or LMDB support unavailable in this build.
+.SH FILES
+.TP
+.I filededup.lmdb/
+LMDB catalog read and updated in LMDB mode.
+.TP
+.I file_inventory.json
+Default JSON input manifest (JSON mode).
+.TP
+.I file_metadata.json
+Default JSON output manifest (JSON mode).
+.SH NOTES
+Requires
+.BR exiftool (1)
+on
+.BR PATH
+for image metadata and
+.BR ffprobe (1)
+for video/audio metadata.
+Files that disappear between scanning and extraction are recorded as hash
+errors, never silently marked done.
+.SH "SEE ALSO"
+.BR filededup (1),
+.BR duplicate_detector (1),
+.BR display_metadata.py (1),
+.BR filededup (7)

@@ -1,0 +1,217 @@
+.\" Man page for json_to_db
+.\" Part of the filededup toolkit.
+.TH JSON_TO_DB 1 "2026-12-29" "filededup" "User Commands"
+.SH NAME
+json_to_db \- import JSON manifests or a canonical catalog interchange document into LMDB
+.SH SYNOPSIS
+.B json_to_db
+.BI \-\-db " catalog.lmdb"
+.RB [ options ]
+.br
+.B json_to_db
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B json_to_db
+imports data into an LMDB catalog.
+Two mutually exclusive import modes are supported.
+.PP
+.TP 4
+.B "Canonical interchange import (\-\-catalog)"
+Imports a complete catalog interchange document previously produced by
+.BR db_to_json (1)
+(schema:
+.IR catalog.schema.json ).
+This mode requires
+.B \-\-create
+and a
+.B new
+.BR \-\-db
+destination that does not yet exist.
+The import builds a temporary catalog, validates it fully (schema, field
+values, cross\-references, counters, and ID allocator), and only then
+publishes it atomically at the destination.
+Any failure removes the temporary catalog and leaves the destination
+untouched.
+.IP
+It cannot be combined with
+.BR \-\-inventory ,
+.BR \-\-metadata ,
+or
+.BR \-\-store\-raw\-metadata .
+.TP 4
+.B "Legacy manifest import (\-\-inventory / \-\-metadata)"
+Imports a legacy JSON inventory manifest (from
+.BR filededup (1)
+in JSON mode) and/or a metadata manifest (from
+.BR metadata_extractor (1)
+in JSON mode) by
+.IR file_id
+or path, into an existing catalog unless
+.B \-\-create
+is given.
+Exit status distinguishes imported records from validation failures,
+which print `Failed ...` errors without partially publishing a canonical
+import.
+.SH OPTIONS
+.TP
+.BI \-\-db " path"
+Target LMDB catalog directory (default:
+.IR filededup.lmdb ).
+Required to be new with
+.BR \-\-catalog ;
+opened existing otherwise unless
+.B \-\-create
+is given.
+.RS
+.EX
+json_to_db \-\-db /var/lib/filededup/restored.lmdb \e
+    \-\-catalog file_catalog.json \-\-create
+.EE
+.RE
+.TP
+.BI \-\-inventory " path"
+Legacy inventory JSON manifest to import.
+Cannot be combined with
+.BR \-\-catalog .
+.RS
+.EX
+json_to_db \-\-db photos.lmdb \-\-inventory file_inventory.json \e
+    \-\-metadata file_metadata.json
+.EE
+.RE
+.TP
+.BI \-\-metadata " path"
+Legacy metadata JSON manifest to import (paired with
+.BR \-\-inventory
+by file id/path).
+Cannot be combined with
+.BR \-\-catalog .
+.RS
+.EX
+json_to_db \-\-db photos.lmdb \-\-metadata file_metadata.json
+.EE
+.RE
+.TP
+.BI \-\-catalog " path"
+Canonical catalog interchange document from
+.BR db_to_json (1)
+to import.
+Requires
+.B \-\-create
+and a new
+.B \-\-db
+destination; cannot be combined with
+.BR \-\-inventory ,
+.BR \-\-metadata ,
+or
+.BR \-\-store\-raw\-metadata .
+.RS
+.EX
+json_to_db \-\-catalog file_catalog.json \e
+    \-\-db restored_from_backup.lmdb \-\-create
+.EE
+.RE
+.TP
+.B \-\-create
+Create the catalog if missing (default: open existing only).
+Required for
+.BR \-\-catalog
+imports.
+.RS
+.EX
+json_to_db \-\-db newcatalog.lmdb \-\-inventory inv.json \-\-create
+.EE
+.RE
+.TP
+.B \-\-store\-raw\-metadata
+Persist raw exif/ffprobe blobs into the
+.B metadata_raw
+DBI during legacy import.
+Cannot be combined with
+.BR \-\-catalog
+(canonical documents already carry raw payloads).
+.RS
+.EX
+json_to_db \-\-db photos.lmdb \-\-inventory inv.json \e
+    \-\-metadata meta.json \-\-store\-raw\-metadata
+.EE
+.RE
+.TP
+.BI \-\-batch\-size " N"
+Records per LMDB write transaction during legacy import (default: 1000,
+must be >= 1).
+.RS
+.EX
+json_to_db \-\-db photos.lmdb \-\-inventory inv.json \-\-batch\-size 250
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Print usage help and exit successfully.
+.RS
+.EX
+json_to_db \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+Restore a catalog from a canonical snapshot into a new destination:
+.RS
+.EX
+json_to_db \-\-db restored.lmdb \-\-catalog file_catalog.json \-\-create
+.EE
+.RE
+.PP
+Import a legacy JSON inventory and metadata manifest into an existing
+catalog, storing raw blobs:
+.RS
+.EX
+json_to_db \-\-db filededup.lmdb \-\-inventory file_inventory.json \e
+    \-\-metadata file_metadata.json \-\-store\-raw\-metadata \e
+    \-\-batch\-size 500
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Import completed and validated.
+.TP
+.B 1
+Operational failure (invalid/truncated document, unsupported schema
+version, existing destination for
+.BR \-\-catalog ,
+or LMDB write failure).
+.TP
+.B 2
+Usage error: unknown argument, no import source specified, forbidden flag
+combination, missing
+.B \-\-create
+for
+.BR \-\-catalog ,
+or invalid
+.B \-\-batch\-size
+value.
+.SH FILES
+.TP
+.I file_catalog.json
+Canonical interchange document consumed by
+.BR \-\-catalog
+(produced by
+.BR db_to_json (1)).
+.TP
+.I file_inventory.json
+Legacy inventory manifest consumed by
+.BR \-\-inventory .
+.TP
+.I file_metadata.json
+Legacy metadata manifest consumed by
+.BR \-\-metadata .
+.SH NOTES
+Canonical import is all\-or\-nothing: the destination catalog appears only
+after the temporary catalog passes full validation.
+Legacy import is incremental and idempotent by file path.
+.SH "SEE ALSO"
+.BR db_to_json (1),
+.BR filededup (1),
+.BR metadata_extractor (1),
+.BR filededup (7)

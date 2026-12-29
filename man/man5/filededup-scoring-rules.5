@@ -1,0 +1,147 @@
+.\" Man page for filededup scoring rules
+.\" Part of the filededup toolkit.
+.TH FILEDEDUP-SCORING-RULES 5 "2026-12-29" "filededup" "File Formats Manual"
+.SH NAME
+filededup-scoring-rules \- scoring rules file format for duplicate_evaluator(1)
+.SH DESCRIPTION
+The scoring rules file is a JSON object giving
+.BR duplicate_evaluator (1)
+per\-criterion weights and the review tie\-breaker gap.
+The repository copy is installed to
+.I <prefix>/etc/filededup/scoring_rules.json
+(default
+.IR /usr/local/etc/filededup/scoring_rules.json ).
+.SH "FILE LOCATION AND LOOKUP"
+When
+.B duplicate_evaluator
+is run without
+.BR \-\-config ,
+the lookup order is:
+.IP \(bu 2
+.IR ./config/scoring_rules.json
+(working\-directory/repository convention),
+.IP \(bu 2
+.I <installation\ root>/etc/filededup/scoring_rules.json ,
+resolved relative to the executable location (default
+.IR /usr/local/etc/filededup/scoring_rules.json ;
+the configure\-time sysconfdir compiled into the binary is a fallback),
+.IP \(bu 2
+built\-in default weights if neither file exists.
+.PP
+Unlike the scanner settings file, a missing, unreadable, or malformed
+scoring rules file is
+.B not
+an error: the evaluator silently falls back to built\-in default weights.
+Only fields present are used; absent weights keep their default values.
+.SH FIELDS
+.TP
+.BI weights
+Object mapping criterion names to floating\-point weights.
+Recognized keys, with built\-in defaults:
+.RS
+.IP \(bu 2
+.B metadata_completeness
+(0.30) \- percentage of populated media metadata fields.
+.IP \(bu 2
+.B original_date
+(0.20) \- 100 when an original capture date is present, else 0.
+.IP \(bu 2
+.B resolution
+(0.20) \- pixel count relative to the largest member of the group.
+.IP \(bu 2
+.B format_quality
+(0.10) \- tiered score by extension: RAW (.raw .dng .cr2 .nef) 100,
+PNG/TIFF 90, FLAC/WAV 90, MP4/MOV/MKV/PDF 80, JPEG/MP3 70, other 50.
+.IP \(bu 2
+.B information_richness
+(0.10) \- file size relative to the largest member of the group.
+.IP \(bu 2
+.B filesystem_timestamp
+(0.05) \- baseline 50; exact duplicates tie\-break toward the oldest
+creation timestamp.
+.IP \(bu 2
+.B filename_quality
+(0.05) \- 85 for descriptive names, 60 for names containing IMG_ or DSC,
+plus 10 when longer than 20 characters (capped at 100).
+.RE
+.IP
+The default weights sum to 1.00, so scores land on the familiar 0\-100
+scale.
+Custom files need not be normalized, but weights that do not sum to 1
+rescale every score in the group equally.
+.TP
+.BI review_score_gap
+Non\-negative number (default: 10).
+When the top two scores of a non\-exact group differ by at most this gap,
+the decision is
+.BR REVIEW
+and no member is proposed for moving; exact groups are unaffected.
+.SH EXAMPLES
+.PP
+Installed default scoring rules:
+.RS
+.EX
+{
+  "weights": {
+    "metadata_completeness": 0.30,
+    "original_date": 0.20,
+    "resolution": 0.20,
+    "format_quality": 0.10,
+    "information_richness": 0.10,
+    "filesystem_timestamp": 0.05,
+    "filename_quality": 0.05
+  },
+  "review_score_gap": 10
+}
+.EE
+.RE
+.PP
+Favor resolution and original capture date over metadata completeness,
+and widen the manual\-review band:
+.RS
+.EX
+{
+  "weights": {
+    "metadata_completeness": 0.10,
+    "original_date": 0.30,
+    "resolution": 0.40,
+    "format_quality": 0.05,
+    "information_richness": 0.05,
+    "filesystem_timestamp": 0.05,
+    "filename_quality": 0.05
+  },
+  "review_score_gap": 15
+}
+.EE
+.RE
+.PP
+Size\-only scoring (useful in tests): every weight zero except
+information richness.
+.RS
+.EX
+{
+  "weights": {
+    "metadata_completeness": 0.0,
+    "original_date": 0.0,
+    "resolution": 0.0,
+    "format_quality": 0.0,
+    "information_richness": 1.0,
+    "filesystem_timestamp": 0.0,
+    "filename_quality": 0.0
+  }
+}
+.EE
+.RE
+.SH NOTES
+Scoring is a pure function of catalogue contents: changing weights changes
+keeper choices and review decisions but never touches files on disk.
+Preview consequences with
+.BR file_organizer (1)
+.B \-\-dry\-run
+before moving anything.
+.SH "SEE ALSO"
+.BR duplicate_evaluator (1),
+.BR duplicate_detector (1),
+.BR file_organizer (1),
+.BR filededup\-settings (5),
+.BR filededup (7)
