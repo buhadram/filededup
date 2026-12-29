@@ -107,7 +107,7 @@ filededup --help
 display_metadata.py --help
 ```
 
-When run outside the repository without `--config`, `duplicate_evaluator` automatically falls back to `/usr/local/etc/filededup/scoring_rules.json` if `./config/scoring_rules.json` does not exist (and then to built-in defaults if neither is present).
+When run outside the repository without `--config`, `duplicate_evaluator` automatically falls back to `<installation root>/etc/filededup/scoring_rules.json` (default `/usr/local/etc/filededup/scoring_rules.json`) if `./config/scoring_rules.json` does not exist (and then to built-in defaults if neither is present). Like the scanner, the installed candidate is resolved relative to the executable location, so `cmake --install --prefix` overrides are honored.
 
 With no `--config`, `filededup` (the scanner) loads `${HOME}/.config/filededup/settings.json`, then `<installation root>/etc/filededup/settings.json` (default `/usr/local/etc/filededup/settings.json`), and finally built-in defaults if neither file exists. The installed candidate is resolved relative to the executable location, so installs relocated with `cmake --install <dir> --prefix <prefix>` are honored. A candidate file that exists but is malformed or contains invalid patterns is an error (exit `2`); the scanner does not skip it in favor of the next candidate. Include/exclude rules, including `@eaDir`, are edited in that `settings.json` file; pattern and `@eaDir` rules are not CLI flags. The default settings enable SHA-256 hashing (`"compute_hash": true`, skip with `--no-hash`) and auto worker threads (`"threads": 0`, resolved to `max(1, CPU threads - 1)`; `--threads <N>` requires `N >= 1`).
 

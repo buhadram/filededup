@@ -107,9 +107,11 @@ add_executable(duplicate_detector tools/duplicate_detector.cpp)
 target_link_libraries(duplicate_detector PRIVATE duplicate_detector_core filededup_foundation)
 
 add_executable(duplicate_evaluator tools/duplicate_evaluator.cpp)
+target_link_libraries(duplicate_evaluator PRIVATE filededup_foundation)
 target_include_directories(duplicate_evaluator PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_compile_definitions(duplicate_evaluator PRIVATE
     FILEDEDUP_DEFAULT_SYSCONFDIR="${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup"
+    FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR="${FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR}"
 )
 add_executable(file_organizer tools/file_organizer.cpp)
 target_include_directories(file_organizer PRIVATE ${CMAKE_SOURCE_DIR}/include)

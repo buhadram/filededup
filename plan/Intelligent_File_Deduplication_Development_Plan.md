@@ -914,7 +914,7 @@ sudo cmake --install build
 ### 14.3 Packaging Hygiene & Runtime Behavior
 
 - Internal static libraries (`libfilededup_*.a`, `libcatalog_store.a`, `libcatalog_interchange.a`, `liboperation_journal.a`, `libduplicate_detector_core.a`), unit/integration test binaries, and fetched dependencies (GoogleTest configured with `INSTALL_GTEST=OFF`) are excluded from installation.
-- `duplicate_evaluator` searches `./config/scoring_rules.json` first when `--config` is not explicitly provided, then falls back to `${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup/scoring_rules.json` (compiled in via `FILEDEDUP_DEFAULT_SYSCONFDIR`), and finally to built-in default weights.
+- `duplicate_evaluator` searches `./config/scoring_rules.json` first when `--config` is not explicitly provided, then falls back to the installed rules resolved relative to the executable location (bindir-relative `FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR`, so `cmake --install --prefix` overrides are honored; configure-time `${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup/scoring_rules.json` is a fallback), and finally to built-in default weights.
 - `filededup` searches `${HOME}/.config/filededup/settings.json` first when `--config` is not provided, then the installed settings resolved relative to the executable location (bindir-relative `FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR`, so `cmake --install --prefix` overrides are honored; configure-time `${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup/settings.json` is a fallback), and finally built-in defaults if neither file exists; a candidate that exists but is invalid exits `2` without falling through.
 - Installed tools can be invoked by name from any directory without `./build/` prefixes.
 

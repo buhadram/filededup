@@ -57,6 +57,20 @@ bool load_scanner_config(const std::filesystem::path& path,
                          std::string* error_out = nullptr,
                          bool* saw_legacy_ignore_eadir = nullptr);
 
+// Directory containing the running executable, resolved via /proc/self/exe
+// (Linux) with an argv[0]-relative fallback. Used to locate installed config
+// files relative to the executable so installs relocated with
+// `cmake --install <dir> --prefix <prefix>` are honored at runtime.
+std::optional<std::filesystem::path> executable_directory(const char* argv0);
+
+// Installed config candidates in preference order: first `filename` under the
+// directory `relative_to_bindir` below the executable directory (honors an
+// install-time --prefix override), then `filename` under the configure-time
+// absolute `baked_dir` as a fallback. Empty strings skip that candidate.
+std::vector<std::filesystem::path> installed_config_candidates(
+    const char* argv0, std::string_view relative_to_bindir,
+    std::string_view baked_dir, const std::string& filename);
+
 // Resolves the scanner's local hashing worker count. `requested > 0` is returned
 // as-is; `requested == 0` means auto: max(1, CPU threads - 1).
 std::size_t resolve_worker_threads(std::size_t requested);
