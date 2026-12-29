@@ -222,6 +222,7 @@ std::optional<std::filesystem::path> executable_directory(const char* argv0) {
     if (argv0 != nullptr && *argv0 != '\0') {
         const fs::path arg_path(argv0);
         if (arg_path.has_parent_path()) {
+            ec.clear();  // Drop the read_symlink error before the argv[0] fallback.
             const fs::path abs_path =
                 arg_path.is_absolute() ? arg_path : fs::absolute(arg_path, ec);
             if (!ec && abs_path.has_parent_path()) {
