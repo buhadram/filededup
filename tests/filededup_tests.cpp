@@ -1034,6 +1034,64 @@ TEST_F(FileDedupCliTest, ScannerDanglingHomeConfigSymlinkExitsTwo) {
     EXPECT_FALSE(fs::exists(output));
 }
 
+TEST_F(FileDedupCliTest, ScannerResolvesInstalledSettingsFromRelocatedPrefix) {
+    if (!fs::exists("/proc/self/exe")) {
+        GTEST_SKIP() << "/proc/self/exe is unavailable for executable-relative resolution";
+    }
+    // Simulate `cmake --install <dir> --prefix <prefix>`: the binary and its
+    // settings live under a prefix that differs from the configure-time
+    // prefix baked into the binary.
+    const fs::path prefix = temp_dir / "relocated_prefix";
+    const fs::path bin_dir = prefix / "bin";
+    const fs::path installed_cfg = prefix / "etc" / "filededup" / "settings.json";
+    const fs::path home = temp_dir / "relocated_home";
+    const fs::path root = temp_dir / "scan_root";
+    fs::create_directories(bin_dir);
+    fs::create_directories(installed_cfg.parent_path());
+    fs::create_directories(home);
+    fs::create_directories(root);
+    {
+        std::ofstream(root / "relocated_skip.txt", std::ios::binary) << "skip";
+        std::ofstream(root / "keep.txt", std::ios::binary) << "keep";
+    }
+    {
+        std::ofstream ofs(installed_cfg);
+        ofs << json{
+            {"exclude_patterns", {"relocated_skip.txt"}},
+            {"include_patterns", json::array()}
+        }.dump(2);
+    }
+    const fs::path relocated_exe = bin_dir / "filededup";
+    std::error_code copy_ec;
+    fs::copy_file(FILEDEDUP_EXECUTABLE, relocated_exe, copy_ec);
+    ASSERT_FALSE(copy_ec) << copy_ec.message();
+    fs::permissions(relocated_exe,
+                    fs::perms::owner_read | fs::perms::owner_write |
+                        fs::perms::owner_exec | fs::perms::group_read |
+                        fs::perms::group_exec | fs::perms::others_read |
+                        fs::perms::others_exec,
+                    copy_ec);
+    ASSERT_FALSE(copy_ec) << copy_ec.message();
+
+    const fs::path output = temp_dir / "relocated_inventory.json";
+    const fs::path log_file = temp_dir / "relocated_scan.log";
+    const std::string cmd = "env HOME=" + shell_quote(home.string()) + " " +
+        shell_quote(relocated_exe.string()) + " " + shell_quote(root.string()) +
+        " --storage json --output " + shell_quote(output.string()) +
+        " --log-file " + shell_quote(log_file.string());
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    json manifest;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(output, manifest, &err)) << err;
+    ASSERT_EQ(manifest.at("files").size(), 1u);
+    EXPECT_EQ(manifest.at("files")[0].at("filename"), "keep.txt");
+
+    std::ifstream log_stream(log_file);
+    const std::string log_text((std::istreambuf_iterator<char>(log_stream)), {});
+    EXPECT_NE(log_text.find("config=" + installed_cfg.string()), std::string::npos);
+}
+
 TEST_F(FileDedupCliTest, ScannerSkipsExplicitRootExcludedByComponentOnly) {
     const fs::path photos = temp_dir / "photos";
     fs::create_directories(photos / "@eaDir" / "sub");
