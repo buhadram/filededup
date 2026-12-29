@@ -172,18 +172,31 @@ GoogleTest are not installed.)
 
 Installed Directory Layout
 
-Path | Contents
-/usr/local/bin/ | All CLI tools: filededup, metadata_extractor,
-  duplicate_detector, duplicate_evaluator, file_organizer, file_renamer,
-  reporter, json_to_db, db_to_json, benchmark_catalog, display_metadata.py,
-  list_duplicates.py, and progress_server.py
-/usr/local/etc/filededup/ | Default configuration files: settings.json,
-  scoring_rules.json, file_types.json
-/usr/local/share/filededup/schemas/ | JSON Schema definitions:
-  inventory.schema.json, duplicates.schema.json, catalog.schema.json
-/usr/local/share/man/man{1,5,7}/ | Manual pages for every tool (man <tool>),
-  config formats (filededup-settings(5), filededup-scoring-rules(5)), and the
-  toolkit overview (filededup(7))
++-------------------------------------+----------------------------------------+
+| Path                                | Contents                               |
++-------------------------------------+----------------------------------------+
+| /usr/local/bin/                     | All CLI tools: filededup,              |
+|                                     | metadata_extractor,                    |
+|                                     | duplicate_detector,                    |
+|                                     | duplicate_evaluator, file_organizer,   |
+|                                     | file_renamer, reporter, json_to_db,    |
+|                                     | db_to_json, benchmark_catalog,         |
+|                                     | display_metadata.py,                   |
+|                                     | list_duplicates.py, and                |
+|                                     | progress_server.py                     |
+| /usr/local/etc/filededup/           | Default configuration files:           |
+|                                     | settings.json, scoring_rules.json,     |
+|                                     | file_types.json                        |
+| /usr/local/share/filededup/schemas/ | JSON Schema definitions:               |
+|                                     | inventory.schema.json,                 |
+|                                     | duplicates.schema.json,                |
+|                                     | catalog.schema.json                    |
+| /usr/local/share/man/man{1,5,7}/    | Manual pages for every tool (man       |
+|                                     | <tool>), config formats (filededup-    |
+|                                     | settings(5), filededup-scoring-        |
+|                                     | rules(5)), and the toolkit overview    |
+|                                     | (filededup(7))                         |
++-------------------------------------+----------------------------------------+
 
 Verify Installation
 
@@ -438,15 +451,28 @@ Which tool does what
 filededup is the name of the whole project, not only the scanner. The scanner is
 the first step, and the other tools run after it. Follow the steps in order:
 
-Step | Tool | What it does | Changes files?
-1 | filededup catalog init | Creates the empty catalog database (one time) | No
-2 | filededup (the scanner) | Walks your folders and records every file | No
-3 | duplicate_detector | Finds files with identical or very similar content | No
-4 | reporter | Prints a summary of what was found | No
-5 | duplicate_evaluator | Decides which copy of each duplicate to keep | No
-6 | file_organizer | Moves duplicates to a review folder | Yes (use --dry-run
-  first)
-7 | file_renamer | Renames files by date | Yes (use --dry-run first)
++------+-----------------------+-----------------------+-----------------------+
+| Step | Tool                  | What it does          | Changes files?        |
++------+-----------------------+-----------------------+-----------------------+
+| 1    | filededup catalog     | Creates the empty     | No                    |
+|      | init                  | catalog database (one |                       |
+|      |                       | time)                 |                       |
+| 2    | filededup (the        | Walks your folders    | No                    |
+|      | scanner)              | and records every     |                       |
+|      |                       | file                  |                       |
+| 3    | duplicate_detector    | Finds files with      | No                    |
+|      |                       | identical or very     |                       |
+|      |                       | similar content       |                       |
+| 4    | reporter              | Prints a summary of   | No                    |
+|      |                       | what was found        |                       |
+| 5    | duplicate_evaluator   | Decides which copy of | No                    |
+|      |                       | each duplicate to     |                       |
+|      |                       | keep                  |                       |
+| 6    | file_organizer        | Moves duplicates to a | Yes (use --dry-run    |
+|      |                       | review folder         | first)                |
+| 7    | file_renamer          | Renames files by date | Yes (use --dry-run    |
+|      |                       |                       | first)                |
++------+-----------------------+-----------------------+-----------------------+
 
 Steps 1-4 are safe to run at any time. Steps 6 and 7 are the only tools that
 change files, so run them only after reviewing the reports.

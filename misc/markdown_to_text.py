@@ -14,8 +14,8 @@ changes; run it by hand with:
 
 Conversion rules: headings underlined with '=' (level 1) or '-' (level 2);
 internal anchor links keep only their text, external links render as
-"text <url>"; tables flatten to " | "-separated wrapped rows; blockquotes
-indent by four spaces; Markdown emphasis/backticks are stripped while
+"text <url>"; tables render as bordered ASCII boxes with wrapped,
+padded columns fitted to 80 columns; blockquotes indent by four spaces; Markdown emphasis/backticks are stripped while
 <placeholder> arguments are preserved; code blocks are copied verbatim;
 non-ASCII punctuation is mapped to ASCII equivalents.
 """
@@ -63,6 +63,60 @@ def inline(s):
 
 def is_table_row(line):
     return line.lstrip().startswith("|") and line.rstrip().endswith("|")
+
+
+def render_table(rows, aligns):
+    """Render a Markdown table as a bordered ASCII box fitted to 80 cols.
+
+    rows: cell lists, already inline-formatted (header first).
+    aligns: 'l'/'r'/'c' per column, from the separator row.
+    Column widths start at the widest cell and shrink widest-first
+    until the box fits; cell text wraps inside its column."""
+    if not rows:
+        return []
+    ncols = max(len(r) for r in rows)
+    rows = [r + [""] * (ncols - len(r)) for r in rows]
+    aligns = (aligns + ["l"] * ncols)[:ncols]
+
+    overhead = (ncols + 1) + 2 * ncols  # '|' borders + one space each side
+    avail = max(80 - overhead, ncols * 3)
+    widths = [max(len(cell) for cell in (r[c] for r in rows)) for c in range(ncols)]
+    while sum(widths) > avail:
+        widest = max(range(ncols), key=lambda c: widths[c])
+        if widths[widest] <= 3:
+            break
+        widths[widest] -= 1
+
+    border = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+
+    def fmt_row(cells):
+        wrapped = []
+        for c in range(ncols):
+            cell_lines = textwrap.wrap(cells[c], width=widths[c]) or [""]
+            wrapped.append(cell_lines)
+        height = max(len(w) for w in wrapped)
+        lines = []
+        for ln in range(height):
+            parts = []
+            for c in range(ncols):
+                text = wrapped[c][ln] if ln < len(wrapped[c]) else ""
+                if aligns[c] == "r":
+                    text = text.rjust(widths[c])
+                elif aligns[c] == "c":
+                    text = text.center(widths[c])
+                else:
+                    text = text.ljust(widths[c])
+                parts.append(f" {text} ")
+            lines.append("|" + "|".join(parts) + "|")
+        return lines
+
+    out = [border]
+    out.extend(fmt_row(rows[0]))
+    out.append(border)
+    for r in rows[1:]:
+        out.extend(fmt_row(r))
+    out.append(border)
+    return out
 
 
 def convert(lines):
@@ -118,14 +172,24 @@ def convert(lines):
 
         if is_table_row(line):
             flush_para()
-            cells = [c.strip() for c in line.strip().strip("|").split("|")]
-            if all(re.fullmatch(r":?-{2,}:?", c or "-") for c in cells):
+            raw_rows = []
+            while i < len(lines) and is_table_row(lines[i]):
+                raw_rows.append(lines[i])
                 i += 1
-                continue
-            rendered = " | ".join(inline(c) for c in cells)
-            out.extend(textwrap.wrap(rendered, width=80,
-                                     subsequent_indent="  ") or [rendered])
-            i += 1
+            aligns = ["l"] * 0
+            parsed = []
+            for raw in raw_rows:
+                cells = [c.strip() for c in raw.strip().strip("|").split("|")]
+                if cells and all(re.fullmatch(r":?-{2,}:?", c or "-") for c in cells):
+                    aligns = [
+                        "c" if c.startswith(":") and c.endswith(":")
+                        else "r" if c.endswith(":")
+                        else "l"
+                        for c in cells
+                    ]
+                    continue
+                parsed.append([inline(c) for c in cells])
+            out.extend(render_table(parsed, aligns))
             continue
 
         if stripped.startswith(">"):
