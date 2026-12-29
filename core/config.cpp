@@ -61,7 +61,13 @@ bool load_scanner_config(const std::filesystem::path& path,
     if (saw_legacy_ignore_eadir) {
         *saw_legacy_ignore_eadir = false;
     }
+    // Transactional load: a rejected document leaves `config` untouched.
+    const ScannerConfig original_config = config;
     const auto fail = [&](const std::string& message) {
+        config = original_config;
+        if (saw_legacy_ignore_eadir) {
+            *saw_legacy_ignore_eadir = false;
+        }
         if (error_out) {
             *error_out = "Config file '" + path.string() + "': " + message;
         }
@@ -350,7 +356,13 @@ bool PatternMatcher::matches(std::string_view filename,
                              std::string_view relative_path) const {
     const auto matches_text = [](const CompiledPattern& pattern, std::string_view text) {
         if (pattern.is_regex) {
-            return std::regex_search(text.begin(), text.end(), pattern.regex);
+            try {
+                return std::regex_search(text.begin(), text.end(), pattern.regex);
+            } catch (const std::exception&) {
+                // Match-time regex failures (e.g. complexity limits on huge
+                // inputs) must not abort a scan mid-traversal.
+                return false;
+            }
         }
         return matches_glob(pattern.glob, text);
     };
@@ -372,6 +384,16 @@ bool matches_any_pattern(const std::vector<std::string>& patterns,
     PatternMatcher matcher;
     std::string error;
     if (!matcher.compile(patterns, "patterns", &error)) {
+        // Legacy helper has no error channel: fall back to per-pattern
+        // compilation so one invalid regex does not hide valid globs.
+        for (const auto& pattern : patterns) {
+            PatternMatcher single;
+            std::string single_error;
+            if (single.compile({pattern}, "patterns", &single_error) &&
+                single.matches(filename, relative_path)) {
+                return true;
+            }
+        }
         return false;
     }
     return matcher.matches(filename, relative_path);

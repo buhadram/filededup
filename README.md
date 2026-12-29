@@ -109,7 +109,7 @@ display_metadata.py --help
 
 When run outside the repository without `--config`, `duplicate_evaluator` automatically falls back to `/usr/local/etc/filededup/scoring_rules.json` if `./config/scoring_rules.json` does not exist (and then to built-in defaults if neither is present).
 
-With no `--config`, `filededup` (the scanner) loads `config/settings.json` relative to the current working directory, then `/usr/local/etc/filededup/settings.json`, and finally built-in defaults. A candidate file that exists but is malformed or contains invalid patterns is an error (exit `2`); the scanner does not skip it in favor of the next candidate. Include/exclude rules, including `@eaDir`, are edited in that `settings.json` file. There are no `--exclude`, `--include`, `--include-eadir`, or `--ignore-eadir` flags. The default settings enable SHA-256 hashing (`"compute_hash": true`, skip with `--no-hash`) and auto worker threads (`"threads": 0`, resolved to `max(1, CPU threads - 1)`; `--threads <N>` requires `N >= 1`).
+With no `--config`, `filededup` (the scanner) loads `config/settings.json` relative to the current working directory, then `/usr/local/etc/filededup/settings.json`, and finally built-in defaults. A candidate file that exists but is malformed or contains invalid patterns is an error (exit `2`); the scanner does not skip it in favor of the next candidate. Include/exclude rules, including `@eaDir`, are edited in that `settings.json` file; pattern and `@eaDir` rules are not CLI flags. The default settings enable SHA-256 hashing (`"compute_hash": true`, skip with `--no-hash`) and auto worker threads (`"threads": 0`, resolved to `max(1, CPU threads - 1)`; `--threads <N>` requires `N >= 1`).
 
 ### Docker on Synology DS923+
 

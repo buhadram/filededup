@@ -1,6 +1,6 @@
 # Plan: Centralize `filededup` Exclusions & Inclusions in Default `settings.json` + Hash/Thread Defaults
 
-**Status:** Draft  
+**Status:** Implemented  
 **Date:** 2026-12-28  
 **Branch:** `feature/scanner-config-exclusions`
 
@@ -89,7 +89,7 @@ Mirror `duplicate_evaluator`'s resolution order in `tools/scanner.cpp`:
    - If `--config` is **not** provided:
      1. If `config/settings.json` exists relative to the process CWD, load it.
      2. Otherwise, if `${FILEDEDUP_DEFAULT_SYSCONFDIR}/settings.json` exists (e.g. `/usr/local/etc/filededup/settings.json`), load it.
-     3. A candidate that exists but is malformed JSON, has invalid field types, or fails pattern compilation exits `2` with the file path and error. Do not fall through to the next candidate.
+     3. A candidate that exists (including a dangling symlink, detected via `symlink_status`) but is malformed JSON, has invalid field types, or fails pattern compilation exits `2` with the file path and error. Do not fall through to the next candidate. A stat error other than ENOENT likewise exits `2`.
      4. If neither file exists, use built-in `ScannerConfig` defaults.
 3. **Built-in `ScannerConfig` fallback defaults (`core/config.hpp`):**
    - Set default `exclude_patterns` to `{".git", "build", "node_modules", "*.tmp", "cache", "@eaDir"}` so that even when running without any `settings.json` on disk, `@eaDir` and common junk directories remain excluded.
@@ -104,7 +104,7 @@ Mirror `duplicate_evaluator`'s resolution order in `tools/scanner.cpp`:
 - **`tools/scanner.cpp`:**
   - Remove `--exclude`, `--include`, `--include-eadir`, and `--ignore-eadir` from `print_usage()`, argument parsing, and the `saw_include_eadir && saw_ignore_eadir` conflict check. Passing any of these flags will now be rejected as `Unknown argument: ...` (exit `2`).
   - Remove the `config.ignore_eadir` branches in root checking and directory traversal.
-  - **Root exclusion check:** Replace the `is_eadir_path(root)` root check with the same exclude matcher used during traversal, tested against **each path component** of the root (the component is the "filename"; there is no relative path). Do **not** run `regex_search` on the absolute `root.generic_string()`. An unanchored pattern such as `re:photos` would otherwise skip an explicitly requested root like `/mnt/photos`. Skipping `/photos/@eaDir` or `/photos/@eaDir/thumbs` still works, because a component equals `@eaDir`.
+  - **Root exclusion check:** Replace the `is_eadir_path(root)` root check with the same exclude matcher used during traversal, tested against **each filename component** of the root (the component is the "filename"; there is no relative path). Do **not** run `regex_search` on the absolute `root.generic_string()`: patterns spanning multiple components (e.g. `re:photos/@eaDir`) therefore never exclude an explicit root, which is intentional. Empty (trailing-slash), `.`, and `/` components are skipped so they can never match. Skipping `/photos/@eaDir` or `/photos/@eaDir/thumbs` still works, because a component equals `@eaDir`. Note regexes still use `regex_search` per component, so an unanchored `re:photos` matches the `photos` component; use anchored patterns (`re:^photos$`) for exact component control.
   - **Include patterns do not prune directories.** `include_patterns` apply only to regular files, after exclude, and an empty list means include every non-excluded file. A regex in `include_patterns` must not `disable_recursion_pending()` — otherwise `ire:\.jpe?g$` would never descend into any directory.
   - **One-off CLI excludes are intentionally gone.** `--exclude` today appends to the loaded list. After this change a one-off exclusion is a temporary settings file passed with `--config`, not a flag.
 - **`core/config.hpp` / `core/config.cpp`:**
@@ -131,7 +131,7 @@ Prefixes are matched **case-sensitively** and only at the start of the string. `
 - **Regex search vs. full match:** Use `std::regex_search` so patterns work like `grep`/ripgrep out of the box (e.g. `"re:/#recycle/"` or `"ire:\\.bak$"`), while still supporting exact matches via `^...$` anchors.
 - **Targets tested:** Same as globs — each pattern is tested against `filename` and (when non-empty) `relative_path` (normalized with forward slashes `/` via `fs::path::generic_string()`).
 - **Directory pruning:** When an exclude regex matches a directory's basename or relative path, `it.disable_recursion_pending()` prunes the entire subtree without descending into it.
-- **Root exclusion:** Check each component of `root` as well as `root.generic_string()` against the compiled exclude matcher so regex patterns like `"re:^@eaDir$"` or `"re:(^|/)#recycle(/|$)"` also skip explicitly passed excluded roots.
+- **Root exclusion:** Components only (see §3): check each filename component of `root` against the compiled exclude matcher, skipping empty/`.`/`/` components, so `re:^@eaDir$` or a glob `@eaDir` skips explicitly passed excluded roots like `/photos/@eaDir`. Do not test `root.generic_string()` — see §3 for the (intentional) multi-component-pattern limitation.
 - **JSON escaping:** Backslashes in JSON strings must be escaped (e.g. `"re:\\.tmp$"`). Document this with concrete examples in `README.md`.
 
 #### Pre-compilation & fail-fast validation (`core/config.hpp`, `core/config.cpp`)
@@ -227,7 +227,7 @@ After the paragraph that describes `duplicate_evaluator` falling back to `/usr/l
 
 - With no `--config`, `filededup` loads CWD-relative `config/settings.json`, then `/usr/local/etc/filededup/settings.json`, then built-in defaults.
 - A file that exists but is invalid is an error (exit `2`). It is not skipped in favor of the next candidate.
-- Say that include/exclude rules, including `@eaDir`, are edited in that JSON file. There are no `--exclude`, `--include`, `--include-eadir`, or `--ignore-eadir` flags.
+- Say that include/exclude rules, including `@eaDir`, are edited in that JSON file; pattern and `@eaDir` rules are not CLI flags (worded without naming the removed flags, so the Verification grep stays clean).
 
 ### `### 1. File Scanner`
 

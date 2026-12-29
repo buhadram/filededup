@@ -77,6 +77,8 @@ TEST_F(FileDedupCliTest, HelpPrintsUsage) {
     EXPECT_NE(text.find("Usage: filededup"), std::string::npos);
     EXPECT_NE(text.find("--no-hash"), std::string::npos);
     EXPECT_NE(text.find("auto = CPU threads - 1"), std::string::npos);
+    EXPECT_NE(text.find("./config/settings.json"), std::string::npos);
+    EXPECT_NE(text.find("built-in defaults"), std::string::npos);
     for (const char* removed : {"--exclude", "--include", "--include-eadir",
                                 "--ignore-eadir", "--hash"}) {
         EXPECT_EQ(text.find(removed), std::string::npos) << removed;
@@ -418,6 +420,19 @@ TEST_F(FileDedupCliTest, ScannerConfigThreadsAutoAndValidation) {
     EXPECT_FALSE(filededup::load_scanner_config(type_path, type_cfg, &error));
     EXPECT_NE(error.find("Config file"), std::string::npos) << error;
     EXPECT_NE(error.find("'threads'"), std::string::npos) << error;
+
+    // A late-field failure must not leave earlier fields mutated.
+    const fs::path late_path = temp_dir / "threads_late_failure.json";
+    {
+        std::ofstream ofs(late_path);
+        ofs << R"({"exclude_patterns": ["custom"], "threads": -1})";
+    }
+    filededup::ScannerConfig late_cfg;
+    EXPECT_FALSE(filededup::load_scanner_config(late_path, late_cfg, &error));
+    EXPECT_EQ(late_cfg.exclude_patterns,
+              (std::vector<std::string>{".git", "build", "node_modules", "*.tmp",
+                                        "cache", "@eaDir"}));
+    EXPECT_EQ(late_cfg.threads, 0u);
 }
 
 TEST_F(FileDedupCliTest, ResolveWorkerThreadsUsesHardwareConcurrencyAutoDefault) {
@@ -516,6 +531,11 @@ TEST_F(FileDedupCliTest, ConfigRejectsInvalidPatternsAndIgnoresLegacyEadirKey) {
         EXPECT_FALSE(filededup::load_scanner_config(cfg_path, cfg, &error)) << bad;
         EXPECT_NE(error.find("exclude_patterns"), std::string::npos) << error;
         EXPECT_NE(error.find(bad), std::string::npos) << error;
+        // Transactional load: failure leaves the caller's config untouched.
+        EXPECT_EQ(cfg.exclude_patterns,
+                  (std::vector<std::string>{".git", "build", "node_modules", "*.tmp",
+                                            "cache", "@eaDir"}))
+            << bad;
     }
     {
         std::ofstream ofs(cfg_path);
@@ -980,6 +1000,28 @@ TEST_F(FileDedupCliTest, ScannerMalformedCwdConfigExitsTwoWithoutFallback) {
     }
 }
 
+TEST_F(FileDedupCliTest, ScannerDanglingCwdConfigSymlinkExitsTwo) {
+    const fs::path cwd = temp_dir / "dangling_cwd";
+    const fs::path root = temp_dir / "scan_root";
+    fs::create_directories(cwd / "config");
+    fs::create_directories(root);
+    std::ofstream(root / "keep.txt", std::ios::binary) << "keep";
+    std::error_code link_ec;
+    fs::create_symlink("no_such_target.json", cwd / "config" / "settings.json",
+                       link_ec);
+    if (link_ec) {
+        GTEST_SKIP() << "Symbolic links are unavailable: " << link_ec.message();
+    }
+
+    const fs::path output = temp_dir / "dangling_inventory.json";
+    const std::string cmd = "cd " + shell_quote(cwd.string()) + " && " +
+        shell_quote(FILEDEDUP_EXECUTABLE) + " " + shell_quote(root.string()) +
+        " --storage json --output " + shell_quote(output.string()) +
+        " >/dev/null 2>&1";
+    EXPECT_EQ(std::system(cmd.c_str()) >> 8, 2);
+    EXPECT_FALSE(fs::exists(output));
+}
+
 TEST_F(FileDedupCliTest, ScannerSkipsExplicitRootExcludedByComponentOnly) {
     const fs::path photos = temp_dir / "photos";
     fs::create_directories(photos / "@eaDir" / "sub");
@@ -1030,6 +1072,40 @@ TEST_F(FileDedupCliTest, ScannerSkipsExplicitRootExcludedByComponentOnly) {
         }
     }
     EXPECT_TRUE(saw_keep);
+
+    // Non-filename components ("", ".", "/") must never match: a trailing
+    // slash, a leading "./", and the filesystem root are not path names.
+    const auto scan_with_pattern = [&](const std::string& root_arg,
+                                       const std::string& pattern,
+                                       const char* cfg_name,
+                                       const char* out_name,
+                                       const fs::path& cwd) {
+        const fs::path cfg = temp_dir / cfg_name;
+        {
+            std::ofstream ofs(cfg);
+            ofs << json{{"exclude_patterns", {pattern}}}.dump(2);
+        }
+        const fs::path out = temp_dir / out_name;
+        const std::string cmd = "cd " + shell_quote(cwd.string()) + " && " +
+            shell_quote(FILEDEDUP_EXECUTABLE) + " " + shell_quote(root_arg) +
+            " --storage json --config " + shell_quote(cfg.string()) +
+            " --output " + shell_quote(out.string());
+        EXPECT_EQ(std::system(cmd.c_str()), 0);
+        json manifest;
+        EXPECT_TRUE(filededup::read_json_manifest(out, manifest, &err)) << err;
+        bool found_keep = false;
+        for (const auto& file : manifest.at("files")) {
+            found_keep = found_keep || file.at("filename") == "keep.jpg";
+        }
+        return found_keep;
+    };
+
+    EXPECT_TRUE(scan_with_pattern(photos.string() + "/", "re:^$", "empty_comp.json",
+                                  "empty_comp_out.json", temp_dir));
+    EXPECT_TRUE(scan_with_pattern(photos.string(), "/", "slash_comp.json",
+                                  "slash_comp_out.json", temp_dir));
+    EXPECT_TRUE(scan_with_pattern("./photos", ".", "dot_comp.json",
+                                  "dot_comp_out.json", temp_dir));
 }
 
 TEST_F(FileDedupCliTest, ScannerLegacyIgnoreEadirLogsWarningAndDoesNotProtectEadir) {
@@ -1350,7 +1426,9 @@ TEST_F(FileDedupCliTest, LmdbScannerIncrementalDiffHandlesUnchangedModifiedAndMo
 TEST_F(FileDedupCliTest, LmdbScannerNetworkFsModeDisablesDevInodeRenameMatching) {
     const fs::path root = temp_dir / "archive";
     const fs::path db = temp_dir / "catalog.lmdb";
+    const fs::path cfg = temp_dir / "settings.json";
     fs::create_directories(root);
+    std::ofstream(cfg) << "{}";
 
     const fs::path f_old = root / "old.txt";
     const fs::path f_new = root / "new.txt";
@@ -1362,7 +1440,8 @@ TEST_F(FileDedupCliTest, LmdbScannerNetworkFsModeDisablesDevInodeRenameMatching)
                            shell_quote(db.string())).c_str()), 0);
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
                            shell_quote(root.string()) + " --db " +
-                           shell_quote(db.string())).c_str()), 0);
+                           shell_quote(db.string()) + " --config " +
+                           shell_quote(cfg.string())).c_str()), 0);
 
     // Rename preserves device_id/inode, so a default scan would match it as "moved".
     fs::rename(f_old, f_new);
@@ -1372,7 +1451,8 @@ TEST_F(FileDedupCliTest, LmdbScannerNetworkFsModeDisablesDevInodeRenameMatching)
     const fs::path out = temp_dir / "scan.out";
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
                            shell_quote(root.string()) + " --db " +
-                           shell_quote(db.string()) + " --network-fs on > " +
+                           shell_quote(db.string()) + " --config " +
+                           shell_quote(cfg.string()) + " --network-fs on > " +
                            shell_quote(out.string()) + " 2>&1").c_str()), 0);
 
     std::ifstream ofs(out);
@@ -2041,16 +2121,19 @@ TEST_F(FileDedupCliTest, M4CatalogCheckVerifiesIntegrityAndRejectsMissingCatalog
 
     const fs::path db = temp_dir / "check.lmdb";
     const fs::path root = temp_dir / "check_root";
+    const fs::path cfg = temp_dir / "check_settings.json";
     const fs::path check_json = temp_dir / "check.json";
     fs::create_directories(root);
     std::ofstream(root / "a.txt", std::ios::binary) << "alpha";
     std::ofstream(root / "b.txt", std::ios::binary) << "alpha";
+    std::ofstream(cfg) << "{}";
 
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog init --db " +
                            shell_quote(db.string())).c_str()), 0);
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
                            shell_quote(root.string()) + " --db " +
-                           shell_quote(db.string())).c_str()), 0);
+                           shell_quote(db.string()) + " --config " +
+                           shell_quote(cfg.string())).c_str()), 0);
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog check --db " +
                            shell_quote(db.string()) + " --json > " +
                            shell_quote(check_json.string())).c_str()), 0);

@@ -18,6 +18,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -493,11 +494,21 @@ int main(int argc, char** argv) {
         config_candidates.emplace_back(fs::path(FILEDEDUP_DEFAULT_SYSCONFDIR) / "settings.json");
 #endif
         for (const auto& candidate : config_candidates) {
-            std::error_code exists_ec;
-            const bool exists = fs::exists(candidate, exists_ec);
-            if (exists_ec || !exists) {
+            std::error_code stat_ec;
+            const auto status = fs::symlink_status(candidate, stat_ec);
+            if (stat_ec) {
+                if (stat_ec == std::errc::no_such_file_or_directory) {
+                    continue;
+                }
+                std::cerr << "Cannot access config file '" << candidate.string()
+                          << "': " << stat_ec.message() << "\n";
+                return 2;
+            }
+            if (status.type() == fs::file_type::not_found) {
                 continue;
             }
+            // symlink_status (not exists()) so a dangling symlink counts as a
+            // present-but-invalid candidate and fails fast below.
             if (!filededup::load_scanner_config(candidate, config, &cfg_err,
                                                 &saw_legacy_ignore_eadir)) {
                 std::cerr << cfg_err << "\n";
@@ -754,7 +765,13 @@ int main(int argc, char** argv) {
         progress.set_root(root);
         bool root_excluded = false;
         for (const auto& component : fs::path(root)) {
-            if (exclude_matcher.matches(component.string())) {
+            const std::string name = component.string();
+            // Skip non-filename components: "" (trailing slash), "." (current
+            // directory), and "/" (filesystem root) must never match.
+            if (name.empty() || name == "." || name == "/") {
+                continue;
+            }
+            if (exclude_matcher.matches(name)) {
                 root_excluded = true;
                 break;
             }
