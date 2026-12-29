@@ -6,6 +6,7 @@
 #include <cctype>
 #include <fstream>
 #include <sstream>
+#include <thread>
 
 #ifdef __linux__
 #include <sys/statfs.h>
@@ -55,7 +56,24 @@ bool read_string_array(const json& obj,
 
 bool load_scanner_config(const std::filesystem::path& path,
                          ScannerConfig& config,
-                         std::string* error_out) {
+                         std::string* error_out,
+                         bool* saw_legacy_ignore_eadir) {
+    if (saw_legacy_ignore_eadir) {
+        *saw_legacy_ignore_eadir = false;
+    }
+    // Transactional load: a rejected document leaves `config` untouched.
+    const ScannerConfig original_config = config;
+    const auto fail = [&](const std::string& message) {
+        config = original_config;
+        if (saw_legacy_ignore_eadir) {
+            *saw_legacy_ignore_eadir = false;
+        }
+        if (error_out) {
+            *error_out = "Config file '" + path.string() + "': " + message;
+        }
+        return false;
+    };
+
     std::ifstream ifs(path);
     if (!ifs.is_open()) {
         if (error_out) *error_out = "Failed to open config file '" + path.string() + "'";
@@ -71,135 +89,121 @@ bool load_scanner_config(const std::filesystem::path& path,
         return false;
     }
     if (!doc.is_object()) {
-        if (error_out) *error_out = "Config file '" + path.string() + "' must be a JSON object";
-        return false;
+        return fail("must be a JSON object");
     }
 
-    if (!read_string_array(doc, "roots", config.roots, error_out)) return false;
-    if (!read_string_array(doc, "exclude_patterns", config.exclude_patterns, error_out)) return false;
-    if (!read_string_array(doc, "include_patterns", config.include_patterns, error_out)) return false;
+    std::string detail;
+    if (!read_string_array(doc, "roots", config.roots, &detail) ||
+        !read_string_array(doc, "exclude_patterns", config.exclude_patterns, &detail) ||
+        !read_string_array(doc, "include_patterns", config.include_patterns, &detail)) {
+        return fail(detail);
+    }
+
+    PatternMatcher pattern_validator;
+    std::string pattern_error;
+    if (!pattern_validator.compile(config.exclude_patterns, "exclude_patterns", &pattern_error) ||
+        !pattern_validator.compile(config.include_patterns, "include_patterns", &pattern_error)) {
+        return fail(pattern_error);
+    }
+
+    if (saw_legacy_ignore_eadir && doc.contains("ignore_eadir")) {
+        *saw_legacy_ignore_eadir = true;
+    }
 
     if (doc.contains("follow_symlinks")) {
         if (!doc.at("follow_symlinks").is_boolean()) {
-            if (error_out) *error_out = "Config field 'follow_symlinks' must be a boolean";
-            return false;
+            return fail("Config field 'follow_symlinks' must be a boolean");
         }
         config.follow_symlinks = doc.at("follow_symlinks").get<bool>();
     }
-    if (doc.contains("ignore_eadir")) {
-        if (!doc.at("ignore_eadir").is_boolean()) {
-            if (error_out) *error_out = "Config field 'ignore_eadir' must be a boolean";
-            return false;
-        }
-        config.ignore_eadir = doc.at("ignore_eadir").get<bool>();
-    }
     if (doc.contains("network_fs_mode")) {
         if (!doc.at("network_fs_mode").is_string()) {
-            if (error_out) *error_out = "Config field 'network_fs_mode' must be a string (auto|on|off)";
-            return false;
+            return fail("Config field 'network_fs_mode' must be a string (auto|on|off)");
         }
         const auto parsed = parse_network_fs_mode(doc.at("network_fs_mode").get<std::string>());
         if (!parsed.has_value()) {
-            if (error_out) *error_out = "Invalid 'network_fs_mode' value (expected auto|on|off)";
-            return false;
+            return fail("Invalid 'network_fs_mode' value (expected auto|on|off)");
         }
         config.network_fs = *parsed;
     }
     if (doc.contains("stat_sync")) {
         if (!doc.at("stat_sync").is_string()) {
-            if (error_out) *error_out = "Config field 'stat_sync' must be a string (default|dont-sync|force-sync)";
-            return false;
+            return fail("Config field 'stat_sync' must be a string (default|dont-sync|force-sync)");
         }
         const auto parsed = parse_stat_sync_mode(doc.at("stat_sync").get<std::string>());
         if (!parsed.has_value()) {
-            if (error_out) *error_out = "Invalid 'stat_sync' value (expected default|dont-sync|force-sync)";
-            return false;
+            return fail("Invalid 'stat_sync' value (expected default|dont-sync|force-sync)");
         }
         config.stat_sync = *parsed;
     }
     if (doc.contains("io_retries")) {
         if (!doc.at("io_retries").is_number_unsigned() && !doc.at("io_retries").is_number_integer()) {
-            if (error_out) *error_out = "Config field 'io_retries' must be an integer >= 0";
-            return false;
+            return fail("Config field 'io_retries' must be an integer >= 0");
         }
         const long long r = doc.at("io_retries").get<long long>();
         if (r < 0) {
-            if (error_out) *error_out = "Config field 'io_retries' must be >= 0";
-            return false;
+            return fail("Config field 'io_retries' must be >= 0");
         }
         config.io_retries = static_cast<std::size_t>(r);
     }
     if (doc.contains("io_retry_delay_ms")) {
         if (!doc.at("io_retry_delay_ms").is_number_unsigned() && !doc.at("io_retry_delay_ms").is_number_integer()) {
-            if (error_out) *error_out = "Config field 'io_retry_delay_ms' must be an integer >= 0";
-            return false;
+            return fail("Config field 'io_retry_delay_ms' must be an integer >= 0");
         }
         const long long d = doc.at("io_retry_delay_ms").get<long long>();
         if (d < 0) {
-            if (error_out) *error_out = "Config field 'io_retry_delay_ms' must be >= 0";
-            return false;
+            return fail("Config field 'io_retry_delay_ms' must be >= 0");
         }
         config.io_retry_delay_ms = static_cast<int>(d);
     }
     if (doc.contains("compute_hash")) {
         if (!doc.at("compute_hash").is_boolean()) {
-            if (error_out) *error_out = "Config field 'compute_hash' must be a boolean";
-            return false;
+            return fail("Config field 'compute_hash' must be a boolean");
         }
         config.compute_hash = doc.at("compute_hash").get<bool>();
     }
     if (doc.contains("threads")) {
         if (!doc.at("threads").is_number_unsigned() && !doc.at("threads").is_number_integer()) {
-            if (error_out) *error_out = "Config field 'threads' must be an integer >= 1";
-            return false;
+            return fail("Config field 'threads' must be an integer >= 0");
         }
         const long long t = doc.at("threads").get<long long>();
-        if (t < 1) {
-            if (error_out) *error_out = "Config field 'threads' must be >= 1";
-            return false;
+        if (t < 0) {
+            return fail("Config field 'threads' must be >= 0 (0 = auto)");
         }
         config.threads = static_cast<std::size_t>(t);
     }
     if (doc.contains("output_path")) {
         if (!doc.at("output_path").is_string()) {
-            if (error_out) *error_out = "Config field 'output_path' must be a string";
-            return false;
+            return fail("Config field 'output_path' must be a string");
         }
         config.output_path = doc.at("output_path").get<std::string>();
     }
     if (doc.contains("progress_file")) {
         if (!doc.at("progress_file").is_string()) {
-            if (error_out) *error_out = "Config field 'progress_file' must be a string";
-            return false;
+            return fail("Config field 'progress_file' must be a string");
         }
         config.progress_file = doc.at("progress_file").get<std::string>();
     }
     if (doc.contains("workflow_id")) {
         if (!doc.at("workflow_id").is_string()) {
-            if (error_out) *error_out = "Config field 'workflow_id' must be a string";
-            return false;
+            return fail("Config field 'workflow_id' must be a string");
         }
         config.workflow_id = doc.at("workflow_id").get<std::string>();
     }
     if (doc.contains("log_level")) {
         if (!doc.at("log_level").is_string()) {
-            if (error_out) *error_out = "Config field 'log_level' must be a string";
-            return false;
+            return fail("Config field 'log_level' must be a string");
         }
         const auto parsed = parse_log_level(doc.at("log_level").get<std::string>());
         if (!parsed.has_value()) {
-            if (error_out) {
-                *error_out = "Invalid 'log_level' value: '" +
-                             doc.at("log_level").get<std::string>() + "'";
-            }
-            return false;
+            return fail("Invalid 'log_level' value: '" +
+                        doc.at("log_level").get<std::string>() + "'");
         }
         config.log_level = *parsed;
     }
     if (doc.contains("log_file")) {
         if (!doc.at("log_file").is_string()) {
-            if (error_out) *error_out = "Config field 'log_file' must be a string";
-            return false;
+            return fail("Config field 'log_file' must be a string");
         }
         config.log_file = doc.at("log_file").get<std::string>();
     }
@@ -207,13 +211,12 @@ bool load_scanner_config(const std::filesystem::path& path,
     return true;
 }
 
-bool is_eadir_path(const std::filesystem::path& path) {
-    for (const auto& part : path) {
-        if (part == "@eaDir") {
-            return true;
-        }
+std::size_t resolve_worker_threads(std::size_t requested) {
+    if (requested > 0) {
+        return requested;
     }
-    return false;
+    const unsigned hw = std::thread::hardware_concurrency();  // 0 when undetectable
+    return static_cast<std::size_t>(hw == 0 ? 1 : (hw > 1 ? hw - 1 : 1));
 }
 
 bool is_network_filesystem(const std::filesystem::path& path) {
@@ -280,18 +283,120 @@ bool matches_glob(std::string_view pattern, std::string_view text) {
     return p == pattern.size();
 }
 
-bool matches_any_pattern(const std::vector<std::string>& patterns,
-                         std::string_view filename,
-                         std::string_view relative_path) {
-    for (const auto& pattern : patterns) {
-        if (matches_glob(pattern, filename)) {
+bool PatternMatcher::compile(const std::vector<std::string>& patterns,
+                             std::string_view field_name,
+                             std::string* error_out) {
+    std::vector<CompiledPattern> compiled;
+    compiled.reserve(patterns.size());
+
+    const auto fail = [&](std::size_t index, const std::string& pattern,
+                          const std::string& reason) {
+        if (error_out) {
+            *error_out = "Invalid pattern '" + pattern + "' in '" +
+                         std::string(field_name) + "' at index " +
+                         std::to_string(index) + ": " + reason;
+        }
+        return false;
+    };
+
+    for (std::size_t index = 0; index < patterns.size(); ++index) {
+        const std::string& pattern = patterns[index];
+        if (pattern.empty()) {
+            return fail(index, pattern, "pattern must not be empty");
+        }
+
+        CompiledPattern entry;
+        if (pattern.starts_with("glob:")) {
+            entry.glob = pattern.substr(5);
+            if (entry.glob.empty()) {
+                return fail(index, pattern, "glob expression must not be empty");
+            }
+        } else if (pattern.starts_with("re:") || pattern.starts_with("regex:") ||
+                   pattern.starts_with("ire:") || pattern.starts_with("iregex:")) {
+            std::string_view expression;
+            bool case_insensitive = false;
+            if (pattern.starts_with("iregex:")) {
+                expression = std::string_view(pattern).substr(7);
+                case_insensitive = true;
+            } else if (pattern.starts_with("ire:")) {
+                expression = std::string_view(pattern).substr(4);
+                case_insensitive = true;
+            } else if (pattern.starts_with("regex:")) {
+                expression = std::string_view(pattern).substr(6);
+            } else {
+                expression = std::string_view(pattern).substr(3);
+            }
+            if (expression.empty()) {
+                return fail(index, pattern, "regex expression must not be empty");
+            }
+
+            std::regex_constants::syntax_option_type flags =
+                std::regex_constants::ECMAScript | std::regex_constants::optimize;
+            if (case_insensitive) {
+                flags = flags | std::regex_constants::icase;
+            }
+            try {
+                entry.regex = std::regex(std::string(expression), flags);
+            } catch (const std::regex_error& ex) {
+                return fail(index, pattern,
+                            std::string("invalid regular expression: ") + ex.what());
+            }
+            entry.is_regex = true;
+        } else {
+            entry.glob = pattern;
+        }
+        compiled.push_back(std::move(entry));
+    }
+
+    patterns_ = std::move(compiled);
+    return true;
+}
+
+bool PatternMatcher::matches(std::string_view filename,
+                             std::string_view relative_path) const {
+    const auto matches_text = [](const CompiledPattern& pattern, std::string_view text) {
+        if (pattern.is_regex) {
+            try {
+                return std::regex_search(text.begin(), text.end(), pattern.regex);
+            } catch (const std::exception&) {
+                // Match-time regex failures (e.g. complexity limits on huge
+                // inputs) must not abort a scan mid-traversal.
+                return false;
+            }
+        }
+        return matches_glob(pattern.glob, text);
+    };
+
+    for (const auto& pattern : patterns_) {
+        if (matches_text(pattern, filename)) {
             return true;
         }
-        if (!relative_path.empty() && matches_glob(pattern, relative_path)) {
+        if (!relative_path.empty() && matches_text(pattern, relative_path)) {
             return true;
         }
     }
     return false;
+}
+
+bool matches_any_pattern(const std::vector<std::string>& patterns,
+                         std::string_view filename,
+                         std::string_view relative_path) {
+    PatternMatcher matcher;
+    std::string error;
+    if (!matcher.compile(patterns, "patterns", &error)) {
+        // Legacy helper has no error channel: fall back to per-pattern
+        // compilation so one invalid regex does not hide valid globs.
+        for (const auto& pattern : patterns) {
+            PatternMatcher single;
+            std::string single_error;
+            if (single.compile({pattern}, "patterns", &single_error) &&
+                single.matches(filename, relative_path)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return matcher.matches(filename, relative_path);
 }
 
 std::string_view classify_extension(std::string_view ext) {

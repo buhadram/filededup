@@ -48,23 +48,21 @@ Purpose: recursively scan configured directories and create a file inventory.
 
 - Scan one or multiple roots recursively.
 - Collect file properties and file-system timestamps.
-- Support configurable exclusions and include patterns.
+- Support configurable exclusions and include patterns (globs plus `re:`/`regex:`/`ire:`/`iregex:` regular expressions) in `settings.json`.
 - Avoid following symbolic links by default.
-- Ignore Synology NAS DSM `@eaDir` metadata directories by default (pruned before descending), with an explicit option to include them when needed.
+- Ignore Synology NAS DSM `@eaDir` metadata directories by default via `"@eaDir"` in `exclude_patterns`; remove it from the configured list to scan them.
 - Optimize traversal and recover cleanly from stale file handles or stalled mounts when scanning network-mounted filesystems (CIFS/SMB, NFS).
 - Incremental scanning is implemented in LMDB mode: unchanged files are skipped via `(device_id, inode, size_bytes, mtime_ns)` diffing (path/size/mtime matching in network-filesystem mode), modified files reset to `pending`, and moved/renamed paths are detected while preserving `file_id`.
 
 #### Synology `@eaDir` handling
 
 - **Rationale:** On Synology DSM systems, `@eaDir` subdirectories store generated thumbnails, indexing artifacts, and extended-attribute metadata rather than original user binary data. Skipping them avoids unnecessary NAS disk I/O and prevents derivative thumbnails/metadata files from polluting the catalog, duplicate groups, organizer moves, or renamer operations.
-- **Default behavior:** Directory traversal ignores any directory named `@eaDir` (exact directory-name match at any depth) by pruning recursion before entering it (`disable_recursion_pending()`), and also skips scan roots that are named `@eaDir` or lie inside an `@eaDir` path component unless explicitly enabled. This default applies in both `--storage lmdb` and `--storage json` modes, even when `--config` is omitted or custom `exclude_patterns` are configured.
-- **Opt-in configuration and CLI parameters:**
-  - Config (`config/settings.json` / `ScannerConfig`): `"ignore_eadir": true` (default `true`).
-  - CLI flags: `--include-eadir` includes `@eaDir` directories in scanning (overriding the built-in default and `"ignore_eadir": true` in config); `--ignore-eadir` keeps `@eaDir` directories ignored (default, and can override `"ignore_eadir": false` in a config file).
-  - Passing both `--include-eadir` and `--ignore-eadir` on the same command line is rejected as a usage error (exit code `2`).
-  - User-defined `--exclude` patterns still apply normally when `@eaDir` scanning is enabled.
-- **Shared traversal policy:** Any future tool or helper that walks filesystem directories directly should reuse this shared `ignore_eadir` setting from `core/config` rather than hardcoding separate directory-skip logic.
-- **Logging:** Record the effective `ignore_eadir` setting in the scanner startup log and log pruned `@eaDir` directories at `debug` level.
+- **Default behavior:** The default `config/settings.json` (installed to `${CMAKE_INSTALL_SYSCONFDIR}/filededup/settings.json`) and built-in `ScannerConfig` fallback exclude `@eaDir` through `exclude_patterns` alongside `.git`, `build`, `node_modules`, `*.tmp`, and `cache`. An exclude match on a directory prunes recursion before entering it; scan roots containing a matching path component are skipped as well. This applies in both `--storage lmdb` and `--storage json` modes.
+- **Configuration and opt-in:** Include/exclude rules are centralized in `settings.json` (`exclude_patterns` and `include_patterns`); there are no `--exclude`, `--include`, `--include-eadir`, or `--ignore-eadir` CLI flags. Remove `"@eaDir"` from `exclude_patterns` to scan those directories. Pattern strings support case-sensitive globs by default plus explicit `glob:`, `re:`/`regex:` (case-sensitive ECMAScript search), and `ire:`/`iregex:` (case-insensitive) prefixes; patterns are validated and compiled once at startup, and invalid/empty patterns exit `2`.
+- **Pattern semantics:** Exclude patterns match filenames and `/`-separated relative paths and prune matching directory subtrees. Include patterns apply only to files and never prune directories; an empty `include_patterns` array includes every non-excluded file. `cache` prunes a directory named `cache`, while `cache/*` only matches entries below it.
+- **Default lookup and legacy key:** With no `--config`, the scanner loads `${HOME}/.config/filededup/settings.json`, then `${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup/settings.json` (`<installation root>/etc/filededup/settings.json`, default `/usr/local/etc/filededup/settings.json`), then built-in defaults if neither file exists; a candidate that exists but is malformed exits `2` without falling through. If `HOME` is unset or empty, the user candidate is skipped. The obsolete `"ignore_eadir"` key is no longer read; if present, the scanner logs a warning and `@eaDir` is excluded only when it appears in `exclude_patterns`.
+- **Shared traversal policy:** Use the compiled `PatternMatcher` from `core/config` rather than hardcoding separate `@eaDir` or pattern-matching logic in new directory walkers.
+- **Logging:** Record the loaded config source and effective `exclude_patterns`/`include_patterns` counts in the scanner startup log, and log pruned/excluded paths at `debug` level.
 
 #### Network-mounted filesystem optimization & stale-handle handling (CIFS/SMB, NFS)
 
@@ -87,8 +85,8 @@ Scanning network shares over CIFS/SMB or NFS introduces high per-RPC latency, ke
 - **Remount-safe incremental diffing (avoiding stale `device_id` / synthetic `inode` invalidation):**
   - On Linux, `st_dev` for CIFS and NFS mounts changes across remounts/reboots, and CIFS mounts without `serverino` synthesize ephemeral inodes. In network-FS mode, match unchanged files using `(path, size_bytes, mtime_ns)` (with optional configurable timestamp granularity tolerance for SMB/CIFS) instead of requiring `device_id` equality, and disable cross-remount `by_dev_inode` rename heuristics unless stable server inodes are explicitly confirmed. This avoids invalidating cached SHA-256 hashes and extracted metadata after every remount.
 - **I/O concurrency & buffer sizing (part 7, split into phases):**
-  - [x] **Phase 7A — Network hash read buffers:** use large sequential reads during `--hash` to amortize network round-trips. *(Implemented: `sha256_file_full` accepts a buffer size; the scanner uses `kNetworkHashBufferBytes` (4 MiB) for files on detected network mounts and the default 256 KiB buffer otherwise. Tests verify that custom buffer sizes produce identical hashes.)*
-  - [x] **Phase 7B — Conservative baseline concurrency:** default to one hashing thread so an unconfigured scan does not create aggressive I/O concurrency. *(Implemented: `ScannerConfig::threads` and `config/settings.json` both default to `1`; `--threads` explicitly sets the local worker limit. This satisfies the baseline `default 1` behavior; Phase 7C adds the network-aware limit.)*
+  - [x] **Phase 7A — Network hash read buffers:** use large sequential reads during scanner hashing to amortize network round-trips. *(Implemented: `sha256_file_full` accepts a buffer size; the scanner uses `kNetworkHashBufferBytes` (4 MiB) for files on detected network mounts and the default 256 KiB buffer otherwise. Tests verify that custom buffer sizes produce identical hashes.)*
+  - [x] **Phase 7B — Auto worker threads:** supersedes the former conservative baseline concurrency default of one hashing thread. *(Implemented via `plan/scanner_config_exclusions_plan.md` §5 "Hash On By Default & Auto Worker Threads": `ScannerConfig::threads` and `config/settings.json` default to `0` = auto, resolved once by `resolve_worker_threads()` to `max(1, CPU threads - 1)`; `--threads <N>` requires `N >= 1` and sets the local worker limit explicitly. Phase 7C retains the network-aware limit of one worker.)*
   - [x] **Phase 7C — Automatic network-aware concurrency limiting:** when network files are detected, automatically keep hashing at one thread to avoid NAS disk thrashing and SMB/NFS connection timeouts, while preserving higher configured concurrency for local files in mixed-root scans. *(Implemented: both LMDB and JSON hashing partition work with `partition_hash_work` and execute it through `parallel_for_hash_work`. Local files retain the `--threads` limit, network files use `kNetworkHashThreads == 1`, and the two groups run sequentially rather than overlapping. Explicit `--threads` therefore remains the local worker limit and does not override the network safety limit.)*
 - **Catalog placement & recommended mount options:**
   - [x] Always keep the LMDB catalog (`filededup.lmdb`) on a **local** filesystem—never on CIFS or NFS—because LMDB requires local mmap coherence and POSIX lock semantics. *(Implemented: `CatalogStore::open()` warns when the catalog path resolves to a network filesystem.)*
@@ -114,7 +112,7 @@ These are deferred to avoid regressing the working local-scan path and the incre
 | modified_time | Last modification time. |
 | permissions | File permissions. |
 | inode / device_id | Filesystem identity fields when available. |
-| sha256 | Lowercase hex SHA-256 content hash (64 chars), computed during scan when requested (e.g. `--hash`) or left `null` for deferred computation by downstream tools. |
+| sha256 | Lowercase hex SHA-256 content hash (64 chars), computed during scan by default (`"compute_hash": true`); pass `--no-hash` or set `"compute_hash": false` in `settings.json` to leave it `null` for deferred computation by downstream tools. |
 
 Important: filesystem creation time and media capture/creation date are different concepts; store them separately.
 
@@ -638,7 +636,7 @@ Embedded dates may not contain timezone information. Preserve the original date 
 
 ### H. Ignore NAS system metadata directories by default
 
-On Synology NAS DSM volumes, `@eaDir` subdirectories contain system-managed thumbnails and metadata rather than original user data. Directory-walking tools ignore `@eaDir` by default—independently of user-configured `exclude_patterns`, so custom exclusion lists cannot accidentally drop this protection—while still providing an explicit opt-in (`--include-eadir` or `"ignore_eadir": false`) when scanning inside `@eaDir` is intentionally required.
+On Synology NAS DSM volumes, `@eaDir` subdirectories contain system-managed thumbnails and metadata rather than original user data. The default `config/settings.json` and built-in `ScannerConfig` exclude `@eaDir` through `exclude_patterns` in both scanner storage modes. This supersedes the earlier special-cased `ignore_eadir` protection and CLI flags: include/exclude rules (globs plus `re:`/`regex:`/`ire:`/`iregex:` regexes) are centralized in `settings.json`, and removing `"@eaDir"` from `exclude_patterns` is the explicit opt-in to scan inside `@eaDir`.
 
 ### I. Handle network-mounted filesystems (CIFS/NFS) safely and avoid stale state
 
@@ -693,7 +691,7 @@ Settled implementation choices:
 | Missing LMDB catalog | Fail with a clear message; explicit initialization is required; normal tools never create it implicitly |
 | Metadata hash | Mandatory full SHA-256 for every successfully completed metadata record |
 | Concurrent writers | Multiple tools/processes may write the catalog; LMDB serializes write transactions while readers remain concurrent |
-| Synology `@eaDir` directories | Ignored by default during directory traversal (pruned before descent); opt-in via `--include-eadir` or `"ignore_eadir": false` |
+| Synology `@eaDir` directories | Excluded by default via `"@eaDir"` in `exclude_patterns` (default `settings.json` and built-in fallback); remove from config to scan them. No dedicated CLI flags or `ignore_eadir` key; patterns support globs and `re:`/`regex:`/`ire:`/`iregex:` regexes in `settings.json` |
 | Network-mounted roots (CIFS/NFS) | Auto-detected via `statfs` (overridable via `--network-fs`); retry `ESTALE` (statx/mount-outage circuit breaker), batched commits after traversal/diff (streaming commits deferred), ignore remount-volatile `device_id` in incremental diffing, and keep LMDB catalogs strictly on local storage |
 
 ### Recommended starting configuration
@@ -917,6 +915,7 @@ sudo cmake --install build
 
 - Internal static libraries (`libfilededup_*.a`, `libcatalog_store.a`, `libcatalog_interchange.a`, `liboperation_journal.a`, `libduplicate_detector_core.a`), unit/integration test binaries, and fetched dependencies (GoogleTest configured with `INSTALL_GTEST=OFF`) are excluded from installation.
 - `duplicate_evaluator` searches `./config/scoring_rules.json` first when `--config` is not explicitly provided, then falls back to `${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup/scoring_rules.json` (compiled in via `FILEDEDUP_DEFAULT_SYSCONFDIR`), and finally to built-in default weights.
+- `filededup` searches `${HOME}/.config/filededup/settings.json` first when `--config` is not provided, then `${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup/settings.json` (compiled in via `FILEDEDUP_DEFAULT_SYSCONFDIR` on the executable), and finally built-in defaults if neither file exists; a candidate that exists but is invalid exits `2` without falling through.
 - Installed tools can be invoked by name from any directory without `./build/` prefixes.
 
 ### 14.4 Verification & Uninstall

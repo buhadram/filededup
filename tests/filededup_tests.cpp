@@ -75,6 +75,16 @@ TEST_F(FileDedupCliTest, HelpPrintsUsage) {
     std::ifstream help(temp_dir / "help.txt");
     const std::string text((std::istreambuf_iterator<char>(help)), {});
     EXPECT_NE(text.find("Usage: filededup"), std::string::npos);
+    EXPECT_NE(text.find("--no-hash"), std::string::npos);
+    EXPECT_NE(text.find("auto = CPU threads - 1"), std::string::npos);
+    EXPECT_NE(text.find("${HOME}/.config/filededup/settings.json"), std::string::npos);
+    EXPECT_NE(text.find("/etc/filededup/settings.json"), std::string::npos);
+    EXPECT_NE(text.find("built-in defaults"), std::string::npos);
+    EXPECT_EQ(text.find("./config/settings.json"), std::string::npos);
+    for (const char* removed : {"--exclude", "--include", "--include-eadir",
+                                "--ignore-eadir", "--hash"}) {
+        EXPECT_EQ(text.find(removed), std::string::npos) << removed;
+    }
 }
 
 TEST_F(FileDedupCliTest, ScansNestedFilesIntoInventoryManifest) {
@@ -295,8 +305,13 @@ TEST_F(FileDedupCliTest, ConfigAndSchemaFilesAreValidJson) {
     ASSERT_TRUE(filededup::read_json_manifest(src_dir / "config/settings.json", settings));
     EXPECT_TRUE(settings.contains("exclude_patterns"));
     EXPECT_TRUE(settings.contains("include_patterns"));
+    EXPECT_FALSE(settings.contains("ignore_eadir"));
+    EXPECT_EQ(
+        settings.at("exclude_patterns").get<std::vector<std::string>>(),
+        (std::vector<std::string>{".git", "build", "node_modules", "*.tmp", "cache", "@eaDir"}));
     EXPECT_EQ(settings.at("follow_symlinks"), false);
-    EXPECT_EQ(settings.at("compute_hash"), false);
+    EXPECT_EQ(settings.at("compute_hash"), true);
+    EXPECT_EQ(settings.at("threads"), 0);
 
     json types;
     ASSERT_TRUE(filededup::read_json_manifest(src_dir / "config/file_types.json", types));
@@ -341,6 +356,14 @@ TEST_F(FileDedupCliTest, GlobMatchingAndConfigLoading) {
     EXPECT_TRUE(filededup::matches_any_pattern({".git", "*.tmp"}, "cache.tmp", "sub/cache.tmp"));
     EXPECT_TRUE(filededup::matches_any_pattern({"sub/*.jpg"}, "a.jpg", "sub/a.jpg"));
     EXPECT_FALSE(filededup::matches_any_pattern({".git", "*.tmp"}, "photo.jpg", "sub/photo.jpg"));
+    EXPECT_TRUE(filededup::matches_any_pattern({"ire:\\.jpe?g$"}, "A.JPG", "sub/A.JPG"));
+
+    filededup::ScannerConfig cfg;
+    EXPECT_EQ(cfg.exclude_patterns,
+              (std::vector<std::string>{".git", "build", "node_modules", "*.tmp", "cache", "@eaDir"}));
+    EXPECT_TRUE(cfg.include_patterns.empty());
+    EXPECT_TRUE(cfg.compute_hash);
+    EXPECT_EQ(cfg.threads, 0u);
 
     const fs::path cfg_path = temp_dir / "settings.json";
     {
@@ -350,7 +373,6 @@ TEST_F(FileDedupCliTest, GlobMatchingAndConfigLoading) {
             {"exclude_patterns", {"*.tmp", "ignored_dir"}},
             {"include_patterns", {"*.txt"}},
             {"follow_symlinks", false},
-            {"ignore_eadir", false},
             {"compute_hash", true},
             {"threads", 2},
             {"log_level", "debug"},
@@ -358,22 +380,194 @@ TEST_F(FileDedupCliTest, GlobMatchingAndConfigLoading) {
         }.dump(2);
     }
 
-    filededup::ScannerConfig cfg;
-    EXPECT_TRUE(cfg.ignore_eadir);  // default
-    EXPECT_TRUE(filededup::is_eadir_path(fs::path("/photos/@eaDir/thumb.jpg")));
-    EXPECT_TRUE(filededup::is_eadir_path(fs::path("/photos/@eaDir")));
-    EXPECT_FALSE(filededup::is_eadir_path(fs::path("/photos/summer/IMG_0001.jpg")));
-
     std::string error;
     ASSERT_TRUE(filededup::load_scanner_config(cfg_path, cfg, &error)) << error;
     ASSERT_EQ(cfg.roots.size(), 1u);
     EXPECT_EQ(cfg.roots[0], "/tmp/a");
     ASSERT_EQ(cfg.exclude_patterns.size(), 2u);
     ASSERT_EQ(cfg.include_patterns.size(), 1u);
-    EXPECT_FALSE(cfg.ignore_eadir);
     EXPECT_TRUE(cfg.compute_hash);
     EXPECT_EQ(cfg.threads, 2u);
     EXPECT_EQ(cfg.log_level, filededup::LogLevel::Debug);
+}
+
+TEST_F(FileDedupCliTest, ScannerConfigThreadsAutoAndValidation) {
+    const fs::path zero_path = temp_dir / "threads_zero.json";
+    {
+        std::ofstream ofs(zero_path);
+        ofs << R"({"threads": 0})";
+    }
+    filededup::ScannerConfig cfg;
+    std::string error;
+    ASSERT_TRUE(filededup::load_scanner_config(zero_path, cfg, &error)) << error;
+    EXPECT_EQ(cfg.threads, 0u);
+    EXPECT_TRUE(cfg.compute_hash);
+
+    const fs::path negative_path = temp_dir / "threads_negative.json";
+    {
+        std::ofstream ofs(negative_path);
+        ofs << R"({"threads": -1})";
+    }
+    filededup::ScannerConfig negative_cfg;
+    EXPECT_FALSE(filededup::load_scanner_config(negative_path, negative_cfg, &error));
+    EXPECT_NE(error.find("Config file"), std::string::npos) << error;
+    EXPECT_NE(error.find("'threads'"), std::string::npos) << error;
+
+    const fs::path type_path = temp_dir / "threads_type.json";
+    {
+        std::ofstream ofs(type_path);
+        ofs << R"({"threads": "many"})";
+    }
+    filededup::ScannerConfig type_cfg;
+    EXPECT_FALSE(filededup::load_scanner_config(type_path, type_cfg, &error));
+    EXPECT_NE(error.find("Config file"), std::string::npos) << error;
+    EXPECT_NE(error.find("'threads'"), std::string::npos) << error;
+
+    // A late-field failure must not leave earlier fields mutated.
+    const fs::path late_path = temp_dir / "threads_late_failure.json";
+    {
+        std::ofstream ofs(late_path);
+        ofs << R"({"exclude_patterns": ["custom"], "threads": -1})";
+    }
+    filededup::ScannerConfig late_cfg;
+    EXPECT_FALSE(filededup::load_scanner_config(late_path, late_cfg, &error));
+    EXPECT_EQ(late_cfg.exclude_patterns,
+              (std::vector<std::string>{".git", "build", "node_modules", "*.tmp",
+                                        "cache", "@eaDir"}));
+    EXPECT_EQ(late_cfg.threads, 0u);
+}
+
+TEST_F(FileDedupCliTest, ResolveWorkerThreadsUsesHardwareConcurrencyAutoDefault) {
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t expected =
+        static_cast<std::size_t>(hw == 0 ? 1u : (hw > 1 ? hw - 1 : 1u));
+    EXPECT_EQ(filededup::resolve_worker_threads(0), expected);
+    EXPECT_EQ(filededup::resolve_worker_threads(1), 1u);
+    EXPECT_EQ(filededup::resolve_worker_threads(7), 7u);
+}
+
+TEST_F(FileDedupCliTest, PatternMatcherSupportsGlobsAndRegexes) {
+    filededup::PatternMatcher globs;
+    std::string error;
+    ASSERT_TRUE(globs.compile({"*.JPG", "file_00?.txt", "@eaDir"},
+                              "exclude_patterns", &error)) << error;
+    EXPECT_TRUE(globs.matches("IMG_1234.JPG"));
+    EXPECT_FALSE(globs.matches("IMG_1234.png"));
+    EXPECT_TRUE(globs.matches("file_001.txt"));
+    EXPECT_FALSE(globs.matches("file_0012.txt"));
+    EXPECT_TRUE(globs.matches("@eaDir"));
+    EXPECT_FALSE(globs.matches("@eadir"));
+
+    filededup::PatternMatcher cache_dir;
+    ASSERT_TRUE(cache_dir.compile({"cache"}, "exclude_patterns", &error)) << error;
+    EXPECT_TRUE(cache_dir.matches("cache", "cache"));
+
+    filededup::PatternMatcher cache_children;
+    ASSERT_TRUE(cache_children.compile({"cache/*"}, "exclude_patterns", &error)) << error;
+    EXPECT_FALSE(cache_children.matches("cache", "cache"));
+    EXPECT_FALSE(cache_children.matches("cache"));
+    EXPECT_TRUE(cache_children.matches("a.txt", "cache/a.txt"));
+
+    filededup::PatternMatcher case_sensitive_regex;
+    ASSERT_TRUE(case_sensitive_regex.compile({"re:^IMG_\\d{4}\\.JPG$"},
+                                             "exclude_patterns", &error)) << error;
+    EXPECT_TRUE(case_sensitive_regex.matches("IMG_1234.JPG"));
+    EXPECT_FALSE(case_sensitive_regex.matches("img_1234.jpg"));
+
+    filededup::PatternMatcher recycle_regex;
+    ASSERT_TRUE(recycle_regex.compile({"regex:(^|/)#recycle(/|$)"},
+                                      "exclude_patterns", &error)) << error;
+    EXPECT_TRUE(recycle_regex.matches("a.jpg", "photos/#recycle/a.jpg"));
+    EXPECT_FALSE(recycle_regex.matches("a.jpg", "photos/keep/a.jpg"));
+
+    filededup::PatternMatcher case_insensitive_regex;
+    ASSERT_TRUE(case_insensitive_regex.compile(
+                    {"ire:\\.jpe?g$", "iregex:^thumbs\\.db$"},
+                    "include_patterns", &error)) << error;
+    EXPECT_TRUE(case_insensitive_regex.matches("Photo.JPEG"));
+    EXPECT_TRUE(case_insensitive_regex.matches("a.jpg"));
+    EXPECT_TRUE(case_insensitive_regex.matches("THUMBS.DB"));
+    EXPECT_FALSE(case_insensitive_regex.matches("photo.png"));
+
+    filededup::PatternMatcher explicit_glob;
+    ASSERT_TRUE(explicit_glob.compile({"glob:re:notes*.txt"},
+                                      "exclude_patterns", &error)) << error;
+    EXPECT_TRUE(explicit_glob.matches("re:notes-1.txt"));
+    EXPECT_FALSE(explicit_glob.matches("notes-1.txt"));
+
+    filededup::PatternMatcher uppercase_re_is_glob;
+    ASSERT_TRUE(uppercase_re_is_glob.compile({"RE:notes*"},
+                                             "exclude_patterns", &error)) << error;
+    EXPECT_TRUE(uppercase_re_is_glob.matches("RE:notes-1.txt"));
+    EXPECT_FALSE(uppercase_re_is_glob.matches("re:notes-1.txt"));
+
+    for (const char* bad : {"", "re:", "regex:", "ire:", "iregex:", "glob:",
+                            "re:[unterminated"}) {
+        filededup::PatternMatcher invalid;
+        error.clear();
+        EXPECT_FALSE(invalid.compile({bad}, "exclude_patterns", &error)) << bad;
+        EXPECT_NE(error.find("exclude_patterns"), std::string::npos) << error;
+        EXPECT_NE(error.find("index 0"), std::string::npos) << error;
+        EXPECT_NE(error.find(bad), std::string::npos) << error;
+    }
+
+    filededup::PatternMatcher invalid_second;
+    error.clear();
+    EXPECT_FALSE(invalid_second.compile({"*.tmp", "re:[unterminated"},
+                                        "include_patterns", &error));
+    EXPECT_NE(error.find("include_patterns"), std::string::npos) << error;
+    EXPECT_NE(error.find("index 1"), std::string::npos) << error;
+    EXPECT_NE(error.find("re:[unterminated"), std::string::npos) << error;
+}
+
+TEST_F(FileDedupCliTest, ConfigRejectsInvalidPatternsAndIgnoresLegacyEadirKey) {
+    const fs::path cfg_path = temp_dir / "bad_patterns.json";
+    for (const char* bad : {"", "re:", "regex:", "ire:", "iregex:", "glob:",
+                            "re:[unterminated"}) {
+        {
+            std::ofstream ofs(cfg_path);
+            ofs << json{{"exclude_patterns", {bad}}}.dump(2);
+        }
+        filededup::ScannerConfig cfg;
+        std::string error;
+        EXPECT_FALSE(filededup::load_scanner_config(cfg_path, cfg, &error)) << bad;
+        EXPECT_NE(error.find("exclude_patterns"), std::string::npos) << error;
+        EXPECT_NE(error.find(bad), std::string::npos) << error;
+        // Transactional load: failure leaves the caller's config untouched.
+        EXPECT_EQ(cfg.exclude_patterns,
+                  (std::vector<std::string>{".git", "build", "node_modules", "*.tmp",
+                                            "cache", "@eaDir"}))
+            << bad;
+    }
+    {
+        std::ofstream ofs(cfg_path);
+        ofs << json{{"include_patterns", {"re:[unterminated"}}}.dump(2);
+    }
+    {
+        filededup::ScannerConfig cfg;
+        std::string error;
+        EXPECT_FALSE(filededup::load_scanner_config(cfg_path, cfg, &error));
+        EXPECT_NE(error.find("include_patterns"), std::string::npos) << error;
+        EXPECT_NE(error.find("re:[unterminated"), std::string::npos) << error;
+    }
+
+    const fs::path legacy_path = temp_dir / "legacy.json";
+    {
+        std::ofstream ofs(legacy_path);
+        ofs << json{
+            {"ignore_eadir", true},
+            {"exclude_patterns", {".git", "*.tmp"}}
+        }.dump(2);
+    }
+    filededup::ScannerConfig legacy_cfg;
+    std::string legacy_error;
+    bool saw_legacy = false;
+    ASSERT_TRUE(filededup::load_scanner_config(legacy_path, legacy_cfg,
+                                               &legacy_error, &saw_legacy))
+        << legacy_error;
+    EXPECT_TRUE(saw_legacy);
+    EXPECT_EQ(legacy_cfg.exclude_patterns,
+              (std::vector<std::string>{".git", "*.tmp"}));
 }
 
 TEST_F(FileDedupCliTest, NetworkFsAndStatSyncConfigParsingAndDetection) {
@@ -493,7 +687,6 @@ TEST_F(FileDedupCliTest, ScannerEmitsValidatedInventoryWithMetadataExcludeInclud
         ofs << json{
             {"exclude_patterns", {"skip_dir", "*.tmp"}},
             {"include_patterns", {"*.txt"}},
-            {"compute_hash", false},
             {"log_level", "debug"}
         }.dump(2);
     }
@@ -505,7 +698,7 @@ TEST_F(FileDedupCliTest, ScannerEmitsValidatedInventoryWithMetadataExcludeInclud
         " --storage json" +
         " --config " + shell_quote(cfg.string()) +
         " --output " + shell_quote(output.string()) +
-        " --hash --threads 2" +
+        " --threads 2" +
         " --workflow-id wf-phase1" +
         " --log-file " + shell_quote(log_file.string());
     ASSERT_EQ(std::system(cmd.c_str()), 0);
@@ -536,7 +729,7 @@ TEST_F(FileDedupCliTest, ScannerEmitsValidatedInventoryWithMetadataExcludeInclud
     EXPECT_NE(log_text.find("Scanned 1 files"), std::string::npos);
 }
 
-TEST_F(FileDedupCliTest, ScannerIgnoresEadirByDefaultAndHonorsIncludeEadirFlag) {
+TEST_F(FileDedupCliTest, ScannerHonorsEadirThroughExcludePatterns) {
     const fs::path root = temp_dir / "scan_root";
     fs::create_directories(root / "keep" / "@eaDir");
     {
@@ -544,8 +737,20 @@ TEST_F(FileDedupCliTest, ScannerIgnoresEadirByDefaultAndHonorsIncludeEadirFlag) 
         std::ofstream(root / "keep" / "@eaDir" / "meta.bin", std::ios::binary) << "meta";
     }
 
+    const fs::path exclude_cfg = temp_dir / "with_eadir.json";
+    {
+        std::ofstream ofs(exclude_cfg);
+        ofs << json{
+            {"exclude_patterns",
+             {".git", "build", "node_modules", "*.tmp", "cache", "@eaDir"}}
+        }.dump(2);
+    }
     const fs::path output = temp_dir / "inventory.json";
-    ASSERT_EQ(run_scanner(root, output), 0);
+    const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " " + shell_quote(root.string()) +
+        " --storage json --config " + shell_quote(exclude_cfg.string()) +
+        " --output " + shell_quote(output.string());
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
 
     json manifest;
     std::string err;
@@ -553,29 +758,401 @@ TEST_F(FileDedupCliTest, ScannerIgnoresEadirByDefaultAndHonorsIncludeEadirFlag) 
     ASSERT_EQ(manifest.at("files").size(), 1u);
     EXPECT_EQ(manifest.at("files")[0].at("filename"), "photo.jpg");
 
-    // Explicit opt-in scans @eaDir contents.
+    // Omitting @eaDir from exclude_patterns scans @eaDir contents.
+    const fs::path include_cfg = temp_dir / "without_eadir.json";
+    {
+        std::ofstream ofs(include_cfg);
+        ofs << json{
+            {"exclude_patterns",
+             {".git", "build", "node_modules", "*.tmp", "cache"}}
+        }.dump(2);
+    }
     const fs::path output2 = temp_dir / "inventory2.json";
-    const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+    const std::string cmd2 = shell_quote(FILEDEDUP_EXECUTABLE) +
         " " + shell_quote(root.string()) +
-        " --storage json --include-eadir --output " + shell_quote(output2.string());
-    ASSERT_EQ(std::system(cmd.c_str()), 0);
+        " --storage json --config " + shell_quote(include_cfg.string()) +
+        " --output " + shell_quote(output2.string());
+    ASSERT_EQ(std::system(cmd2.c_str()), 0);
 
     json manifest2;
     ASSERT_TRUE(filededup::read_json_manifest(output2, manifest2, &err)) << err;
     ASSERT_EQ(manifest2.at("files").size(), 2u);
+    bool saw_meta = false;
+    for (const auto& file : manifest2.at("files")) {
+        if (file.at("filename") == "meta.bin") {
+            saw_meta = true;
+        }
+    }
+    EXPECT_TRUE(saw_meta);
 }
 
-TEST_F(FileDedupCliTest, ScannerRejectsCombiningIncludeAndIgnoreEadir) {
+TEST_F(FileDedupCliTest, ScannerRejectsRemovedPatternAndEadirFlags) {
     const fs::path root = temp_dir / "root";
     fs::create_directories(root);
     std::ofstream(root / "a.txt") << "a";
 
+    const std::array<std::string, 5> commands = {
+        "--exclude a.txt",
+        "--include '*.txt'",
+        "--include-eadir",
+        "--ignore-eadir",
+        "--hash"
+    };
+    for (const auto& flags : commands) {
+        const fs::path output = temp_dir / "out.json";
+        const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+            " " + shell_quote(root.string()) +
+            " --storage json " + flags +
+            " --output " + shell_quote(output.string()) +
+            " >/dev/null 2>&1";
+        EXPECT_EQ(std::system(cmd.c_str()) >> 8, 2) << flags;
+        EXPECT_FALSE(fs::exists(output)) << flags;
+    }
+}
+
+TEST_F(FileDedupCliTest, ScannerExcludeRegexPrunesDirectory) {
+    const fs::path root = temp_dir / "scan_root";
+    fs::create_directories(root / "skip_me" / "deeper");
+    fs::create_directories(root / "keep");
+    {
+        std::ofstream(root / "sibling.txt", std::ios::binary) << "sibling";
+        std::ofstream(root / "skip_me" / "nested.txt", std::ios::binary) << "nested";
+        std::ofstream(root / "skip_me" / "deeper" / "secret.txt", std::ios::binary) << "secret";
+        std::ofstream(root / "keep" / "normal.txt", std::ios::binary) << "normal";
+    }
+
+    const fs::path cfg = temp_dir / "regex_exclude.json";
+    {
+        std::ofstream ofs(cfg);
+        ofs << json{
+            {"exclude_patterns", {"re:(^|/)skip_me(/|$)"}},
+            {"include_patterns", json::array()}
+        }.dump(2);
+    }
+    const fs::path output = temp_dir / "inventory.json";
     const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
         " " + shell_quote(root.string()) +
-        " --storage json --include-eadir --ignore-eadir" +
-        " --output " + shell_quote((temp_dir / "out.json").string()) +
+        " --storage json --config " + shell_quote(cfg.string()) +
+        " --output " + shell_quote(output.string());
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    json manifest;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(output, manifest, &err)) << err;
+    ASSERT_EQ(manifest.at("files").size(), 2u);
+    bool saw_sibling = false;
+    bool saw_normal = false;
+    for (const auto& file : manifest.at("files")) {
+        const std::string name = file.at("filename");
+        EXPECT_NE(name, "nested.txt");
+        EXPECT_NE(name, "secret.txt");
+        saw_sibling = saw_sibling || name == "sibling.txt";
+        saw_normal = saw_normal || name == "normal.txt";
+    }
+    EXPECT_TRUE(saw_sibling);
+    EXPECT_TRUE(saw_normal);
+}
+
+TEST_F(FileDedupCliTest, ScannerIncludeRegexDoesNotPruneDirectories) {
+    const fs::path root = temp_dir / "scan_root";
+    fs::create_directories(root / "keep" / "nested");
+    {
+        std::ofstream(root / "keep" / "abc.txt", std::ios::binary) << "abc";
+        std::ofstream(root / "keep" / "photo.jpg", std::ios::binary) << "img";
+        std::ofstream(root / "keep" / "nested" / "def.txt", std::ios::binary) << "def";
+    }
+
+    const fs::path cfg = temp_dir / "regex_include.json";
+    {
+        std::ofstream ofs(cfg);
+        ofs << json{
+            {"exclude_patterns", json::array()},
+            {"include_patterns", {"ire:\\.txt$"}}
+        }.dump(2);
+    }
+    const fs::path output = temp_dir / "inventory.json";
+    const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " " + shell_quote(root.string()) +
+        " --storage json --config " + shell_quote(cfg.string()) +
+        " --output " + shell_quote(output.string());
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    json manifest;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(output, manifest, &err)) << err;
+    ASSERT_EQ(manifest.at("files").size(), 2u);
+    bool saw_abc = false;
+    bool saw_def = false;
+    for (const auto& file : manifest.at("files")) {
+        const std::string name = file.at("filename");
+        EXPECT_NE(name, "photo.jpg");
+        saw_abc = saw_abc || name == "abc.txt";
+        saw_def = saw_def || name == "def.txt";
+    }
+    EXPECT_TRUE(saw_abc);
+    EXPECT_TRUE(saw_def);
+}
+
+TEST_F(FileDedupCliTest, ScannerInvalidPatternsExitTwoBeforeInventory) {
+    const fs::path root = temp_dir / "root";
+    fs::create_directories(root);
+    std::ofstream(root / "a.txt") << "a";
+
+    struct Case {
+        const char* field;
+        const char* pattern;
+    };
+    const std::array<Case, 2> cases = {{
+        {"exclude_patterns", "re:[unterminated"},
+        {"include_patterns", "re:"},
+    }};
+    for (std::size_t index = 0; index < cases.size(); ++index) {
+        const fs::path cfg = temp_dir / ("invalid_" + std::to_string(index) + ".json");
+        {
+            std::ofstream ofs(cfg);
+            ofs << json{{cases[index].field, {cases[index].pattern}}}.dump(2);
+        }
+        const fs::path output = temp_dir / ("out_" + std::to_string(index) + ".json");
+        const fs::path stderr_path = temp_dir / ("err_" + std::to_string(index) + ".txt");
+        const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+            " " + shell_quote(root.string()) +
+            " --storage json --config " + shell_quote(cfg.string()) +
+            " --output " + shell_quote(output.string()) +
+            " 2> " + shell_quote(stderr_path.string());
+        ASSERT_EQ(std::system(cmd.c_str()) >> 8, 2);
+        EXPECT_FALSE(fs::exists(output));
+        std::ifstream err_file(stderr_path);
+        const std::string err_text((std::istreambuf_iterator<char>(err_file)), {});
+        EXPECT_NE(err_text.find(cases[index].pattern), std::string::npos) << err_text;
+        EXPECT_NE(err_text.find(cases[index].field), std::string::npos) << err_text;
+    }
+}
+
+TEST_F(FileDedupCliTest, ScannerAutoLoadsHomeConfigAndPositionalRootsOverrideIt) {
+    const fs::path home = temp_dir / "home";
+    const fs::path cwd = temp_dir / "auto_cwd";
+    const fs::path root = temp_dir / "scan_root";
+    const fs::path other_root = temp_dir / "other_root";
+    const fs::path user_cfg = home / ".config" / "filededup" / "settings.json";
+    fs::create_directories(user_cfg.parent_path());
+    fs::create_directories(cwd / "config");
+    fs::create_directories(root);
+    fs::create_directories(other_root);
+    {
+        std::ofstream(root / "auto_skip.txt", std::ios::binary) << "skip";
+        std::ofstream(root / "keep.txt", std::ios::binary) << "keep";
+        std::ofstream(other_root / "other.txt", std::ios::binary) << "other";
+    }
+    {
+        std::ofstream ofs(user_cfg);
+        ofs << json{
+            {"roots", {other_root.string()}},
+            {"exclude_patterns", {"auto_skip.txt"}},
+            {"include_patterns", json::array()}
+        }.dump(2);
+    }
+    // The process CWD is not searched; a malformed CWD config must be ignored.
+    {
+        std::ofstream ofs(cwd / "config" / "settings.json");
+        ofs << "{ this is not valid json";
+    }
+
+    const fs::path output = temp_dir / "inventory.json";
+    const fs::path log_file = temp_dir / "scan.log";
+    const std::string cmd = "cd " + shell_quote(cwd.string()) + " && env HOME=" +
+        shell_quote(home.string()) + " " + shell_quote(FILEDEDUP_EXECUTABLE) + " " +
+        shell_quote(root.string()) +
+        " --storage json --output " + shell_quote(output.string()) +
+        " --log-file " + shell_quote(log_file.string());
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    json manifest;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(output, manifest, &err)) << err;
+    ASSERT_EQ(manifest.at("files").size(), 1u);
+    EXPECT_EQ(manifest.at("files")[0].at("filename"), "keep.txt");
+
+    std::ifstream log_stream(log_file);
+    const std::string log_text((std::istreambuf_iterator<char>(log_stream)), {});
+    EXPECT_NE(log_text.find("config=" + user_cfg.string()), std::string::npos);
+    EXPECT_NE(log_text.find("exclude_patterns=1"), std::string::npos);
+    EXPECT_NE(log_text.find("include_patterns=0"), std::string::npos);
+}
+
+TEST_F(FileDedupCliTest, ScannerMalformedHomeConfigExitsTwoWithoutFallback) {
+    const fs::path home = temp_dir / "malformed_home";
+    const fs::path root = temp_dir / "scan_root";
+    const fs::path user_cfg = home / ".config" / "filededup" / "settings.json";
+    fs::create_directories(user_cfg.parent_path());
+    fs::create_directories(root);
+    std::ofstream(root / "keep.txt", std::ios::binary) << "keep";
+
+    const std::array<std::string, 2> bad_contents = {
+        "{ this is not valid json",
+        R"({"threads": "many"})"
+    };
+    for (std::size_t index = 0; index < bad_contents.size(); ++index) {
+        {
+            std::ofstream ofs(user_cfg);
+            ofs << bad_contents[index];
+        }
+        const fs::path output =
+            temp_dir / ("inventory_" + std::to_string(index) + ".json");
+        const fs::path stderr_path =
+            temp_dir / ("stderr_" + std::to_string(index) + ".txt");
+        const std::string cmd = "env HOME=" + shell_quote(home.string()) + " " +
+            shell_quote(FILEDEDUP_EXECUTABLE) + " " + shell_quote(root.string()) +
+            " --storage json --output " + shell_quote(output.string()) +
+            " 2> " + shell_quote(stderr_path.string());
+        ASSERT_EQ(std::system(cmd.c_str()) >> 8, 2);
+        EXPECT_FALSE(fs::exists(output));
+        std::ifstream err_file(stderr_path);
+        const std::string err_text((std::istreambuf_iterator<char>(err_file)), {});
+        EXPECT_NE(err_text.find(user_cfg.string()), std::string::npos) << err_text;
+    }
+}
+
+TEST_F(FileDedupCliTest, ScannerDanglingHomeConfigSymlinkExitsTwo) {
+    const fs::path home = temp_dir / "dangling_home";
+    const fs::path root = temp_dir / "scan_root";
+    const fs::path user_cfg = home / ".config" / "filededup" / "settings.json";
+    fs::create_directories(user_cfg.parent_path());
+    fs::create_directories(root);
+    std::ofstream(root / "keep.txt", std::ios::binary) << "keep";
+    std::error_code link_ec;
+    fs::create_symlink("no_such_target.json", user_cfg, link_ec);
+    if (link_ec) {
+        GTEST_SKIP() << "Symbolic links are unavailable: " << link_ec.message();
+    }
+
+    const fs::path output = temp_dir / "dangling_inventory.json";
+    const std::string cmd = "env HOME=" + shell_quote(home.string()) + " " +
+        shell_quote(FILEDEDUP_EXECUTABLE) + " " + shell_quote(root.string()) +
+        " --storage json --output " + shell_quote(output.string()) +
         " >/dev/null 2>&1";
     EXPECT_EQ(std::system(cmd.c_str()) >> 8, 2);
+    EXPECT_FALSE(fs::exists(output));
+}
+
+TEST_F(FileDedupCliTest, ScannerSkipsExplicitRootExcludedByComponentOnly) {
+    const fs::path photos = temp_dir / "photos";
+    fs::create_directories(photos / "@eaDir" / "sub");
+    {
+        std::ofstream(photos / "keep.jpg", std::ios::binary) << "keep";
+        std::ofstream(photos / "@eaDir" / "sub" / "thumb.bin", std::ios::binary) << "thumb";
+    }
+
+    const fs::path eadir_cfg = temp_dir / "eadir_root.json";
+    {
+        std::ofstream ofs(eadir_cfg);
+        ofs << json{{"exclude_patterns", {"@eaDir"}}}.dump(2);
+    }
+    const fs::path output = temp_dir / "excluded_root.json";
+    const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " " + shell_quote((photos / "@eaDir" / "sub").string()) +
+        " --storage json --config " + shell_quote(eadir_cfg.string()) +
+        " --output " + shell_quote(output.string());
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    json manifest;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(output, manifest, &err)) << err;
+    EXPECT_TRUE(manifest.at("files").empty());
+
+    // A regex that matches across the absolute root string must not match components.
+    const fs::path absolute_cfg = temp_dir / "absolute_root.json";
+    const std::string cross_component_pattern =
+        "re:" + temp_dir.filename().string() + "/photos$";
+    {
+        std::ofstream ofs(absolute_cfg);
+        ofs << json{{"exclude_patterns", {cross_component_pattern}}}.dump(2);
+    }
+    const fs::path output2 = temp_dir / "absolute_root_inventory.json";
+    const std::string cmd2 = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " " + shell_quote(photos.string()) +
+        " --storage json --config " + shell_quote(absolute_cfg.string()) +
+        " --output " + shell_quote(output2.string());
+    ASSERT_EQ(std::system(cmd2.c_str()), 0);
+
+    json manifest2;
+    ASSERT_TRUE(filededup::read_json_manifest(output2, manifest2, &err)) << err;
+    ASSERT_EQ(manifest2.at("files").size(), 2u);
+    bool saw_keep = false;
+    for (const auto& file : manifest2.at("files")) {
+        if (file.at("filename") == "keep.jpg") {
+            saw_keep = true;
+        }
+    }
+    EXPECT_TRUE(saw_keep);
+
+    // Non-filename components ("", ".", "/") must never match: a trailing
+    // slash, a leading "./", and the filesystem root are not path names.
+    const auto scan_with_pattern = [&](const std::string& root_arg,
+                                       const std::string& pattern,
+                                       const char* cfg_name,
+                                       const char* out_name,
+                                       const fs::path& cwd) {
+        const fs::path cfg = temp_dir / cfg_name;
+        {
+            std::ofstream ofs(cfg);
+            ofs << json{{"exclude_patterns", {pattern}}}.dump(2);
+        }
+        const fs::path out = temp_dir / out_name;
+        const std::string cmd = "cd " + shell_quote(cwd.string()) + " && " +
+            shell_quote(FILEDEDUP_EXECUTABLE) + " " + shell_quote(root_arg) +
+            " --storage json --config " + shell_quote(cfg.string()) +
+            " --output " + shell_quote(out.string());
+        EXPECT_EQ(std::system(cmd.c_str()), 0);
+        json manifest;
+        EXPECT_TRUE(filededup::read_json_manifest(out, manifest, &err)) << err;
+        bool found_keep = false;
+        for (const auto& file : manifest.at("files")) {
+            found_keep = found_keep || file.at("filename") == "keep.jpg";
+        }
+        return found_keep;
+    };
+
+    EXPECT_TRUE(scan_with_pattern(photos.string() + "/", "re:^$", "empty_comp.json",
+                                  "empty_comp_out.json", temp_dir));
+    EXPECT_TRUE(scan_with_pattern(photos.string(), "/", "slash_comp.json",
+                                  "slash_comp_out.json", temp_dir));
+    EXPECT_TRUE(scan_with_pattern("./photos", ".", "dot_comp.json",
+                                  "dot_comp_out.json", temp_dir));
+}
+
+TEST_F(FileDedupCliTest, ScannerLegacyIgnoreEadirLogsWarningAndDoesNotProtectEadir) {
+    const fs::path root = temp_dir / "scan_root";
+    fs::create_directories(root / "@eaDir");
+    {
+        std::ofstream(root / "photo.jpg", std::ios::binary) << "img";
+        std::ofstream(root / "@eaDir" / "meta.bin", std::ios::binary) << "meta";
+    }
+    const fs::path cfg = temp_dir / "legacy.json";
+    {
+        std::ofstream ofs(cfg);
+        ofs << json{
+            {"ignore_eadir", true},
+            {"exclude_patterns", json::array()}
+        }.dump(2);
+    }
+    const fs::path output = temp_dir / "inventory.json";
+    const fs::path log_file = temp_dir / "scan.log";
+    const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " " + shell_quote(root.string()) +
+        " --storage json --config " + shell_quote(cfg.string()) +
+        " --output " + shell_quote(output.string()) +
+        " --log-file " + shell_quote(log_file.string());
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+
+    json manifest;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(output, manifest, &err)) << err;
+    ASSERT_EQ(manifest.at("files").size(), 2u);
+
+    std::ifstream log_stream(log_file);
+    const std::string log_text((std::istreambuf_iterator<char>(log_stream)), {});
+    EXPECT_NE(log_text.find("[WARN] [scanner]"), std::string::npos);
+    EXPECT_NE(log_text.find("ignore_eadir"), std::string::npos);
 }
 
 TEST_F(FileDedupCliTest, NetworkAwareHashWorkPartitionsAndSerializesNetworkItems) {
@@ -615,17 +1192,20 @@ TEST_F(FileDedupCliTest, NetworkAwareHashWorkPartitionsAndSerializesNetworkItems
 
 TEST_F(FileDedupCliTest, ScannerReportsNetworkAndLocalHashConcurrency) {
     const fs::path root = temp_dir / "root";
+    const fs::path cfg = temp_dir / "settings.json";
     fs::create_directories(root);
     std::ofstream(root / "a.txt") << "a";
     std::ofstream(root / "b.txt") << "b";
+    std::ofstream(cfg) << "{}";
 
     const auto run_scan = [&](const std::string& mode) {
         const fs::path output = temp_dir / ("inventory_" + mode + ".json");
         const fs::path log = temp_dir / ("scan_" + mode + ".log");
         const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
             " " + shell_quote(root.string()) +
+            " --config " + shell_quote(cfg.string()) +
             " --storage json --network-fs " + mode +
-            " --hash --threads 4 --output " + shell_quote(output.string()) +
+            " --threads 4 --output " + shell_quote(output.string()) +
             " --log-file " + shell_quote(log.string());
         EXPECT_EQ(std::system(cmd.c_str()), 0);
 
@@ -639,6 +1219,111 @@ TEST_F(FileDedupCliTest, ScannerReportsNetworkAndLocalHashConcurrency) {
     EXPECT_NE(run_scan("off").find(
                   "total=2 local=2 local_threads=4 network=0 network_threads=0"),
               std::string::npos);
+}
+
+TEST_F(FileDedupCliTest, ScannerHashesByDefaultAndNoHashDisables) {
+    const fs::path root = temp_dir / "root";
+    const fs::path cfg = temp_dir / "settings.json";
+    fs::create_directories(root);
+    std::ofstream(root / "a.txt", std::ios::binary) << "abc";
+    std::ofstream(root / "b.txt", std::ios::binary) << "def";
+    std::ofstream(cfg) << "{}";
+
+    const auto scan = [&](const fs::path& output, const std::string& extra_flags) {
+        const std::string cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+            " " + shell_quote(root.string()) +
+            " --storage json --config " + shell_quote(cfg.string()) +
+            extra_flags + " --output " + shell_quote(output.string());
+        return std::system(cmd.c_str());
+    };
+
+    const fs::path default_output = temp_dir / "default_inventory.json";
+    ASSERT_EQ(scan(default_output, ""), 0);
+    json default_manifest;
+    std::string err;
+    ASSERT_TRUE(filededup::read_json_manifest(default_output, default_manifest, &err)) << err;
+    ASSERT_EQ(default_manifest.at("files").size(), 2u);
+    bool saw_a = false;
+    bool saw_b = false;
+    for (const auto& file : default_manifest.at("files")) {
+        ASSERT_TRUE(file.at("sha256").is_string()) << file.at("filename");
+        EXPECT_EQ(file.at("sha256").get<std::string>().size(), 64u);
+        if (file.at("filename") == "a.txt") {
+            saw_a = true;
+            EXPECT_EQ(file.at("sha256"),
+                      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        } else if (file.at("filename") == "b.txt") {
+            saw_b = true;
+        }
+    }
+    EXPECT_TRUE(saw_a);
+    EXPECT_TRUE(saw_b);
+
+    const fs::path no_hash_output = temp_dir / "nohash_inventory.json";
+    ASSERT_EQ(scan(no_hash_output, " --no-hash"), 0);
+    json no_hash_manifest;
+    ASSERT_TRUE(filededup::read_json_manifest(no_hash_output, no_hash_manifest, &err)) << err;
+    ASSERT_EQ(no_hash_manifest.at("files").size(), 2u);
+    for (const auto& file : no_hash_manifest.at("files")) {
+        EXPECT_TRUE(file.at("sha256").is_null()) << file.at("filename");
+    }
+}
+
+TEST_F(FileDedupCliTest, ScannerAutoThreadsDefaultAndExplicitOverride) {
+    const fs::path root = temp_dir / "root";
+    const fs::path cfg = temp_dir / "settings.json";
+    fs::create_directories(root);
+    std::ofstream(root / "a.txt", std::ios::binary) << "abc";
+    std::ofstream(cfg) << "{}";
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t expected_threads =
+        static_cast<std::size_t>(hw == 0 ? 1u : (hw > 1 ? hw - 1 : 1u));
+    const std::string expected_text = std::to_string(expected_threads);
+
+    const fs::path auto_output = temp_dir / "auto_inventory.json";
+    const fs::path auto_log = temp_dir / "auto.log";
+    const std::string auto_cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " " + shell_quote(root.string()) +
+        " --storage json --config " + shell_quote(cfg.string()) +
+        " --output " + shell_quote(auto_output.string()) +
+        " --log-file " + shell_quote(auto_log.string());
+    ASSERT_EQ(std::system(auto_cmd.c_str()), 0);
+
+    std::ifstream auto_stream(auto_log);
+    const std::string auto_text((std::istreambuf_iterator<char>(auto_stream)), {});
+    EXPECT_NE(auto_text.find("hash=true threads=" + expected_text +
+                             " threads_requested=0 network_fs="),
+              std::string::npos) << auto_text;
+    EXPECT_NE(auto_text.find("Computing SHA-256 hashes: total=1 local=1 local_threads=" +
+                             expected_text),
+              std::string::npos) << auto_text;
+
+    const fs::path explicit_output = temp_dir / "explicit_inventory.json";
+    const fs::path explicit_log = temp_dir / "explicit.log";
+    const std::string explicit_cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " " + shell_quote(root.string()) +
+        " --storage json --config " + shell_quote(cfg.string()) +
+        " --threads 4 --output " + shell_quote(explicit_output.string()) +
+        " --log-file " + shell_quote(explicit_log.string());
+    ASSERT_EQ(std::system(explicit_cmd.c_str()), 0);
+
+    std::ifstream explicit_stream(explicit_log);
+    const std::string explicit_text((std::istreambuf_iterator<char>(explicit_stream)), {});
+    EXPECT_NE(explicit_text.find("hash=true threads=4 network_fs="), std::string::npos)
+        << explicit_text;
+    EXPECT_EQ(explicit_text.find("threads_requested="), std::string::npos);
+    EXPECT_NE(explicit_text.find("Computing SHA-256 hashes: total=1 local=1 local_threads=4"),
+              std::string::npos) << explicit_text;
+
+    const fs::path rejected_output = temp_dir / "rejected_inventory.json";
+    const std::string rejected_cmd = shell_quote(FILEDEDUP_EXECUTABLE) +
+        " " + shell_quote(root.string()) +
+        " --storage json --config " + shell_quote(cfg.string()) +
+        " --threads 0 --output " + shell_quote(rejected_output.string()) +
+        " >/dev/null 2>&1";
+    EXPECT_EQ(std::system(rejected_cmd.c_str()) >> 8, 2);
+    EXPECT_FALSE(fs::exists(rejected_output));
 }
 
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
@@ -665,7 +1350,9 @@ TEST_F(FileDedupCliTest, DefaultLmdbModeFailsClearlyWhenCatalogMissingWithoutCre
 TEST_F(FileDedupCliTest, LmdbScannerIncrementalDiffHandlesUnchangedModifiedAndMovedFiles) {
     const fs::path root = temp_dir / "archive";
     const fs::path db = temp_dir / "catalog.lmdb";
+    const fs::path cfg = temp_dir / "settings.json";
     fs::create_directories(root);
+    std::ofstream(cfg) << "{}";
 
     const fs::path f_same = root / "same.txt";
     const fs::path f_mod = root / "mod.txt";
@@ -680,10 +1367,11 @@ TEST_F(FileDedupCliTest, LmdbScannerIncrementalDiffHandlesUnchangedModifiedAndMo
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog init --db " +
                            shell_quote(db.string())).c_str()), 0);
 
-    // Initial scan (default LMDB mode, with --hash).
+    // Initial scan (default LMDB mode, hashing on by default).
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
                            shell_quote(root.string()) + " --db " +
-                           shell_quote(db.string()) + " --hash").c_str()), 0);
+                           shell_quote(db.string()) + " --config " +
+                           shell_quote(cfg.string())).c_str()), 0);
 
     uint64_t same_id = 0, mod_id = 0, orig_id = 0;
     {
@@ -713,10 +1401,11 @@ TEST_F(FileDedupCliTest, LmdbScannerIncrementalDiffHandlesUnchangedModifiedAndMo
     std::ofstream(f_mod, std::ios::binary) << "v2-modified";
     fs::rename(f_orig, f_moved);
 
-    // Second scan without --hash: unchanged & moved stay Done; modified resets to Pending & clears hash.
+    // Second scan with --no-hash: unchanged & moved stay Done; modified resets to Pending & clears hash.
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
                            shell_quote(root.string()) + " --db " +
-                           shell_quote(db.string())).c_str()), 0);
+                           shell_quote(db.string()) + " --config " +
+                           shell_quote(cfg.string()) + " --no-hash").c_str()), 0);
 
     {
         filededup::CatalogStore store;
@@ -749,7 +1438,9 @@ TEST_F(FileDedupCliTest, LmdbScannerIncrementalDiffHandlesUnchangedModifiedAndMo
 TEST_F(FileDedupCliTest, LmdbScannerNetworkFsModeDisablesDevInodeRenameMatching) {
     const fs::path root = temp_dir / "archive";
     const fs::path db = temp_dir / "catalog.lmdb";
+    const fs::path cfg = temp_dir / "settings.json";
     fs::create_directories(root);
+    std::ofstream(cfg) << "{}";
 
     const fs::path f_old = root / "old.txt";
     const fs::path f_new = root / "new.txt";
@@ -761,7 +1452,8 @@ TEST_F(FileDedupCliTest, LmdbScannerNetworkFsModeDisablesDevInodeRenameMatching)
                            shell_quote(db.string())).c_str()), 0);
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
                            shell_quote(root.string()) + " --db " +
-                           shell_quote(db.string()) + " --hash").c_str()), 0);
+                           shell_quote(db.string()) + " --config " +
+                           shell_quote(cfg.string())).c_str()), 0);
 
     // Rename preserves device_id/inode, so a default scan would match it as "moved".
     fs::rename(f_old, f_new);
@@ -771,7 +1463,8 @@ TEST_F(FileDedupCliTest, LmdbScannerNetworkFsModeDisablesDevInodeRenameMatching)
     const fs::path out = temp_dir / "scan.out";
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
                            shell_quote(root.string()) + " --db " +
-                           shell_quote(db.string()) + " --network-fs on > " +
+                           shell_quote(db.string()) + " --config " +
+                           shell_quote(cfg.string()) + " --network-fs on > " +
                            shell_quote(out.string()) + " 2>&1").c_str()), 0);
 
     std::ifstream ofs(out);
@@ -783,16 +1476,19 @@ TEST_F(FileDedupCliTest, LmdbScannerNetworkFsModeDisablesDevInodeRenameMatching)
 TEST_F(FileDedupCliTest, LmdbScannerLimitsNetworkHashWorkers) {
     const fs::path root = temp_dir / "archive";
     const fs::path db = temp_dir / "catalog.lmdb";
+    const fs::path cfg = temp_dir / "settings.json";
     const fs::path log = temp_dir / "scan.log";
     fs::create_directories(root);
     std::ofstream(root / "a.txt") << "a";
     std::ofstream(root / "b.txt") << "b";
+    std::ofstream(cfg) << "{}";
 
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog init --db " +
                            shell_quote(db.string())).c_str()), 0);
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
                            shell_quote(root.string()) + " --db " + shell_quote(db.string()) +
-                           " --network-fs on --hash --threads 4 --log-file " +
+                           " --config " + shell_quote(cfg.string()) +
+                           " --network-fs on --threads 4 --log-file " +
                            shell_quote(log.string())).c_str()), 0);
 
     std::ifstream log_stream(log);
@@ -897,7 +1593,7 @@ TEST_F(FileDedupCliTest, LmdbMetadataExtractorResumesHashesDualLookupRawOptInAnd
                            shell_quote(db.string())).c_str()), 0);
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
                            shell_quote(root.string()) + " --db " +
-                           shell_quote(db.string())).c_str()), 0);
+                           shell_quote(db.string()) + " --no-hash").c_str()), 0);
 
     // Delete one file before extraction to trigger an explicit hash error.
     fs::remove(gone);
@@ -1437,16 +2133,19 @@ TEST_F(FileDedupCliTest, M4CatalogCheckVerifiesIntegrityAndRejectsMissingCatalog
 
     const fs::path db = temp_dir / "check.lmdb";
     const fs::path root = temp_dir / "check_root";
+    const fs::path cfg = temp_dir / "check_settings.json";
     const fs::path check_json = temp_dir / "check.json";
     fs::create_directories(root);
     std::ofstream(root / "a.txt", std::ios::binary) << "alpha";
     std::ofstream(root / "b.txt", std::ios::binary) << "alpha";
+    std::ofstream(cfg) << "{}";
 
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog init --db " +
                            shell_quote(db.string())).c_str()), 0);
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
                            shell_quote(root.string()) + " --db " +
-                           shell_quote(db.string()) + " --hash").c_str()), 0);
+                           shell_quote(db.string()) + " --config " +
+                           shell_quote(cfg.string())).c_str()), 0);
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " catalog check --db " +
                            shell_quote(db.string()) + " --json > " +
                            shell_quote(check_json.string())).c_str()), 0);

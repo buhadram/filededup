@@ -109,6 +109,8 @@ display_metadata.py --help
 
 When run outside the repository without `--config`, `duplicate_evaluator` automatically falls back to `/usr/local/etc/filededup/scoring_rules.json` if `./config/scoring_rules.json` does not exist (and then to built-in defaults if neither is present).
 
+With no `--config`, `filededup` (the scanner) loads `${HOME}/.config/filededup/settings.json`, then `<installation root>/etc/filededup/settings.json` (default `/usr/local/etc/filededup/settings.json`), and finally built-in defaults if neither file exists. A candidate file that exists but is malformed or contains invalid patterns is an error (exit `2`); the scanner does not skip it in favor of the next candidate. Include/exclude rules, including `@eaDir`, are edited in that `settings.json` file; pattern and `@eaDir` rules are not CLI flags. The default settings enable SHA-256 hashing (`"compute_hash": true`, skip with `--no-hash`) and auto worker threads (`"threads": 0`, resolved to `max(1, CPU threads - 1)`; `--threads <N>` requires `N >= 1`).
+
 ### Docker on Synology DS923+
 
 Docker/Container Manager deployment files are isolated in [`deployment/`](deployment/). The package includes an AMD64 multi-stage image, read-only and mutation-gated Compose services, LMDB backup tooling, and an automated container smoke test.
@@ -337,27 +339,49 @@ Then `./build/filescanner /mnt/synonas/photo --db filededup.lmdb` works the same
 - `--storage <lmdb|json>` — storage backend (default: `lmdb`; opens existing catalog only)
 - `--db <path>` — existing LMDB catalog path (default: `filededup.lmdb`)
 - `--batch-size <N>` — LMDB write batch size (default: `1000`)
-- `--config <path>` — load scanner settings from JSON (e.g. `config/settings.json`)
+- `--config <path>` — optional scanner settings JSON. With no `--config`, lookup order is `${HOME}/.config/filededup/settings.json`, then `/usr/local/etc/filededup/settings.json` (`<installation root>/etc/filededup/settings.json`), then built-in defaults if neither file exists (built-in default `exclude_patterns`: `.git`, `build`, `node_modules`, `*.tmp`, `cache`, `@eaDir`)
 - `--output <path>` — output inventory path for `--storage json` (default: `file_inventory.json`)
 - `--progress-file <path>` — atomically write live scan progress JSON for monitoring (also configurable as `"progress_file"` in `--config`)
-- `--exclude <pattern>` — exclude files/directories matching glob (repeatable)
-- `--include <pattern>` — include only files matching glob (repeatable)
 - `--follow-symlinks` — follow symbolic links (default: skip)
-- `--include-eadir` — include Synology `@eaDir` metadata directories (default: ignored)
-- `--ignore-eadir` — ignore Synology `@eaDir` metadata directories (default); cannot be combined with `--include-eadir`
 - `--network-fs <auto|on|off>` — network filesystem handling mode (default: `auto`; detects CIFS/SMB/NFS via `statfs(2)`)
 - `--stat-sync <default|dont-sync|force-sync>` — `statx(2)` attribute-cache synchronization mode (default: `default`)
 - `--io-retries <N>` — bounded retries for transient `ESTALE`/network errors (default: `3`)
 - `--io-retry-delay-ms <N>` — initial backoff delay between retries (default: `100`)
-- `--hash` — compute SHA-256 content hashes during scan
-- `--threads <N>` — worker-thread limit for local-file hashing (default: `1`); network files always use one worker
+- `--no-hash` — skip SHA-256 content hashing during scan (hashing is on by default; set `"compute_hash": false` in `settings.json` to disable it persistently)
+- `--threads <N>` — local-file hashing workers (`N >= 1`; default: auto = `max(1, CPU threads - 1)`, configured with `"threads": 0` in `settings.json`); network files always use one worker
 - `--workflow-id <id>` — override generated workflow identifier
 - `--log-level <debug|info|warn|error>` — log verbosity (default: `info`)
 - `--log-file <path>` — append structured logs to file
 
 In LMDB mode, scans perform incremental `(device_id, inode, size_bytes, mtime_ns)` diffing to skip unchanged files, reset modified files to `pending`, and update moved/renamed paths while preserving `file_id`.
 
-On CIFS/SMB or NFS mounts, `device_id`/inode values are remount-volatile and CIFS mounts without `serverino` synthesize ephemeral inodes. In network filesystem mode the scanner matches unchanged files by `(path, size_bytes, mtime_ns)`, disables cross-remount `(device_id, inode)` rename heuristics, retries transient `ESTALE`/network errors with bounded backoff, and aborts a root cleanly on repeated mount-outage errors instead of hanging or falsely treating files as deleted. Network files use 4 MiB hash read buffers and one hashing worker. In mixed local/network scans, local files retain the `--threads` limit and the local/network groups run separately. Keep the LMDB catalog on local storage (never on the network share).
+SHA-256 hashing is enabled by default (`"compute_hash": true` in `settings.json`); use `--no-hash` for a metadata-only run. Local hashing workers default to auto (one CPU thread left for the OS): `"threads": 0` resolves to `max(1, CPU threads - 1)`, and `--threads <N>` requires `N >= 1`.
+
+On CIFS/SMB or NFS mounts, `device_id`/inode values are remount-volatile and CIFS mounts without `serverino` synthesize ephemeral inodes. In network filesystem mode the scanner matches unchanged files by `(path, size_bytes, mtime_ns)`, disables cross-remount `(device_id, inode)` rename heuristics, retries transient `ESTALE`/network errors with bounded backoff, and aborts a root cleanly on repeated mount-outage errors instead of hanging or falsely treating files as deleted. Network files use 4 MiB hash read buffers and one hashing worker. In mixed local/network scans, local files retain the resolved local worker count and the local/network groups run separately. Keep the LMDB catalog on local storage (never on the network share).
+
+#### Include and exclude patterns
+
+Include/exclude rules live in `settings.json`. A minimal copy-paste fragment:
+
+```json
+{
+  "roots": ["."],
+  "exclude_patterns": [".git", "build", "node_modules", "*.tmp", "cache", "@eaDir"],
+  "include_patterns": []
+}
+```
+
+- Patterns are JSON strings. Globs are the default (`*` matches zero or more characters, `?` matches one character), case-sensitive, and must match the whole filename or the whole `/`-separated relative path.
+- `@eaDir` in `exclude_patterns` is what skips Synology metadata directories. Removing it from the array scans them. `"ignore_eadir"` is no longer read; `@eaDir` is excluded only when it appears in `exclude_patterns` (and a warning is logged if the obsolete key is present).
+- `"cache"` prunes a directory named `cache`. `"cache/*"` does not prune that directory; it only matches entries below it.
+- Prefixes are case-sensitive and recognized only at the start of a pattern:
+  - `glob:` — explicit glob, e.g. `"glob:re:notes*.txt"` (needed when a literal glob starts with a prefix)
+  - `re:` or `regex:` — case-sensitive ECMAScript regex search (`std::regex_search`), e.g. `"re:^IMG_\\d{4}\\.JPG$"` or `"regex:(^|/)#recycle(/|$)"`
+  - `ire:` or `iregex:` — case-insensitive regex search, e.g. `"ire:\\.(jpe?g|heic|raw)$"` or `"iregex:^thumbs\\.db$"`
+- JSON escaping: a regex backslash is `\\` in the file, for example `"ire:\\.(jpe?g|heic)$"`.
+- An exclude match on a directory prunes that subtree. Include patterns apply only to files; an empty `include_patterns` array means all non-excluded files.
+- For a one-off rule set, copy `settings.json`, edit it, and pass `--config /path/to/copy.json`; flags cannot add a pattern for a single run.
+- `sudo cmake --install` overwrites `/usr/local/etc/filededup/settings.json`; merge system-wide edits back after installing. Per-user overrides belong in `${HOME}/.config/filededup/settings.json` (loaded first and unaffected by install) or in a separate file passed with `--config`.
 
 ### 2. Metadata Extractor (`build/metadata_extractor`)
 

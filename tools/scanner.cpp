@@ -13,11 +13,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -324,6 +326,12 @@ private:
 };
 
 void print_usage() {
+#ifdef FILEDEDUP_DEFAULT_SYSCONFDIR
+    const std::string installed_settings =
+        std::string(FILEDEDUP_DEFAULT_SYSCONFDIR) + "/settings.json";
+#else
+    const std::string installed_settings = "installed settings.json";
+#endif
     std::cout
         << "Usage: filededup [roots...] [options]\n"
         << "       filededup catalog init [--db filededup.lmdb]\n"
@@ -333,20 +341,18 @@ void print_usage() {
         << "  --storage <lmdb|json>    Storage backend (default: lmdb)\n"
         << "  --db <path>              Existing LMDB catalog path (default: filededup.lmdb)\n"
         << "  --batch-size <N>         LMDB write batch size (default: 1000)\n"
-        << "  --config <path>          Load scanner settings from JSON config file\n"
+        << "  --config <path>          Scanner settings JSON (default lookup:\n"
+        << "                           ${HOME}/.config/filededup/settings.json, then "
+        << installed_settings << ", then built-in defaults)\n"
         << "  --output <path>          Output inventory manifest for JSON mode (default: file_inventory.json)\n"
         << "  --progress-file <path>   Atomically write live scan progress JSON for monitoring\n"
-        << "  --exclude <pattern>      Exclude files/directories matching glob (repeatable)\n"
-        << "  --include <pattern>      Include only files matching glob (repeatable)\n"
         << "  --follow-symlinks        Follow symbolic links during traversal\n"
-        << "  --include-eadir          Include Synology @eaDir metadata directories (default: ignore)\n"
-        << "  --ignore-eadir           Ignore Synology @eaDir metadata directories (default)\n"
         << "  --network-fs <mode>      Network filesystem mode: auto|on|off (default: auto)\n"
         << "  --stat-sync <mode>       statx cache sync: default|dont-sync|force-sync (default: default)\n"
         << "  --io-retries <N>         Retries for transient ESTALE/network errors (default: 3)\n"
         << "  --io-retry-delay-ms <N>  Initial backoff delay between retries (default: 100)\n"
-        << "  --hash                   Compute SHA-256 content hashes during scan\n"
-        << "  --threads <N>            Local-file hashing workers; network files use 1 (default: 1)\n"
+        << "  --no-hash                Skip SHA-256 hashing during scan (hashing is on by default)\n"
+        << "  --threads <N>            Local-file hashing workers; network files use 1 (default: auto = CPU threads - 1)\n"
         << "  --workflow-id <id>       Override generated workflow identifier\n"
         << "  --log-level <level>      Log level: debug|info|warn|error (default: info)\n"
         << "  --log-file <path>        Append logs to file\n"
@@ -454,6 +460,7 @@ int main(int argc, char** argv) {
 
     // First pass: check --help and locate --config so config loads before CLI overrides.
     std::string config_path;
+    bool config_explicit = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {
@@ -466,15 +473,53 @@ int main(int argc, char** argv) {
                 return 2;
             }
             config_path = argv[++i];
+            config_explicit = true;
         }
     }
 
     filededup::ScannerConfig config;
-    if (!config_path.empty()) {
-        std::string cfg_err;
-        if (!filededup::load_scanner_config(config_path, config, &cfg_err)) {
+    std::string loaded_config = "builtin-defaults";
+    bool saw_legacy_ignore_eadir = false;
+    std::string cfg_err;
+    if (config_explicit) {
+        if (!filededup::load_scanner_config(config_path, config, &cfg_err,
+                                            &saw_legacy_ignore_eadir)) {
             std::cerr << cfg_err << "\n";
             return 2;
+        }
+        loaded_config = config_path;
+    } else {
+        std::vector<fs::path> config_candidates;
+        if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+            config_candidates.emplace_back(
+                fs::path(home) / ".config" / "filededup" / "settings.json");
+        }
+#ifdef FILEDEDUP_DEFAULT_SYSCONFDIR
+        config_candidates.emplace_back(fs::path(FILEDEDUP_DEFAULT_SYSCONFDIR) / "settings.json");
+#endif
+        for (const auto& candidate : config_candidates) {
+            std::error_code stat_ec;
+            const auto status = fs::symlink_status(candidate, stat_ec);
+            if (stat_ec) {
+                if (stat_ec == std::errc::no_such_file_or_directory) {
+                    continue;
+                }
+                std::cerr << "Cannot access config file '" << candidate.string()
+                          << "': " << stat_ec.message() << "\n";
+                return 2;
+            }
+            if (status.type() == fs::file_type::not_found) {
+                continue;
+            }
+            // symlink_status (not exists()) so a dangling symlink counts as a
+            // present-but-invalid candidate and fails fast below.
+            if (!filededup::load_scanner_config(candidate, config, &cfg_err,
+                                                &saw_legacy_ignore_eadir)) {
+                std::cerr << cfg_err << "\n";
+                return 2;
+            }
+            loaded_config = candidate.string();
+            break;
         }
     }
 
@@ -482,8 +527,6 @@ int main(int argc, char** argv) {
     std::string db_path = "filededup.lmdb";
     std::size_t batch_size = 1000;
     std::vector<std::string> cli_roots;
-    bool saw_include_eadir = false;
-    bool saw_ignore_eadir = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -531,26 +574,8 @@ int main(int argc, char** argv) {
                 return 2;
             }
             config.progress_file = argv[++i];
-        } else if (arg == "--exclude") {
-            if (i + 1 >= argc) {
-                std::cerr << "Missing value for --exclude\n";
-                return 2;
-            }
-            config.exclude_patterns.push_back(argv[++i]);
-        } else if (arg == "--include") {
-            if (i + 1 >= argc) {
-                std::cerr << "Missing value for --include\n";
-                return 2;
-            }
-            config.include_patterns.push_back(argv[++i]);
         } else if (arg == "--follow-symlinks") {
             config.follow_symlinks = true;
-        } else if (arg == "--include-eadir") {
-            saw_include_eadir = true;
-            config.ignore_eadir = false;
-        } else if (arg == "--ignore-eadir") {
-            saw_ignore_eadir = true;
-            config.ignore_eadir = true;
         } else if (arg == "--network-fs") {
             if (i + 1 >= argc) {
                 std::cerr << "Missing value for --network-fs\n";
@@ -606,8 +631,8 @@ int main(int argc, char** argv) {
                           << " (must be an integer >= 0)\n";
                 return 2;
             }
-        } else if (arg == "--hash") {
-            config.compute_hash = true;
+        } else if (arg == "--no-hash") {
+            config.compute_hash = false;
         } else if (arg == "--threads") {
             if (i + 1 >= argc) {
                 std::cerr << "Missing value for --threads\n";
@@ -644,16 +669,11 @@ int main(int argc, char** argv) {
             }
             config.log_file = argv[++i];
         } else if (!arg.empty() && arg[0] == '-') {
-            std::cerr << "Unknown option: " << arg << "\n";
+            std::cerr << "Unknown argument: " << arg << "\n";
             return 2;
         } else {
             cli_roots.push_back(arg);
         }
-    }
-
-    if (saw_include_eadir && saw_ignore_eadir) {
-        std::cerr << "Cannot combine --include-eadir and --ignore-eadir.\n";
-        return 2;
     }
 
     if (!cli_roots.empty()) {
@@ -665,6 +685,17 @@ int main(int argc, char** argv) {
     if (config.workflow_id.empty()) {
         config.workflow_id = filededup::generate_workflow_id();
     }
+    const std::size_t worker_threads =
+        filededup::resolve_worker_threads(config.threads);
+
+    filededup::PatternMatcher exclude_matcher;
+    filededup::PatternMatcher include_matcher;
+    std::string pattern_err;
+    if (!exclude_matcher.compile(config.exclude_patterns, "exclude_patterns", &pattern_err) ||
+        !include_matcher.compile(config.include_patterns, "include_patterns", &pattern_err)) {
+        std::cerr << pattern_err << "\n";
+        return 2;
+    }
 
     filededup::Logger logger;
     logger.set_level(config.log_level);
@@ -674,6 +705,10 @@ int main(int argc, char** argv) {
             std::cerr << log_err << "\n";
             return 2;
         }
+    }
+    if (saw_legacy_ignore_eadir) {
+        logger.warn("scanner", "Config key 'ignore_eadir' is obsolete and ignored; "
+                               "@eaDir is excluded only when it appears in exclude_patterns");
     }
 
     ProgressReporter progress(config.progress_file, config.workflow_id, logger);
@@ -702,10 +737,17 @@ int main(int argc, char** argv) {
 
     logger.info("scanner", "Starting scan workflow_id=" + config.workflow_id +
                            " storage=" + (storage == StorageMode::Lmdb ? "lmdb" : "json") +
+                           " config=" + loaded_config +
                            " roots=" + std::to_string(config.roots.size()) +
+                           " exclude_patterns=" +
+                           std::to_string(config.exclude_patterns.size()) +
+                           " include_patterns=" +
+                           std::to_string(config.include_patterns.size()) +
                            " hash=" + (config.compute_hash ? "true" : "false") +
-                           " threads=" + std::to_string(config.threads) +
-                           " ignore_eadir=" + (config.ignore_eadir ? "true" : "false") +
+                           " threads=" + std::to_string(worker_threads) +
+                           (config.threads != worker_threads
+                                ? " threads_requested=" + std::to_string(config.threads)
+                                : std::string()) +
                            " network_fs=" + network_fs_mode_name(config.network_fs) +
                            " stat_sync=" + stat_sync_mode_name(config.stat_sync) +
                            " io_retries=" + std::to_string(config.io_retries));
@@ -725,10 +767,22 @@ int main(int argc, char** argv) {
     for (const auto& root : config.roots) {
         manifest_roots.push_back(root);
         progress.set_root(root);
-        if (config.ignore_eadir && filededup::is_eadir_path(root)) {
+        bool root_excluded = false;
+        for (const auto& component : fs::path(root)) {
+            const std::string name = component.string();
+            // Skip non-filename components: "" (trailing slash), "." (current
+            // directory), and "/" (filesystem root) must never match.
+            if (name.empty() || name == "." || name == "/") {
+                continue;
+            }
+            if (exclude_matcher.matches(name)) {
+                root_excluded = true;
+                break;
+            }
+        }
+        if (root_excluded) {
             logger.info("scanner", "Skipping root '" + root +
-                                   "': inside an ignored @eaDir directory "
-                                   "(pass --include-eadir to scan)");
+                                   "': excluded by exclude_patterns");
             continue;
         }
         std::error_code root_ec;
@@ -818,12 +872,7 @@ int main(int argc, char** argv) {
 
             std::error_code dir_ec;
             if (it->is_directory(dir_ec) && !dir_ec) {
-                if (config.ignore_eadir && p.filename() == "@eaDir") {
-                    it.disable_recursion_pending();
-                    logger.debug("scanner", "Skipping @eaDir directory: " + p.string());
-                    continue;
-                }
-                if (filededup::matches_any_pattern(config.exclude_patterns, filename, match_rel)) {
+                if (exclude_matcher.matches(filename, match_rel)) {
                     it.disable_recursion_pending();
                     logger.debug("scanner", "Excluding directory: " + p.string());
                     continue;
@@ -837,12 +886,12 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            if (filededup::matches_any_pattern(config.exclude_patterns, filename, match_rel)) {
+            if (exclude_matcher.matches(filename, match_rel)) {
                 logger.debug("scanner", "Excluding file: " + p.string());
                 continue;
             }
             if (!config.include_patterns.empty() &&
-                !filededup::matches_any_pattern(config.include_patterns, filename, match_rel)) {
+                !include_matcher.matches(filename, match_rel)) {
                 logger.debug("scanner", "Skipping non-included file: " + p.string());
                 continue;
             }
@@ -1042,13 +1091,13 @@ int main(int argc, char** argv) {
                 "Computing SHA-256 hashes: total=" + std::to_string(hash_indices.size()) +
                     " local=" + std::to_string(hash_work.local_indices.size()) +
                     " local_threads=" +
-                    (hash_work.local_indices.empty() ? "0" : std::to_string(config.threads)) +
+                    (hash_work.local_indices.empty() ? "0" : std::to_string(worker_threads)) +
                     " network=" + std::to_string(hash_work.network_indices.size()) +
                     " network_threads=" +
                     (hash_work.network_indices.empty()
                          ? "0"
                          : std::to_string(filededup::kNetworkHashThreads)));
-            filededup::parallel_for_hash_work(hash_work, config.threads, [&](std::size_t k) {
+            filededup::parallel_for_hash_work(hash_work, worker_threads, [&](std::size_t k) {
                 PendingWrite& pw = to_write[hash_indices[k]];
                 std::string hash_err;
                 auto hex = filededup::sha256_file_full(
@@ -1168,13 +1217,13 @@ int main(int argc, char** argv) {
             "Computing SHA-256 hashes: total=" + std::to_string(entries.size()) +
                 " local=" + std::to_string(hash_work.local_indices.size()) +
                 " local_threads=" +
-                (hash_work.local_indices.empty() ? "0" : std::to_string(config.threads)) +
+                (hash_work.local_indices.empty() ? "0" : std::to_string(worker_threads)) +
                 " network=" + std::to_string(hash_work.network_indices.size()) +
                 " network_threads=" +
                 (hash_work.network_indices.empty()
                      ? "0"
                      : std::to_string(filededup::kNetworkHashThreads)));
-        filededup::parallel_for_hash_work(hash_work, config.threads, [&](std::size_t idx) {
+        filededup::parallel_for_hash_work(hash_work, worker_threads, [&](std::size_t idx) {
             std::string hash_err;
             auto digest = filededup::sha256_file_full(
                 entries[idx].abs_path,
