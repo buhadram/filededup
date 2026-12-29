@@ -98,8 +98,15 @@ def convert(lines):
             flush_para()
             level = len(m.group(1))
             title = inline(m.group(2))
-            if out and out[-1] != "":
+            if out:
+                # Insert a blank line before a new section heading
+                # (an extra one for top-level sections), regardless of
+                # how the preceding block ended.
+                while out and out[-1] == "":
+                    out.pop()
                 out.append("")
+                if level <= 2:
+                    out.append("")
             out.append(title)
             if level == 1:
                 out.append("=" * len(title))
@@ -177,10 +184,11 @@ def convert(lines):
     clean = []
     for line in out:
         line = line.rstrip()
-        if line == "" and clean and clean[-1] == "" and \
-                (len(clean) < 2 or clean[-2] != ""):
-            clean.append(line)
-        elif line != "":
+        if line == "":
+            # Preserve blank-line separators, collapsing runs of 3+ to 2.
+            if clean and not (len(clean) >= 2 and clean[-1] == "" and clean[-2] == ""):
+                clean.append(line)
+        else:
             clean.append(line)
     while clean and clean[-1] == "":
         clean.pop()

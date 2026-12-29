@@ -1,7 +1,9 @@
 Intelligent File Deduplication & Metadata-Based File Management
 ===============================================================
+
 Modular C++20 CLI tools for scanning, extracting metadata, detecting
 exact/similar duplicates, scoring, organizing, renaming, and reporting.
+
     Storage migration status: Phases M0-M5 are complete. All 7 C++ tools
     (filededup, metadata_extractor, duplicate_detector, duplicate_evaluator,
     file_organizer, file_renamer, reporter) and tools/display_metadata.py now
@@ -10,8 +12,11 @@ exact/similar duplicates, scoring, organizing, renaming, and reporting.
     json_to_db (legacy imports and the --catalog interchange import), filededup
     catalog check, benchmark_catalog, CI (.github/workflows/ci.yml), and
     measured 10k/100k/1M benchmarks (reports/m4_benchmark_report.md).
+
+
 Table of Contents
 -----------------
+
 - Prerequisites & Setup
   - Ubuntu / Debian / Linux Mint
 - Build & Test
@@ -58,11 +63,17 @@ Table of Contents
   - API response
   - Server options and remote access
   - Known limitations
+
+
 Prerequisites & Setup
 ---------------------
+
 Ubuntu / Debian / Linux Mint
+
 Install build tools, LMDB (required for catalog_store, catalog init, and the
 M1-M3 tool migrations), and optional media/hashing dependencies:
+
+
 sudo apt update
 sudo apt install -y \
   build-essential cmake pkg-config \
@@ -70,6 +81,7 @@ sudo apt install -y \
   libssl-dev \
   libimage-exiftool-perl ffmpeg \
   python3-pil python3-tabulate
+
 - liblmdb-dev - C header (lmdb.h) and library (-llmdb) for catalog_store
 - lmdb-utils - CLI utilities (mdb_stat, mdb_copy, mdb_dump) for inspecting and
   backing up .lmdb catalogs
@@ -81,56 +93,85 @@ sudo apt install -y \
   similarity detection
 - python3-pil & python3-tabulate - used by tools/compute_phash.py and
   tools/display_metadata.py
+
 Verify LMDB is detected:
+
+
 pkg-config --modversion lmdb
 python3 -c "import lmdb; print(lmdb.__version__)"
+
 (Note: GoogleTest is picked up automatically if installed, e.g. libgtest-dev, or
 fetched via CMake FetchContent during configure.)
+
+
 Build & Test
 ------------
+
+
 cmake -S . -B build
 cmake --build build -j
 ctest --test-dir build --output-on-failure
+
 To build without tests (skips GoogleTest lookup/fetch):
+
+
 cmake -S . -B build -DBUILD_TESTING=OFF
 cmake --build build -j
+
 If LMDB is installed in a non-standard prefix, pass
 -DCMAKE_PREFIX_PATH=/path/to/lmdb (or -DLMDB_INCLUDE_DIR=...
 -DLMDB_LIBRARY=...).
+
 LMDB Catalog Notes
+
 Create a catalog explicitly before using the LMDB-backed APIs or migrated tools:
+
+
 ./build/filededup catalog init --db filededup.lmdb
+
 Initialization is idempotent and does not clear an existing valid catalog.
 CatalogStore defaults to CatalogOpenMode::OpenExisting: missing catalogs,
 missing required files, unsupported schema versions, and invalid environments
 fail without creating or repairing anything. Creation requires
 CatalogOpenMode::CreateIfMissing or the explicit command above.
+
 The operation journal stores planned operations and durable intents with
 expected size/SHA-256 identity. Committed intent records can be retrieved after
 restart with get_operations_requiring_recovery() and transitioned with
 update_operation_status(); filesystem reconciliation is introduced with the
 organizer/renamer migration in M3.
+
 - An LMDB catalog is a directory (e.g., filededup.lmdb/) containing data.mdb and
   lock.mdb.
 - LMDB enforces a 511-byte key limit; catalog_store uses uint64_t file_id
   (MDB_INTEGERKEY) as the primary key and indexes arbitrary-length paths via
   32-byte SHA-256(path) with exact-path verification.
 - Inspect or safely back up a catalog using:
+
+
 mdb_stat -e filededup.lmdb
 mkdir -p filededup_backup.lmdb
 mdb_copy -c filededup.lmdb filededup_backup.lmdb
 # mdb_copy does not copy lock.mdb; initialize the snapshot's own lock file.
 ./build/filededup catalog init --db filededup_backup.lmdb
+
+
 Installation (Linux)
 --------------------
+
 The project uses CMake GNUInstallDirs to install into standard Linux directories
 under /usr/local by default (CMAKE_INSTALL_PREFIX=/usr/local):
+
+
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 sudo cmake --install build
+
 (Internal static libraries, test executables, and fetched dependencies such as
 GoogleTest are not installed.)
+
 Installed Directory Layout
+
 Path | Contents
 /usr/local/bin/ | All CLI tools: filededup, metadata_extractor,
   duplicate_detector, duplicate_evaluator, file_organizer, file_renamer,
@@ -143,9 +184,13 @@ Path | Contents
 /usr/local/share/man/man{1,5,7}/ | Manual pages for every tool (man <tool>),
   config formats (filededup-settings(5), filededup-scoring-rules(5)), and the
   toolkit overview (filededup(7))
+
 Verify Installation
+
 After installing, run the tools directly by name from any directory without
 ./build/:
+
+
 which filededup
 filededup --help
 display_metadata.py --help
@@ -153,11 +198,13 @@ man filededup
 man duplicate_evaluator
 man 5 filededup-settings
 man 7 filededup
+
 cmake --install build (or make -C build install) also installs the manual pages
 to ${CMAKE_INSTALL_MANDIR} (default /usr/local/share/man), so man <tool> works
 immediately after installing; run sudo mandb -q once if you want man -k
 filededup (apropos) to list them too. Preview a page straight from the source
 tree with man -l man/man1/<tool>.1.
+
 When run outside the repository without --config, duplicate_evaluator
 automatically falls back to <installation root>/etc/filededup/scoring_rules.json
 (default /usr/local/etc/filededup/scoring_rules.json) if
@@ -165,6 +212,7 @@ automatically falls back to <installation root>/etc/filededup/scoring_rules.json
 neither is present). Like the scanner, the installed candidate is resolved
 relative to the executable location, so cmake --install --prefix overrides are
 honored.
+
 With no --config, filededup (the scanner) loads
 ${HOME}/.config/filededup/settings.json, then <installation
 root>/etc/filededup/settings.json (default
@@ -178,35 +226,56 @@ settings.json file; pattern and @eaDir rules are not CLI flags. The default
 settings enable SHA-256 hashing ("compute_hash": true, skip with --no-hash) and
 auto worker threads ("threads": 0, resolved to max(1, CPU threads - 1);
 --threads <N> requires N >= 1).
+
 Docker on Synology DS923+
+
 Docker/Container Manager deployment files are isolated in deployment/
 (deployment/). The package includes an AMD64 multi-stage image, read-only and
 mutation-gated Compose services, LMDB backup tooling, and an automated container
 smoke test.
+
 See the Synology DS923+ Docker guide (deployment/Synology_DS923Plus_Docker.md)
 for installation, configuration, scheduling, backup, and safe organizer/renamer
 operation.
+
+
 docker build --platform linux/amd64 --build-arg BUILD_JOBS=2 \
   -f deployment/Dockerfile -t filededup:local-test .
 deployment/container_smoke.sh filededup:local-test
+
 Custom Prefix & Staged Install
+
 To install into a user-local directory without sudo (ensure $HOME/.local/bin is
 on your PATH):
+
+
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build build -j
 cmake --install build
+
 To stage files into a packaging root without modifying /usr/local:
+
+
 DESTDIR=/path/to/stage cmake --install build
+
 Uninstall
+
 CMake writes the list of installed files to build/install_manifest.txt:
+
+
 sudo xargs rm -f < build/install_manifest.txt
 sudo rmdir /usr/local/etc/filededup /usr/local/share/filededup/schemas /usr/local/share/filededup 2>/dev/null || true
+
+
 Step-by-Step for Beginners
 --------------------------
+
 New to this project? This is the short version: follow the steps in order, and
 you will go from an empty folder to a cleaned-up photo/file collection. Each
 step links to the detailed section for its options and edge cases.
+
 Conventions used below:
+
 - Commands run from the project root (the folder containing CMakeLists.txt) and
   use ./build/<tool>. If you installed the tools instead, drop the ./build/
   prefix and run <tool> directly.
@@ -215,78 +284,131 @@ Conventions used below:
   using.
 - Keep the catalog (filededup.lmdb) on a local disk, never on the network share
   you are scanning.
+
 Step 1: Install and build (one time)
+
 Install the prerequisites, then build the tools:
+
+
 sudo apt install -y build-essential cmake pkg-config liblmdb-dev lmdb-utils \
   python3-lmdb libssl-dev libimage-exiftool-perl ffmpeg python3-pil python3-tabulate
 cmake -S . -B build
 cmake --build build -j
+
 Details: Prerequisites & Setup ? Build & Test
+
 Step 2: Create the catalog (one time)
+
 The catalog is the database all tools share. Create it once; re-running this
 later is safe and will not erase anything:
+
+
 ./build/filededup catalog init --db filededup.lmdb
+
 Details: LMDB Catalog Notes
+
 Step 3: Scan your folders
+
 Point the scanner at the folder(s) you want to check. It only records files - it
 never changes them - and re-running it later picks up only what changed:
+
+
 ./build/filededup /path/to/your/photos --db filededup.lmdb
+
 Details: 1. File Scanner
+
     Tip - watch long scans live: start python3 tools/progress_server.py
     --progress-file /tmp/scan-progress.json in one terminal, add the same
     --progress-file /tmp/scan-progress.json to the scanner command, and open
     <http://127.0.0.1:8080/>. See Live Progress Monitor.
+
 Step 4: (Recommended) Extract metadata
+
 For photos and videos, extract EXIF/video details (dates, dimensions, camera).
 This improves keep/remove decisions later and enables rename-by-date. Builds
 full SHA-256 hashes too, so duplicate detection afterwards is faster:
+
+
 ./build/metadata_extractor --db filededup.lmdb
+
 Details: 2. Metadata Extractor
+
 Step 5: Find duplicates
+
 First pass - exact copies only (identical bytes), which is the safe place to
 start:
+
+
 ./build/duplicate_detector --db filededup.lmdb --exact-only
+
 Omit --exact-only to also look for similar images/videos/audio. Like the
 scanner, this changes nothing on disk. Modern runs can take a few minutes on
 large collections; the progress dashboard tip above works here too (use its own
 --progress-file and port).
+
 Details: 3. Duplicate Detector
+
 Step 6: Look at what was found
+
 Two views: a summary count, then the actual groups with every copy listed:
+
+
 ./build/reporter --db filededup.lmdb
 python3 tools/list_duplicates.py --db filededup.lmdb
+
 reporter only prints totals (e.g. "Exact duplicate groups: 2255");
 list_duplicates.py writes duplicates.txt with one header per group and every
 member path under it - this is what you review before touching anything.
+
 Details: 7. Reporter ? Listing duplicate groups
+
 Step 7: Decide which copy to keep
+
 The evaluator scores each copy (age, resolution, path, ?) and recommends one to
 keep per group. It still changes nothing:
+
+
 ./build/duplicate_evaluator --db filededup.lmdb --config config/scoring_rules.json
+
 Details: 4. Duplicate Evaluator
+
 Step 8: Move the extra copies to a review folder
+
 This is the first step that moves your files - but to a File_Review folder,
 never a deletion. Always preview with --dry-run first and check the output:
+
+
 # Preview only: shows what would move, moves nothing
 ./build/file_organizer --db filededup.lmdb --dry-run
+
 # Happy with the preview? Run it for real
 ./build/file_organizer --db filededup.lmdb --review-root File_Review
+
 Inspect File_Review yourself before deleting anything in it. If you see
 surprises (for example many copies under a Synology #recycle folder), stop and
 reconsider the scan roots or excludes in Step 3.
+
 Details: 5. File Organizer
+
 Step 9: (Optional) Rename files by date
+
 Rename the kept files to a sortable YYYY-MM-DD_HH-MM-SS_<original name> scheme
 based on their embedded date. Same rule as Step 8: preview first:
+
+
 ./build/file_renamer --db filededup.lmdb --dry-run
 ./build/file_renamer --db filededup.lmdb
+
 Photos/videos missing an embedded capture date can get one backfilled from their
 filename with --fill-date-from-filename (e.g. IMG_20261227_203801000.jpg ->
 2026-12-27 20:38:01); add --no-rename to only backfill dates without renaming.
 This writes into the files' embedded metadata, so run it after deduplication
 (Step 7-8) or re-run detection afterwards.
+
 Details: 6. File Renamer
+
 Safety checklist
+
 - Steps 1-7 are safe: they only read files and write to the catalog/reports.
   Steps 8-9 are the only ones that move/rename files - always --dry-run first,
   and always review duplicates.txt before them.
@@ -298,17 +420,24 @@ Safety checklist
   catalog check --db filededup.lmdb
 - Unsure about a move/rename? Stop, and re-check duplicates.txt plus the File
   Organizer / File Renamer sections before re-running anything.
+
 That is the whole workflow. For every flag and edge case, follow the section
 links above - especially the File Scanner network-filesystem notes if your
 photos live on a NAS.
+
+
 Tools and Parameters
 --------------------
+
 Commands below use ./build/<tool> for running directly from the build tree.
 After installing to /usr/local/bin, invoke <tool> directly (and run
 display_metadata.py directly instead of python3 tools/display_metadata.py).
+
 Which tool does what
+
 filededup is the name of the whole project, not only the scanner. The scanner is
 the first step, and the other tools run after it. Follow the steps in order:
+
 Step | Tool | What it does | Changes files?
 1 | filededup catalog init | Creates the empty catalog database (one time) | No
 2 | filededup (the scanner) | Walks your folders and records every file | No
@@ -318,39 +447,56 @@ Step | Tool | What it does | Changes files?
 6 | file_organizer | Moves duplicates to a review folder | Yes (use --dry-run
   first)
 7 | file_renamer | Renames files by date | Yes (use --dry-run first)
+
 Steps 1-4 are safe to run at any time. Steps 6 and 7 are the only tools that
 change files, so run them only after reviewing the reports.
+
 Optional: live progress monitoring
+
 The scanner and duplicate_detector can show live progress in a web dashboard
 while they run. The dashboard is a separate program that you start yourself, and
 a tool only writes progress if you pass --progress-file when you launch it - the
 flag cannot be added to a run that has already started.
+
+
 # Terminal 1: start the dashboard first (http://127.0.0.1:8080/)
 python3 tools/progress_server.py \
   --progress-file /tmp/filededup-progress.json
+
 # Terminal 2: run the tool with the SAME progress-file path
 ./build/filededup /path/to/scan --db filededup.lmdb \
   --progress-file /tmp/filededup-progress.json
+
 Use the same path in both commands: the server only watches that file. Until the
 tool creates it, the dashboard shows an idle status. To monitor
 duplicate_detector, give it its own progress file and port with a second server
 - see Monitor duplicate detection.
+
 Optional short name: filescanner
+
 The scanner's real name is filededup, but you can also use the shorter name
 filescanner for it. This is an alias: both names run the same program. Create it
 once after building or installing:
+
+
 # From the build tree
 ln -s filededup build/filescanner
+
 # After installing to /usr/local/bin
 sudo ln -s /usr/local/bin/filededup /usr/local/bin/filescanner
+
 Then ./build/filescanner /mnt/synonas/photo --db filededup.lmdb works the same
 as ./build/filededup .... The documentation uses filededup throughout, because
 the catalog commands (filededup catalog init and filededup catalog check) are
 also part of this program.
+
 1. File Scanner (build/filededup)
+
+
 ./build/filededup catalog init [--db filededup.lmdb]
 ./build/filededup catalog check [--db filededup.lmdb] [--json]
 ./build/filededup [roots...] [options]
+
 - roots... - directories to scan (default: current directory, or roots from
   --config)
 - --storage <lmdb|json> - storage backend (default: lmdb; opens existing catalog
@@ -384,13 +530,16 @@ also part of this program.
 - --workflow-id <id> - override generated workflow identifier
 - --log-level <debug|info|warn|error> - log verbosity (default: info)
 - --log-file <path> - append structured logs to file
+
 In LMDB mode, scans perform incremental (device_id, inode, size_bytes, mtime_ns)
 diffing to skip unchanged files, reset modified files to pending, and update
 moved/renamed paths while preserving file_id.
+
 SHA-256 hashing is enabled by default ("compute_hash": true in settings.json);
 use --no-hash for a metadata-only run. Local hashing workers default to auto
 (one CPU thread left for the OS): "threads": 0 resolves to max(1, CPU threads -
 1), and --threads <N> requires N >= 1.
+
 On CIFS/SMB or NFS mounts, device_id/inode values are remount-volatile and CIFS
 mounts without serverino synthesize ephemeral inodes. In network filesystem mode
 the scanner matches unchanged files by (path, size_bytes, mtime_ns), disables
@@ -401,13 +550,18 @@ deleted. Network files use 4 MiB hash read buffers and one hashing worker. In
 mixed local/network scans, local files retain the resolved local worker count
 and the local/network groups run separately. Keep the LMDB catalog on local
 storage (never on the network share).
+
 Include and exclude patterns
+
 Include/exclude rules live in settings.json. A minimal copy-paste fragment:
+
+
 {
   "roots": ["."],
   "exclude_patterns": [".git", "build", "node_modules", "*.tmp", "cache", "@eaDir"],
   "include_patterns": []
 }
+
 - Patterns are JSON strings. Globs are the default (* matches zero or more
   characters, ? matches one character), case-sensitive, and must match the whole
   filename or the whole /-separated relative path.
@@ -434,8 +588,12 @@ Include/exclude rules live in settings.json. A minimal copy-paste fragment:
   system-wide edits back after installing. Per-user overrides belong in
   ${HOME}/.config/filededup/settings.json (loaded first and unaffected by
   install) or in a separate file passed with --config.
+
 2. Metadata Extractor (build/metadata_extractor)
+
+
 ./build/metadata_extractor [options]
+
 - --storage <lmdb|json> - storage backend (default: lmdb; opens existing catalog
   only)
 - --db <path> - existing LMDB catalog path (default: filededup.lmdb)
@@ -449,16 +607,24 @@ Include/exclude rules live in settings.json. A minimal copy-paste fragment:
 - --store-raw-metadata - store raw ExifTool/ffprobe JSON in LMDB metadata_raw
   (off by default)
 - --log-level <debug|info|warn|error> / --log-file <path>
+
 Full SHA-256 hashing is mandatory for every completed metadata record (there is
 no --no-hash flag); hash failures are recorded explicitly as errors and never
 marked done.
+
 JSON-to-LMDB Import Utility (build/json_to_db)
+
+
 ./build/json_to_db --db filededup.lmdb [--inventory file_inventory.json] [--metadata file_metadata.json] [--create] [--store-raw-metadata] [--batch-size N]
 ./build/json_to_db --catalog file_catalog.json --db restored.lmdb --create
+
 Catalog Interchange (build/db_to_json, build/json_to_db --catalog)
+
+
 ./build/db_to_json --db filededup.lmdb --output file_catalog.json
 ./build/json_to_db --catalog file_catalog.json --db restored.lmdb --create
 ./build/filededup catalog check --db restored.lmdb
+
 - db_to_json exports an existing catalog (--db, default filededup.lmdb) from one
   consistent read snapshot. It never creates or modifies the source. Output goes
   to a temporary file that is renamed to --output (default file_catalog.json)
@@ -489,7 +655,10 @@ Catalog Interchange (build/db_to_json, build/json_to_db --catalog)
   allocators, such as those from older duplicate_detector runs), it is exported
   as one past the largest ID and db_to_json prints a note. Text must be valid
   UTF-8; export fails on anything else rather than writing lossy output.
+
 Benchmark Harness (build/benchmark_catalog)
+
+
 ./build/benchmark_catalog \
   --sizes 10000,100000,1000000 \
   --lookups 10000 \
@@ -497,6 +666,7 @@ Benchmark Harness (build/benchmark_catalog)
   --detector-max-rows 100000 \
   --heap-iterations 3 \
   --markdown reports/m4_benchmark_report.md
+
 The harness records CPU, memory, kernel, compiler/build type, LMDB version,
 block-device model/class, filesystem, and mount options in the report. It
 verifies catalog integrity and LMDB/JSON lookup parity on the same deterministic
@@ -506,13 +676,18 @@ check VmData and glibc allocated-heap growth; parity, detector
 integrity/repeatability, or heap-budget failures make the command exit nonzero.
 --detector-max-rows 0 disables the detector phase, while --json-max-rows caps
 the intentionally DOM-based JSON baseline.
+
 See reports/m4_benchmark_report.md (reports/m4_benchmark_report.md) for measured
 Release-build results on documented ext4 SSD storage. Cold measurements use
 posix_fadvise(POSIX_FADV_DONTNEED) and are best-effort rather than rebooted-
 system cache measurements. CI configuration lives in .github/workflows/ci.yml
 (.github/workflows/ci.yml).
+
 3. Duplicate Detector (build/duplicate_detector)
+
+
 ./build/duplicate_detector [options]
+
 - --storage <lmdb|json> - storage backend (default: lmdb; opens existing catalog
   only)
 - --db <path> - existing LMDB catalog path (default: filededup.lmdb)
@@ -527,22 +702,34 @@ system cache measurements. CI configuration lives in .github/workflows/ci.yml
   yourself (see Live Progress Monitor)
 - --threads N, --exact-only, --no-exact, --no-images, --no-videos, --no-audio
 - Run ./build/duplicate_detector --help for perceptual/audio threshold flags.
+
 In LMDB mode, duplicate detection uses by_size buckets, cached partial/full
 SHA-256 digests, 4x16-bit Multi-Index Hashing for images, by_duration range-
 window matching for video/audio, and persisted fingerprints, replacing
 dup_groups atomically on each run.
+
 4. Duplicate Evaluator (build/duplicate_evaluator)
+
+
 ./build/duplicate_evaluator [--storage lmdb|json] [--db filededup.lmdb] [--config config/scoring_rules.json] [--groups duplicate_groups.json] [--inventory file_inventory.json] [--metadata file_metadata.json] [--output duplicate_recommendations.json]
+
 5. File Organizer (build/file_organizer)
+
+
 ./build/file_organizer [--storage lmdb|json] [--db filededup.lmdb] [--review-root File_Review] [--dry-run] [--inventory file_inventory.json] [--recommendations duplicate_recommendations.json] [--output file_operations.json] [--log-level debug|info|warn|error] [--log-file <path>]
+
 In LMDB mode, file_organizer reconciles pending durable intent operations on
 startup, verifies source/destination identity, refuses occupied conflicting
 destinations, and atomically updates catalog paths and operation status. Like
 the other tools, it accepts --log-level (default info) and --log-file <path> to
 append structured logs (component organizer) to a file; failed moves are logged
 as errors and per-file planned/moved operations at debug level.
+
 6. File Renamer (build/file_renamer)
+
+
 ./build/file_renamer [--storage lmdb|json] [--db filededup.lmdb] [--date-source embedded|filesystem-created|filesystem-modified] [--lowercase] [--dry-run] [--suggestions rename_suggestions.json] [--input file_inventory.json] [--metadata file_metadata.json] [--output rename_operations.json] [--fill-date-from-filename] [--no-rename] [--progress-file <path>] [--log-level debug|info|warn|error] [--log-file <path>]
+
 Renamed filenames always place the formatted timestamp first (YYYY-MM-DD_HH-MM-
 SS, plus -FF 2-digit subseconds when present in a matching filename timestamp),
 followed by any non-date tokens in their original order. Only full timestamps
@@ -550,6 +737,7 @@ followed by any non-date tokens in their original order. Only full timestamps
 MM-SS, YYYYMMDDHHMMSS) are recognized as filename timestamps; partial numbers
 such as 4-digit tokens (IMG_2024_ISO.JPG, where 2024 may be a camera sequence
 number) or date-only tokens never count as timestamps:
+
 - Filename contains a full timestamp token: the timestamp moves to the front in
   YYYY-MM-DD_HH-MM-SS[-FF] form and remaining prefix/suffix parts follow in
   order - e.g. ABC_20261227_203801000_iOS.jpg ->
@@ -567,6 +755,7 @@ number) or date-only tokens never count as timestamps:
   file is not renamed and is recorded in rename_suggestions.json.
 - Idempotency: files already in the target format are skipped on re-runs (re-
   running with --lowercase converts case in place without double-prefixing).
+
 --fill-date-from-filename (off by default) additionally backfills missing
 capture dates into image and video files whose filename embeds a timestamp. For
 each such file with an empty date_time_original, it writes the inferred date
@@ -578,38 +767,56 @@ a run to the backfill (no file renames); it requires --fill-date-from-filename.
 --dry-run previews both without touching files or running exiftool. Because the
 backfill changes file bytes and SHA-256, run duplicate_detector/file_organizer
 before --fill-date-from-filename (or re-run detection afterwards).
+
 7. Reporter (build/reporter)
+
+
 ./build/reporter [--storage lmdb|json] [--db filededup.lmdb] [--inventory ...] [--metadata ...] [--groups ...] [--recommendations ...] [--operations ...] [--renames ...]
 ./build/reporter --list-files [--db filededup.lmdb] [--format table|csv]
+
 --list-files replaces the summary with one row per catalog file, in file_id
 order: file_id, the full path, created, and the first 12 hex characters of the
 SHA-256 (blank when the file has no full hash). The default is an aligned table;
 --format csv writes CSV with a header row. It requires LMDB storage (the
 default). created is the file's birth time when the filesystem records it;
 otherwise it is the inode change time, and the catalog does not record which.
+
 Listing duplicate groups (tools/list_duplicates.py)
+
 reporter prints only counts, so use list_duplicates.py to see the actual
 duplicate groups. It exports the catalog with db_to_json and joins each group's
 member IDs to file paths. With no arguments it uses the defaults (--db
 filededup.lmdb, --catalog file_catalog.json, --output duplicates.txt):
+
+
 # From the directory containing filededup.lmdb
 python3 tools/list_duplicates.py
+
 Override any path as needed; --type (repeatable) filters by detection type and
 --limit N stops after N groups. db_to_json is found on PATH when installed,
 otherwise in build/db_to_json; pass --db-to-json <path> to override. The catalog
 is opened read-only and is never modified.
+
 Listing zero-size files (for deletion with rm)
+
 With --zero-size, the script instead writes zero_size.txt (or the --output
 path): every catalogued file whose size is zero, one absolute path per line with
 no headers or indentation - a format shaped to be fed directly to rm:
+
+
 # From the directory containing filededup.lmdb
 python3 tools/list_duplicates.py --zero-size
 wc -l zero_size.txt && head zero_size.txt   # always preview the list first
+
 Then delete them interactively, one confirmation per file:
+
+
 xargs -d '\n' -r -a zero_size.txt rm -i --
+
 -d '\n' keeps paths containing spaces intact, -r skips running rm entirely when
 the list is empty, -i prompts before every deletion, and -- stops option
 parsing. Notes:
+
 - The list reflects the catalog at export time. If files were created, filled,
   moved, or deleted since the last scan, re-scan first (./build/filededup ?) so
   the list is current; rm reports already-missing paths harmlessly.
@@ -617,52 +824,75 @@ parsing. Notes:
   one-per-line format and are omitted (the script warns with a count on stderr).
 - Never feed duplicates.txt to rm - its group headers and indentation are for
   reading, not deletion. The script itself never deletes anything.
+
+
 Metadata Display
 ----------------
+
+
 python3 tools/display_metadata.py [--storage lmdb|json] [--db filededup.lmdb] [--input file_metadata.json] [--offset N] [--limit N] [--path PATH] [--sha256 HEX]
+
+
 Live Progress Monitor
 ---------------------
+
 tools/progress_server.py provides an auto-refreshing web dashboard for people
 and a JSON API for other services. It reads progress files written by filededup
 --progress-file or duplicate_detector --progress-file. Each tool and server can
 run as separate processes, and the dashboard remains available after a run
 finishes. Python 3 is the only requirement-no web framework or additional
 packages are needed.
+
 Live monitoring requires both of these, in place before the tool run starts:
+
 1. Start the dashboard yourself. tools/progress_server.py is a separate program;
    the tools never start it for you.
 2. Launch the tool with --progress-file. A run started without this flag writes
    no progress file, so there is nothing to monitor, and the flag cannot be
    added once a run has started.
+
 Until the tool creates the progress file, the dashboard reports an idle status.
+
 Start the server and scanner
+
 Use the same progress-file path for both commands. Keeping the file on local
 storage avoids adding network-filesystem operations to the scan.
+
+
 # Terminal 1: start the monitor (default: http://127.0.0.1:8080/)
 python3 tools/progress_server.py \
   --progress-file /tmp/filededup-progress.json
+
 # Terminal 2: enable progress reporting on the scan
 ./build/filededup /path/to/scan \
   --storage json \
   --output file_inventory.json \
   --progress-file /tmp/filededup-progress.json
+
 For the default LMDB storage mode, omit --storage json --output
 file_inventory.json and use an existing initialized catalog as described above.
 After installation, the server can also be started directly as
 progress_server.py.
+
 Monitor duplicate detection
+
 Use a separate progress file and server port to monitor duplicate_detector
 alongside the scanner:
+
+
 # Terminal 1: scanner monitor at http://127.0.0.1:8080/
 python3 tools/progress_server.py \
   --progress-file /tmp/filededup-progress.json --port 8080
+
 # Terminal 2: detector monitor at http://127.0.0.1:8081/
 python3 tools/progress_server.py \
   --progress-file /tmp/detector-progress.json --port 8081
+
 # Terminal 3: run duplicate detection with progress reporting
 ./build/duplicate_detector \
   --db filededup.lmdb \
   --progress-file /tmp/detector-progress.json
+
 Each server watches one progress file. The detector dashboard shows loading,
 detecting, and the final result, including duplicate groups and errors. The
 error count increases during detection as the engine records errors, and is
@@ -670,19 +900,32 @@ preserved through the final update. JSON storage mode also reports saving while
 writing duplicate_groups.json; in LMDB mode the engine saves results internally
 before the final update. The implementation does not instrument individual
 detector stages, so it does not show per-file or per-stage completion counts.
+
 Access the monitor
+
 On the machine running the server:
+
 - Open http://127.0.0.1:8080/ in a browser for the dashboard. It refreshes every
   second and can be paused/resumed with the button at the bottom.
 - Request http://127.0.0.1:8080/api/status for the JSON status, for example:
+
+
   curl -s http://127.0.0.1:8080/api/status
+
 - Check http://127.0.0.1:8080/healthz to verify that the web server is running:
+
+
   curl -s http://127.0.0.1:8080/healthz
   # {"ok": true}
+
 Press Ctrl-C in the server terminal to stop the monitor; this does not stop the
 scanner or detector.
+
 API response
+
 /api/status returns fields including:
+
+
 {
   "schema_version": "1.0",
   "tool": "file_scanner",
@@ -701,12 +944,14 @@ API response
   "updated_at": "2026-12-27T02:30:15Z",
   "elapsed_seconds": 106.2
 }
+
 tool is file_scanner or duplicate_detector. The generic fields counter_label,
 items_done, items_total, current_label, and current_item describe the dashboard
 counter and current activity. items_total is null when the total is unknown.
 Detector progress includes a live errors count as errors are recorded and adds
 groups_found at completion. The scanner retains files_scanned,
 current_directory, and current_root for compatibility.
+
 Scanner status can be idle, scanning, hashing, writing, completed,
 completed_with_errors, or failed. Detector status can be loading, detecting,
 saving, completed, completed_with_errors, or failed. Before the first progress
@@ -714,7 +959,10 @@ file is created, the endpoint returns HTTP 200 with status: "idle". An
 unreadable or invalid progress file returns HTTP 503. Progress writes are
 throttled, so clients should poll rather than expect one update per processed
 file. Responses include Cache-Control: no-store.
+
 Server options and remote access
+
+
 --progress-file PATH  Progress JSON to read (default: scan_progress.json)
 --host ADDRESS       Bind address (default: 127.0.0.1)
 --port PORT          TCP port (default: 8080)
@@ -723,28 +971,39 @@ Server options and remote access
                      completed, completed_with_errors, or failed (off by default: the
                      dashboard normally stays up so the final result remains visible)
 --quiet              Suppress per-request access logs
+
 For example, to use another port and refresh every two seconds:
+
+
 python3 tools/progress_server.py \
   --progress-file /tmp/filededup-progress.json \
   --port 9090 --poll-ms 2000
+
 By default the server keeps running after a tool finishes, so the final result
 stays visible on the dashboard and /api/status. Pass --exit-on-complete instead
 to have the server shut itself down once the watched run reaches a terminal
 status (completed, completed_with_errors, or failed). A stale terminal status
 left in the progress file by an earlier run does not by itself trigger an exit -
 the server waits for a run that starts (or changes) after it was launched.
+
 The default 127.0.0.1 binding is accessible only from the local machine. To
 allow other machines on a trusted network to connect, explicitly bind to all
 interfaces and use the server's LAN address:
+
+
 python3 tools/progress_server.py \
   --progress-file /tmp/filededup-progress.json \
   --host 0.0.0.0 --port 8080
+
 # Then open: http://SERVER-LAN-IP:8080/
+
 The built-in server has no authentication or TLS, and the dashboard/API expose
 scanned directory paths. Use a firewall and only expose it on a trusted network,
 or place it behind an authenticating HTTPS reverse proxy; do not expose it
 directly to the internet.
+
 Known limitations
+
 - The progress file shows the error count as recorded so far; hash failures are
   added after the hashing phase, so the errors value during writing can briefly
   lag the final count. The final progress file is always accurate.
