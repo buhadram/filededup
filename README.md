@@ -529,7 +529,7 @@ In LMDB mode, `file_organizer` reconciles pending durable `intent` operations on
 ### 6. File Renamer (`build/file_renamer`)
 
 ```bash
-./build/file_renamer [--storage lmdb|json] [--db filededup.lmdb] [--date-source embedded|filesystem-created|filesystem-modified] [--lowercase] [--dry-run] [--suggestions rename_suggestions.json] [--input file_inventory.json] [--metadata file_metadata.json] [--output rename_operations.json] [--fill-date-from-filename] [--no-rename]
+./build/file_renamer [--storage lmdb|json] [--db filededup.lmdb] [--date-source embedded|filesystem-created|filesystem-modified] [--lowercase] [--dry-run] [--suggestions rename_suggestions.json] [--input file_inventory.json] [--metadata file_metadata.json] [--output rename_operations.json] [--fill-date-from-filename] [--no-rename] [--progress-file <path>] [--log-level debug|info|warn|error] [--log-file <path>]
 ```
 
 Renamed filenames always place the formatted timestamp first (`YYYY-MM-DD_HH-MM-SS`, plus `-FF` 2-digit subseconds when present in a matching filename timestamp), followed by any non-date tokens in their original order. Only **full** timestamps (year, month, day, hour, minute, second — e.g. `YYYYMMDD_HHMMSS`, `YYYY-MM-DD_HH-MM-SS`, `YYYYMMDDHHMMSS`) are recognized as filename timestamps; partial numbers such as 4-digit tokens (`IMG_2024_ISO.JPG`, where `2024` may be a camera sequence number) or date-only tokens never count as timestamps:

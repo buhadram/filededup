@@ -168,6 +168,42 @@ file_renamer \-\-fill\-date\-from\-filename \-\-no\-rename
 .EE
 .RE
 .TP
+.BI \-\-progress\-file " path"
+Atomically write live rename progress JSON to
+.IR path
+for monitoring with
+.BR progress_server.py (1)
+(status, files processed/total, current file, errors).
+Updates are throttled; the final update always records the completed
+status and totals.
+.RS
+.EX
+file_renamer \-\-progress\-file /tmp/rename-progress.json \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-log\-level " level"
+Log verbosity:
+.BR debug | info | warn | error
+(default: info).
+Debug level additionally logs every planned/completed/failed rename
+with its source and destination paths.
+.RS
+.EX
+file_renamer \-\-log\-level debug \-\-dry\-run
+.EE
+.RE
+.TP
+.BI \-\-log\-file " path"
+Append structured logs to
+.IR path
+(in addition to standard error).
+.RS
+.EX
+file_renamer \-\-log\-file ~/rename.log \-\-dry\-run
+.EE
+.RE
+.TP
 .BR \-h ", " \-\-help
 Print usage help and exit successfully.
 .RS

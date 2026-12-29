@@ -87,7 +87,8 @@ EXPECTED_FLAGS = {
     "file_renamer": [
         "--storage", "--db", "--input", "--metadata", "--output",
         "--suggestions", "--date-source", "--lowercase", "--dry-run",
-        "--fill-date-from-filename", "--no-rename", "--help",
+        "--fill-date-from-filename", "--no-rename", "--progress-file",
+        "--log-level", "--log-file", "--help",
     ],
     "reporter": [
         "--storage", "--db", "--inventory", "--metadata", "--groups",
