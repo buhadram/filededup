@@ -23,8 +23,27 @@ if(NOT LMDB_FOUND)
 endif()
 
 # Regenerate README.txt from the authoritative README.md on every build
-# (make / cmake --build) whenever either file changes.
-if(Python3_Interpreter_FOUND)
+# (make / cmake --build) whenever the input changes. Pandoc is preferred
+# when installed on the host; otherwise fall back to the in-tree
+# misc/markdown_to_text.py converter (kept in the repo either way).
+find_program(PANDOC_EXECUTABLE NAMES pandoc)
+if(PANDOC_EXECUTABLE)
+    add_custom_command(
+        OUTPUT ${CMAKE_SOURCE_DIR}/README.txt
+        COMMAND ${PANDOC_EXECUTABLE}
+            --from=markdown
+            --to=plain
+            --wrap=80
+            --output=${CMAKE_SOURCE_DIR}/README.txt
+            ${CMAKE_SOURCE_DIR}/README.md
+        DEPENDS ${CMAKE_SOURCE_DIR}/README.md
+        COMMENT "Generating README.txt from README.md (pandoc)"
+        VERBATIM
+    )
+    add_custom_target(generate_readme_txt ALL
+        DEPENDS ${CMAKE_SOURCE_DIR}/README.txt
+    )
+elseif(Python3_Interpreter_FOUND)
     add_custom_command(
         OUTPUT ${CMAKE_SOURCE_DIR}/README.txt
         COMMAND ${Python3_EXECUTABLE}

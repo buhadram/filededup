@@ -7,8 +7,9 @@ Usage (from the repository root):
 
 README.md is the authoritative document; README.txt is always a product
 of it, never the other way around. The build regenerates README.txt on
-every build (make / cmake --build) whenever README.md or this script
-changes; run it by hand with:
+every build (make / cmake --build) whenever README.md changes -- with
+pandoc when it is installed on the host, otherwise with this script
+(retained as the fallback); run it by hand with:
 
     python3 misc/markdown_to_text.py
 
