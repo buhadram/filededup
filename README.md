@@ -407,7 +407,7 @@ Then `./build/filescanner /mnt/synonas/photo --db filededup.lmdb` works the same
 - `--no-hash` — skip SHA-256 content hashing during scan (hashing is on by default; set `"compute_hash": false` in `settings.json` to disable it persistently)
 - `--threads <N>` — local-file hashing workers (`N >= 1`; default: auto = `max(1, CPU threads - 1)`, configured with `"threads": 0` in `settings.json`); network files always use one worker
 - `--workflow-id <id>` — override generated workflow identifier
-- `--log-level <debug|info|warn|error>` — log verbosity (default: `info`)
+- `--log-level <debug|info|warn|error>` — log verbosity (default: `info`; `debug` additionally logs every directory entered and file scanned/hashed, and info level logs a progress line every 10,000 files)
 - `--log-file <path>` — append structured logs to file
 
 In LMDB mode, scans perform incremental `(device_id, inode, size_bytes, mtime_ns)` diffing to skip unchanged files, reset modified files to `pending`, and update moved/renamed paths while preserving `file_id`.

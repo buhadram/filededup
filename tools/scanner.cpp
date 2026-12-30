@@ -753,6 +753,7 @@ int main(int argc, char** argv) {
 
     filededup::Logger logger;
     logger.set_level(config.log_level);
+    const bool debug_logging = config.log_level == filededup::LogLevel::Debug;
     if (!config.log_file.empty()) {
         std::string log_err;
         if (!logger.set_file(config.log_file, &log_err)) {
@@ -931,6 +932,9 @@ int main(int argc, char** argv) {
                     logger.debug("scanner", "Excluding directory: " + p.string());
                     continue;
                 }
+                if (debug_logging) {
+                    logger.debug("scanner", "Scanning directory: " + p.string());
+                }
                 progress.set_directory(p.string());
                 continue;
             }
@@ -980,6 +984,14 @@ int main(int argc, char** argv) {
             entry.extension = ext_of(filename);
             entry.stat_info = stat_info;
             entry.network_fs = net_fs;
+            if (debug_logging) {
+                logger.debug("scanner", "Scanning file: " + entry.abs_path.string());
+            }
+            if ((entries.size() + 1) % 10000 == 0) {
+                logger.info("scanner",
+                            "Scanned " + std::to_string(entries.size() + 1) +
+                                " files so far (current: " + entry.abs_path.string() + ")");
+            }
             entries.push_back(std::move(entry));
             const fs::path parent_dir = p.parent_path();
             progress.record_file(parent_dir.empty() ? "." : parent_dir.string(), errors.size());
@@ -1153,6 +1165,9 @@ int main(int argc, char** argv) {
                          : std::to_string(filededup::kNetworkHashThreads)));
             filededup::parallel_for_hash_work(hash_work, worker_threads, [&](std::size_t k) {
                 PendingWrite& pw = to_write[hash_indices[k]];
+                if (debug_logging) {
+                    logger.debug("scanner", "Hashing file: " + pw.record.path);
+                }
                 std::string hash_err;
                 auto hex = filededup::sha256_file_full(
                     pw.record.path,
@@ -1278,6 +1293,10 @@ int main(int argc, char** argv) {
                      ? "0"
                      : std::to_string(filededup::kNetworkHashThreads)));
         filededup::parallel_for_hash_work(hash_work, worker_threads, [&](std::size_t idx) {
+            if (debug_logging) {
+                logger.debug("scanner",
+                             "Hashing file: " + entries[idx].abs_path.string());
+            }
             std::string hash_err;
             auto digest = filededup::sha256_file_full(
                 entries[idx].abs_path,

@@ -589,7 +589,9 @@ check ) are also part of this program.
 
 •  --workflow-id <id>  — override generated workflow identifier
 
-•  --log-level <debug|info|warn|error>  — log verbosity (default:  info )
+•  --log-level <debug|info|warn|error>  — log verbosity (default:  info ;
+   debug  additionally logs every directory entered and file scanned/hashed, and
+  info level logs a progress line every 10,000 files)
 
 •  --log-file <path>  — append structured logs to file
 
