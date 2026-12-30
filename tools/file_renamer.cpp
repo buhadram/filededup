@@ -139,6 +139,12 @@ bool normalize_date_string(std::string raw, std::string& out) {
     if (has_tz) {
         if (tz_hour > 14 || tz_minute > 59) return false;
         if (tz_hour == 14 && tz_minute != 0) return false;
+        // Negative offsets are bounded below by UTC-12:00 (e.g. -12:30 and
+        // -13:00 are not real timezone offsets and must be rejected).
+        if (tz_sign == 'N' &&
+            (tz_hour > 12 || (tz_hour == 12 && tz_minute != 0))) {
+            return false;
+        }
         if (tz_hour == 0 && tz_minute == 0) tz_sign = 'P';  // canonicalize -00:00
     }
 

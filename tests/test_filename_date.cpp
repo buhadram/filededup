@@ -398,6 +398,8 @@ TEST_F(FilenameDateBackfillTest, JsonModeTimezoneSuffixAndInvalidCalendarRejecte
         {"IMG_6.jpg", "2026:12:13 24:00:00", ""},  // hour 24 does not exist
         {"IMG_7.jpg", "2026:12:13 10:00:00+14:01", ""},  // offset beyond +14:00
         {"IMG_8.jpg", "2026:04:31 10:00:00", ""},  // April has 30 days
+        {"IMG_9.jpg", "2026:12:13 10:00:00-13:00", ""},  // offset below -12:00
+        {"IMG_10.jpg", "2026:12:13 10:00:00-12:00", "2026-12-13_10-00-00_N12_IMG_10.jpg"},
     };
     nlohmann::json inv{{"files", nlohmann::json::array()}};
     nlohmann::json meta{{"files", nlohmann::json::array()}};
@@ -423,7 +425,7 @@ TEST_F(FilenameDateBackfillTest, JsonModeTimezoneSuffixAndInvalidCalendarRejecte
 
     nlohmann::json ops;
     { std::ifstream ifs(ops_path); ifs >> ops; }
-    ASSERT_EQ(ops.at("operations").size(), 8u);
+    ASSERT_EQ(ops.at("operations").size(), 10u);
     index = 0;
     for (const auto& c : cases) {
         ++index;
@@ -438,7 +440,7 @@ TEST_F(FilenameDateBackfillTest, JsonModeTimezoneSuffixAndInvalidCalendarRejecte
     }
     nlohmann::json sugg;
     { std::ifstream ifs(sugg_path); ifs >> sugg; }
-    EXPECT_EQ(sugg.at("suggestions").size(), 4u);
+    EXPECT_EQ(sugg.at("suggestions").size(), 5u);
 }
 
 TEST_F(FilenameDateBackfillTest, BackfillThenRenameUsesUpdatedIdentity) {
