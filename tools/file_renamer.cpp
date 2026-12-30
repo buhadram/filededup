@@ -48,18 +48,115 @@ int64_t now_ns() {
         .count();
 }
 
+// Rename-prefix construction from a capture-date string.
+//
+// Accepted forms include "2026:12:27 20:38:01", "2026-12-27T20:38:01",
+// optional fractional seconds, and an optional trailing UTC offset
+// ("+07:00", "-0530", "+7", or "Z"). The output prefix is always
+// zero-padded 24-hour "YYYY-MM-DD_HH-MM-SS", plus a timezone suffix when
+// an offset was detected: "_P<hours>" for positive offsets ("_P7" for
+// +7, "_P5-30" for +05:30) and "_N<hours>..." for negative ones.
+// Calendar date, clock time, and timezone offset are fully validated
+// (real month lengths including leap years, hour 0-23, minute/second
+// 0-59, offset within -12..+14 with minutes < 60); invalid values are
+// rejected so no invalid date/time/timezone is ever written to a name.
 bool normalize_date_string(std::string raw, std::string& out) {
-    if (raw.empty()) return false;
-    for (auto& c : raw) {
-        if (c == ':' || c == 'T' || c == ' ' || c == '-' || c == 'Z') c = ' ';
+    const auto read_int = [&](std::size_t& pos, int& value) {
+        if (pos >= raw.size() || raw[pos] < '0' || raw[pos] > '9') return false;
+        value = 0;
+        while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9') {
+            value = value * 10 + (raw[pos] - '0');
+            if (value > 100000) return false;
+            ++pos;
+        }
+        return true;
+    };
+    const auto skip_sep = [&](std::size_t& pos) {
+        while (pos < raw.size() &&
+               (raw[pos] == ':' || raw[pos] == '-' || raw[pos] == '/' ||
+                raw[pos] == ' ' || raw[pos] == 'T' || raw[pos] == 't' ||
+                raw[pos] == '_')) {
+            ++pos;
+        }
+    };
+
+    std::size_t pos = 0;
+    while (pos < raw.size() && raw[pos] == ' ') ++pos;  // leading spaces only
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    int* fields[] = {&year, &month, &day, &hour, &minute, &second};
+    for (int f = 0; f < 6; ++f) {
+        if (f > 0) skip_sep(pos);
+        if (!read_int(pos, *fields[f])) return false;
     }
-    std::istringstream iss(raw);
-    int Y = 0, Mo = 0, D = 0, h = 0, mi = 0, s = 0;
-    if (!(iss >> Y >> Mo >> D >> h >> mi >> s)) return false;
-    if (Y < 1900 || Mo < 1 || Mo > 12 || D < 1 || D > 31) return false;
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d_%02d-%02d-%02d", Y, Mo, D, h, mi, s);
+    // Optional fractional seconds (validated as digits, not emitted here;
+    // filename-derived fractions are handled by the caller).
+    if (pos < raw.size() && (raw[pos] == '.' || raw[pos] == ',')) {
+        ++pos;
+        if (pos >= raw.size() || raw[pos] < '0' || raw[pos] > '9') return false;
+        while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9') ++pos;
+    }
+    // Optional timezone: only spaces may precede the sign/Z here, so a
+    // '-' sign is not consumed as a date/time separator above.
+    while (pos < raw.size() && raw[pos] == ' ') ++pos;
+
+    bool has_tz = false;
+    char tz_sign = 'P';
+    int tz_hour = 0, tz_minute = 0;
+    if (pos < raw.size()) {
+        if (raw[pos] == 'Z' || raw[pos] == 'z') {
+            has_tz = true;  // UTC: +00:00 -> _P0
+            ++pos;
+        } else if (raw[pos] == '+' || raw[pos] == '-') {
+            tz_sign = raw[pos] == '+' ? 'P' : 'N';
+            ++pos;
+            int th = 0, tm = 0;
+            if (!read_int(pos, th)) return false;
+            if (pos < raw.size() && raw[pos] == ':') {
+                ++pos;
+                if (!read_int(pos, tm)) return false;
+            } else if (th > 99) {
+                // HHMM form without a colon (th already holds all digits).
+                tm = th % 100;
+                th /= 100;
+            }
+            tz_hour = th;
+            tz_minute = tm;
+            has_tz = true;
+        } else {
+            return false;  // trailing garbage: not a usable timestamp
+        }
+    }
+    skip_sep(pos);
+    if (pos != raw.size()) return false;
+
+    static constexpr int kDays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    if (year < 1 || year > 9999) return false;
+    if (month < 1 || month > 12) return false;
+    const int max_day = kDays[month - 1] + (month == 2 && leap ? 1 : 0);
+    if (day < 1 || day > max_day) return false;
+    if (hour > 23 || minute > 59 || second > 59) return false;
+    if (has_tz) {
+        if (tz_hour > 14 || tz_minute > 59) return false;
+        if (tz_hour == 14 && tz_minute != 0) return false;
+        if (tz_hour == 0 && tz_minute == 0) tz_sign = 'P';  // canonicalize -00:00
+    }
+
+    char buf[80];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d_%02d-%02d-%02d",
+                  year, month, day, hour, minute, second);
     out = buf;
+    if (has_tz) {
+        if (tz_minute == 0) {
+            out += "_";
+            out += tz_sign;
+            out += std::to_string(tz_hour);
+        } else {
+            char tzbuf[16];
+            std::snprintf(tzbuf, sizeof(tzbuf), "_%c%d-%02d", tz_sign, tz_hour, tz_minute);
+            out += tzbuf;
+        }
+    }
     return true;
 }
 
@@ -147,9 +244,17 @@ std::string trim_stem_separators(const std::string& s) {
 }
 
 // Rename prefix for a date plus an optional 2-digit fraction, e.g.
-// "2026-12-27_20-38-01" or "2026-12-27_20-38-01-00".
+// "2026-12-27_20-38-01" or "2026-12-27_20-38-01-00". A timezone suffix
+// ("_P7"/"_N5-30", appended by normalize_date_string) stays last:
+// "2026-12-27_20-38-01-00_P7".
 std::string date_part_with_fraction(const std::string& dateprefix, const std::string& fraction) {
     if (fraction.empty()) return dateprefix;
+    constexpr std::size_t kBaseLen = 19;  // YYYY-MM-DD_HH-MM-SS
+    if (dateprefix.size() > kBaseLen && dateprefix[kBaseLen] == '_' &&
+        (dateprefix[kBaseLen + 1] == 'P' || dateprefix[kBaseLen + 1] == 'N')) {
+        return dateprefix.substr(0, kBaseLen) + "-" + fraction.substr(0, 2) +
+               dateprefix.substr(kBaseLen);
+    }
     return dateprefix + "-" + fraction.substr(0, 2);
 }
 
@@ -271,8 +376,8 @@ EmbeddedCaptureDates inspect_embedded_capture_dates(const fs::path& path) {
     EmbeddedCaptureDates result;
     bool ok = false;
     const json rec = exiftool_json_single(
-        {"exiftool", "-j", "-n", "-DateTimeOriginal", "-CreateDate", "-MediaCreateDate",
-         "-CreationDate", path.string()},
+        {"exiftool", "-j", "-n", "-DateTimeOriginal", "-OffsetTimeOriginal",
+         "-CreateDate", "-MediaCreateDate", "-CreationDate", path.string()},
         ok);
     if (!ok) {
         result.state = EmbeddedDateState::Unavailable;
@@ -282,7 +387,20 @@ EmbeddedCaptureDates inspect_embedded_capture_dates(const fs::path& path) {
     for (const auto* k : {"DateTimeOriginal", "CreateDate", "MediaCreateDate", "CreationDate"}) {
         if (rec.contains(k) && rec[k].is_string() &&
             !is_missing_capture_date(rec[k].get<std::string>())) {
-            result.values.push_back(rec[k].get<std::string>());
+            std::string value = rec[k].get<std::string>();
+            // Carry a detected UTC offset with the datetime it belongs to
+            // so normalize_date_string can emit the _P/_N rename suffix.
+            if (std::string(k) == "DateTimeOriginal" &&
+                rec.contains("OffsetTimeOriginal") &&
+                rec["OffsetTimeOriginal"].is_string()) {
+                const std::string off = rec["OffsetTimeOriginal"].get<std::string>();
+                const bool already =
+                    !value.empty() && (value.back() == 'Z' || value.back() == 'z');
+                if (!already && off.size() >= 2 && (off[0] == '+' || off[0] == '-')) {
+                    value += off;
+                }
+            }
+            result.values.push_back(std::move(value));
         }
     }
     result.state = result.values.empty() ? EmbeddedDateState::Absent
@@ -1280,7 +1398,7 @@ int main(int argc, char** argv) {
                         dateprefix = fm->date.to_rename_prefix();
                         fraction = fm->fraction;
                         has_date = true;
-                    } else if (fm->date.to_rename_prefix() == dateprefix) {
+                    } else if (fm->date.to_rename_prefix() == dateprefix.substr(0, 19)) {
                         // Metadata matches the filename's timestamp (e.g. just
                         // backfilled or re-running on an already-renamed file);
                         // preserve its fractional seconds in the renamed stem.
@@ -1580,7 +1698,7 @@ int main(int argc, char** argv) {
                         dateprefix = fm->date.to_rename_prefix();
                         fraction = fm->fraction;
                         has_date = true;
-                    } else if (fm->date.to_rename_prefix() == dateprefix) {
+                    } else if (fm->date.to_rename_prefix() == dateprefix.substr(0, 19)) {
                         fraction = fm->fraction;
                     }
                 }

@@ -138,6 +138,21 @@ json get_first_usable_date_field(const json& o, const std::vector<std::string>& 
     return nullptr;
 }
 
+// True when a datetime string already carries a UTC offset suffix
+// ("+07:00", "-0530", "+7") or a trailing Z designator.
+bool has_tz_suffix(const std::string& s) {
+    if (s.empty()) return false;
+    if (s.back() == 'Z' || s.back() == 'z') return true;
+    for (std::size_t i = s.size(); i-- > 10;) {
+        if (s[i] == '+' || s[i] == '-') {
+            const std::string rest = s.substr(i + 1);
+            return !rest.empty() && rest.size() <= 5 &&
+                   rest.find_first_not_of("0123456789:") == std::string::npos;
+        }
+    }
+    return false;
+}
+
 std::string json_to_string_opt(const json& v) {
     if (v.is_string()) return v.get<std::string>();
     if (v.is_number_integer()) return std::to_string(v.get<long long>());
@@ -285,7 +300,22 @@ std::vector<ExtractionOutput> extract_chunk(const std::vector<ExtractionInput>& 
             if (!w.is_null()) meta["width"] = w;
             if (!h.is_null()) meta["height"] = h;
             auto dto = get_first_usable_date_field(out.exif, {"DateTimeOriginal", "CreateDate", "MediaCreateDate", "CreationDate"});
-            if (!dto.is_null()) meta["date_time_original"] = dto;
+            if (!dto.is_null()) {
+                std::string dto_str = json_to_string_opt(dto);
+                const auto dto_orig = get_field(out.exif, {"DateTimeOriginal"});
+                if (!dto_orig.is_null() && dto_orig == dto && dto_str.size() > 10 &&
+                    !has_tz_suffix(dto_str)) {
+                    const auto off = get_field(out.exif, {"OffsetTimeOriginal"});
+                    if (off.is_string()) {
+                        const std::string off_str = off.get<std::string>();
+                        if (off_str.size() >= 2 &&
+                            (off_str[0] == '+' || off_str[0] == '-')) {
+                            dto_str += off_str;
+                        }
+                    }
+                }
+                meta["date_time_original"] = dto_str;
+            }
             auto make = get_field(out.exif, {"Make"});
             if (!make.is_null()) meta["make"] = make;
             auto model = get_field(out.exif, {"Model"});
@@ -420,7 +450,12 @@ filededup::CatalogMediaMetadata build_catalog_metadata(uint64_t file_id,
     if (mj.contains("date_time_original")) {
         m.date_time_original = json_to_string_opt(mj["date_time_original"]);
         if (!m.date_time_original.empty()) {
-            m.date_timezone_status = "unknown";
+            const bool utc = m.date_time_original.back() == 'Z' ||
+                             m.date_time_original.back() == 'z';
+            m.date_timezone_status = utc ? "utc"
+                                         : (has_tz_suffix(m.date_time_original)
+                                                ? "offset"
+                                                : "unknown");
             ++present;
         }
     }

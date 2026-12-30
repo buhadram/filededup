@@ -383,6 +383,64 @@ TEST_F(FilenameDateBackfillTest, BackfillNoRenameWritesExifAndUpdatesCatalog) {
     EXPECT_EQ(store_.get_metadata(id)->date_time_original, "2026:12:27 20:38:01");
 }
 
+TEST_F(FilenameDateBackfillTest, JsonModeTimezoneSuffixAndInvalidCalendarRejected) {
+    struct Case {
+        const char* name;
+        const char* date;
+        const char* expected_new_name;  // empty => must be skipped
+    };
+    const Case cases[] = {
+        {"IMG_1.jpg", "2026:12:13 23:25:59+07:00", "2026-12-13_23-25-59_P7_IMG_1.jpg"},
+        {"IMG_2.jpg", "2026:12:13 23:25:59-05:30", "2026-12-13_23-25-59_N5-30_IMG_2.jpg"},
+        {"IMG_3.jpg", "2026:12:13 23:25:59Z", "2026-12-13_23-25-59_P0_IMG_3.jpg"},
+        {"IMG_4.jpg", "2026:02:29 10:00:00", ""},  // 2026 is not a leap year
+        {"IMG_5.jpg", "2024:02:29 10:00:00+14:00", "2024-02-29_10-00-00_P14_IMG_5.jpg"},
+        {"IMG_6.jpg", "2026:12:13 24:00:00", ""},  // hour 24 does not exist
+        {"IMG_7.jpg", "2026:12:13 10:00:00+14:01", ""},  // offset beyond +14:00
+        {"IMG_8.jpg", "2026:04:31 10:00:00", ""},  // April has 30 days
+    };
+    nlohmann::json inv{{"files", nlohmann::json::array()}};
+    nlohmann::json meta{{"files", nlohmann::json::array()}};
+    int index = 0;
+    for (const auto& c : cases) {
+        ++index;
+        const fs::path path = dir_ / c.name;
+        { std::ofstream ofs(path); ofs << "x"; }
+        const std::string fid = "file_" + std::to_string(index);
+        inv["files"].push_back({{"file_id", fid}, {"path", path.string()}});
+        meta["files"].push_back({{"file_id", fid},
+                                 {"path", path.string()},
+                                 {"metadata", {{"date_time_original", c.date}}}});
+    }
+    const fs::path inv_path = dir_ / "inv.json";
+    const fs::path meta_path = dir_ / "meta.json";
+    const fs::path ops_path = dir_ / "ops.json";
+    const fs::path sugg_path = dir_ / "sugg.json";
+    { std::ofstream ofs(inv_path); ofs << inv.dump(2); }
+    { std::ofstream ofs(meta_path); ofs << meta.dump(2); }
+
+    EXPECT_EQ(run_json(inv_path, meta_path, ops_path, sugg_path, "--dry-run"), 0);
+
+    nlohmann::json ops;
+    { std::ifstream ifs(ops_path); ifs >> ops; }
+    ASSERT_EQ(ops.at("operations").size(), 8u);
+    index = 0;
+    for (const auto& c : cases) {
+        ++index;
+        const auto& op = ops.at("operations")[index - 1];
+        if (std::string(c.expected_new_name).empty()) {
+            EXPECT_EQ(op.at("status"), "skipped") << c.name;
+        } else {
+            EXPECT_EQ(op.at("status"), "planned") << c.name;
+            EXPECT_EQ(op.at("new_path").get<std::string>(),
+                      (dir_ / c.expected_new_name).string()) << c.name;
+        }
+    }
+    nlohmann::json sugg;
+    { std::ifstream ifs(sugg_path); ifs >> sugg; }
+    EXPECT_EQ(sugg.at("suggestions").size(), 4u);
+}
+
 TEST_F(FilenameDateBackfillTest, BackfillThenRenameUsesUpdatedIdentity) {
     if (!exiftool_available()) GTEST_SKIP() << "exiftool not available";
     const fs::path old_path = dir_ / "IMG_20261227_203801000.jpg";

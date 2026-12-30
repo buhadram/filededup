@@ -128,7 +128,25 @@ filededup::CatalogMediaMetadata parse_media_metadata(uint64_t file_id, const jso
     }
     if (mj.contains("date_time_original")) {
         m.date_time_original = json_to_string_opt(mj["date_time_original"]);
-        if (!m.date_time_original.empty()) { m.date_timezone_status = "unknown"; ++present; }
+        if (!m.date_time_original.empty()) {
+            const std::string& d = m.date_time_original;
+            m.date_timezone_status = "unknown";
+            if (d.back() == 'Z' || d.back() == 'z') {
+                m.date_timezone_status = "utc";
+            } else {
+                for (std::size_t i = d.size(); i-- > 10;) {
+                    if (d[i] == '+' || d[i] == '-') {
+                        const std::string rest = d.substr(i + 1);
+                        if (!rest.empty() && rest.size() <= 5 &&
+                            rest.find_first_not_of("0123456789:") == std::string::npos) {
+                            m.date_timezone_status = "offset";
+                        }
+                        break;
+                    }
+                }
+            }
+            ++present;
+        }
     }
     if (mj.contains("video_codec")) {
         m.video_codec = json_to_string_opt(mj["video_codec"]);

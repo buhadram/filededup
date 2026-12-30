@@ -821,6 +821,14 @@ level.
 Renamed filenames always place the formatted timestamp first
 ( YYYY-MM-DD_HH-MM-SS , plus  -FF  2-digit subseconds when present in a matching
 filename timestamp), followed by any non-date tokens in their original order.
+Timestamps always use a 24-hour clock with zero-padded components, and are
+validated as real calendar dates/times (month lengths and leap years included;
+hour 0–23, minute/second 0–59) plus any detected timezone offset (−12:00…+14:00)
+— invalid values are treated as “no usable date” (suggestion entry) instead of
+being written into a filename. When the metadata carries a detected UTC offset,
+a suffix is appended after the seconds:  _P7  for  +07:00 ,  _N5-30  for
+ -05:30 ,  _P0  for  Z / +00:00  (e.g.  2026-12-13 23:25:59 +7  →
+ 2026-12-13_23-25-59_P7_... ); no suffix is added when no offset was detected.
 Only full timestamps (year, month, day, hour, minute, second —
 e.g.  YYYYMMDD_HHMMSS ,  YYYY-MM-DD_HH-MM-SS ,  YYYYMMDDHHMMSS ) are recognized
 as filename timestamps; partial numbers such as 4-digit tokens
