@@ -3,6 +3,16 @@ project(filededup LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Default to an optimized build when the user does not specify a build type
+# (single-config generators such as Makefiles or Ninja). Multi-config
+# generators (Visual Studio, Xcode) are unaffected: they pick a config at
+# build time, and CMAKE_BUILD_TYPE stays empty for them.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type (Debug, Release, RelWithDebInfo, MinSizeRel)" FORCE)
+    set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release RelWithDebInfo MinSizeRel)
+    message(STATUS "CMAKE_BUILD_TYPE not set, defaulting to Release")
+endif()
+
 include(CTest)
 include(GNUInstallDirs)
 find_package(Threads REQUIRED)
