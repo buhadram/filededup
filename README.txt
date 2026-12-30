@@ -21,6 +21,8 @@ Table of Contents
 
 • Build & Test
 
+  • Build types (Release, Debug, …)
+
   • LMDB Catalog Notes
 
 • Installation (Linux)
@@ -161,6 +163,58 @@ To build without tests (skips GoogleTest lookup/fetch):
 If LMDB is installed in a non-standard prefix, pass
  -DCMAKE_PREFIX_PATH=/path/to/lmdb  (or  -DLMDB_INCLUDE_DIR=...
 -DLMDB_LIBRARY=... ).
+
+Build types (Release, Debug, …)
+
+The build type selects the compiler flags. Pass it at configure time (with
+ cmake -S . -B ... ), not at  make /build time:
+
+ -DCMAKE_BUILD_TYPE=       Flags                      Use it for
+────────────────────────── ────────────────────────── ──────────────────────────
+ Release  (default when     -O3 -DNDEBUG              Normal use, benchmarks,
+unset)                                                installs — fastest
+                                                      binaries
+ RelWithDebInfo             -O2 -g -DNDEBUG           Optimized binaries that
+                                                      still have debug symbols
+ Debug                      -g                        Debuggers ( gdb ,  lldb ),
+                                                      sanitizers; slowest
+ MinSizeRel                 -Os -DNDEBUG              Smallest binaries (limited
+                                                      disk/embedded targets)
+────────────────────────── ────────────────────────── ──────────────────────────
+
+Release is the default: if you configure without  -DCMAKE_BUILD_TYPE , CMake
+prints  CMAKE_BUILD_TYPE not set, defaulting to Release  and builds  -O3 .
+Multi-config generators (Visual Studio, Xcode) have no configure-time build
+type; pick the config when building, e.g.  cmake --build build --config Debug .
+
+    # Release (also the default)
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+    cmake --build build -j
+
+    # Debug (debug symbols, no optimization)
+    cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug
+    cmake --build build-debug -j
+    ctest --test-dir build-debug --output-on-failure
+
+Notes:
+
+• The build type is cached: re-running  cmake -S . -B build  later without
+   -DCMAKE_BUILD_TYPE  keeps the previously chosen value, so switching requires
+  passing it again (or editing  build/CMakeCache.txt ).
+
+• Changing the build type in an existing build directory makes CMake recompile
+  everything with the new flags.
+
+• Use a separate build directory per configuration (as above with  build-debug )
+  to avoid full rebuilds when switching back and forth.
+
+•  ctest --test-dir <dir>  and  cmake --install <dir>  target the directory you
+  pass, so  cmake --build build-debug  pairs with  ctest --test-dir
+  build-debug .
+
+• Sanitizer builds are not preconfigured; add the flags yourself, e.g.  cmake -S
+  . -B build-asan -DCMAKE_BUILD_TYPE=Debug
+  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" .
 
 LMDB Catalog Notes
 
@@ -336,6 +390,9 @@ Install the prerequisites, then build the tools:
       python3-lmdb libssl-dev libimage-exiftool-perl ffmpeg python3-pil python3-tabulate
     cmake -S . -B build
     cmake --build build -j
+
+This builds an optimized Release binary by default ( -O3 ); see Build types
+(Release, Debug, …) to build Debug or another configuration instead.
 
 Details: Prerequisites & Setup · Build & Test
 
