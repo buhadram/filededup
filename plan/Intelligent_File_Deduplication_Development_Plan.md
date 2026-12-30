@@ -259,7 +259,7 @@ Output: file_operations.json
 
 Purpose: rename files using a selectable naming mode. The default mode uses the best available embedded capture/creation date (for example, EXIF `DateTimeOriginal` for photos). The tool runs independently from duplicate detection. Users explicitly enable it by running the renamer; once run, date-based naming is the default behavior.
 
-Default naming format: `YYYY-MM-DD_hh-mm-ss_original-name.extension`.
+Default naming format: `YYYY-MM-DD_HH-MM-SS[_P<tz>|_N<tz>]_original-name.extension`, where the timezone suffix is present only when an offset was detected in the metadata (see **Timestamp format, timezone suffix, and validation** below).
 
 **Selectable date source:** `--date-source embedded|filesystem-created|filesystem-modified` defaults to `embedded`. The filesystem timestamp options are explicit alternatives and must be labeled as filesystem-derived in the operation record. `--lowercase` remains an independent option that lowercases the resulting full filename, including extension.
 
@@ -269,6 +269,8 @@ Default naming format: `YYYY-MM-DD_hh-mm-ss_original-name.extension`.
 | Embedded date | 2024:05:17 14:32:45 |
 | New filename (default, preserve case) | 2024-05-17_14-32-45_IMG_1234.JPG |
 | New filename (`--lowercase`) | 2024-05-17_14-32-45_img_1234.jpg |
+| Embedded date with UTC offset | 2026-12-13 23:25:59 +07:00 |
+| New filename (timezone suffix `_P7`) | 2026-12-13_23-25-59_P7_IMG_1234.JPG |
 
 #### Renaming rules
 
@@ -291,6 +293,11 @@ Default naming format: `YYYY-MM-DD_hh-mm-ss_original-name.extension`.
 - Record whether lowercase conversion was enabled in the operation manifest.
 
 **Missing-date suggestion log:** Generate a machine-readable `rename_suggestions.json` by default (or store suggestions in the selected LMDB catalog). Each entry records `file_id`, current path, reason no selected date was available, candidate name, candidate date source (such as filesystem creation time), and that the candidate is a suggestion only. The reporter summarizes the suggestion count. Suggestions do not mutate files or catalog paths.
+
+**Timestamp format, timezone suffix, and validation:**
+- The timestamp prefix always uses a 24-hour clock with zero-padded components: four-digit year and two-digit month, day, hour, minute, and second (`YYYY-MM-DD_HH-MM-SS`), regardless of the separators or padding in the source metadata or filename.
+- When the selected metadata carries a detected UTC offset (for example EXIF `DateTimeOriginal` together with `OffsetTimeOriginal`, captured by `metadata_extractor` into the stored datetime string), the prefix gains a timezone suffix after the seconds: `_P<hours>` for positive offsets and `_N<hours>` for negative offsets, with `-MM` (zero-padded) appended when the offset has non-zero minutes. Examples: `2026-12-13 23:25:59 +7` / `+07:00` → `2026-12-13_23-25-59_P7`; `-05:30` → `_N5-30`; `Z`/`+00:00` → `_P0`. No suffix is added when no offset was detected (including filesystem-derived dates, which carry no metadata timezone); internal timestamps are never converted between timezones, and the suffix is emitted only from a detected offset, never invented from the host timezone.
+- Before any rename (or backfill) is planned, the full timestamp is validated as a real calendar date and clock time: month 1–12, day within the actual month length including Gregorian leap-year rules (for example `2024-02-29` is valid, `2026-02-29` and `2026-04-31` are not), hour 0–23, minute and second 0–59. A detected timezone offset is likewise validated (minutes 0–59, total offset within −12:00…+14:00). Any invalid date, time, or offset — from metadata, on-disk tags, or a filename timestamp — is treated as "no usable date": the file is not renamed with invented or corrected components and instead receives a missing-date suggestion entry. Filenames produced by this scheme remain fixed points, so re-runs (including applying the timezone suffix) are idempotent.
 
 **Timestamp-first stem construction & filename-date fallback:**
 - Only **full** timestamps (year, month, day, hour, minute, second — e.g. `YYYYMMDD_HHMMSS`, `YYYY-MM-DD_HH-MM-SS`, `YYYYMMDDHHMMSS`) are recognized as filename timestamps. Partial numbers (such as 4-digit tokens like `2024` in `IMG_2024_ISO.JPG`, which can be camera sequence numbers, or date-only tokens without time) are never treated as timestamps.

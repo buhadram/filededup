@@ -17,6 +17,18 @@ capture timestamp formatted as
 (e.g.,
 .IR 2026\-12\-27_20\-38\-01_IMG_1234.JPG
 becomes temporally sortable).
+Timestamps always use a 24\-hour clock with zero\-padded components
+.RI ( YYYY\-MM\-DD_HH\-MM\-SS ),
+and are validated as real calendar dates and clock times (actual month
+lengths including leap years; hour 0\-23, minute/second 0\-59) before any
+rename is planned; an invalid date, time, or timezone offset is treated
+as no usable date instead of being written into a filename.
+When the metadata carries a detected UTC offset, a suffix follows the
+seconds:
+.BR _P7 " for +07:00, " _N5\-30 " for \-05:30, or " _P0 " for Z/+00:00"
+(e.g.
+.RI 2026\-12\-13_23\-25\-59_P7_IMG_1234.JPG );
+no suffix is added when no offset was detected.
 If the original stem already contains a full filename timestamp token, the
 formatted date is moved first and the remaining name parts follow it; the
 result is a fixed point, so rerunning is a no\-op.
