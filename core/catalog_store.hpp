@@ -94,6 +94,11 @@ struct CatalogFileRecord {
     uint64_t inode = 0;
     int64_t mtime_ns = 0;
     int64_t ctime_ns = 0;
+    // True when ctime_ns is a genuine filesystem birth time; false when the
+    // filesystem reports no birth time and ctime_ns is the inode-change time
+    // (or when the birth time is simply unknown). The evaluator must not treat
+    // an inode-change time as "creation time".
+    bool has_birth_time = false;
     uint32_t permissions = 0;
     FileCategory category = FileCategory::Other;
     ScanStatus scan_status = ScanStatus::Active;

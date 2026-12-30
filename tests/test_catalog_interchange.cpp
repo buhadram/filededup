@@ -159,6 +159,8 @@ void populate(CatalogStore& store, Ids& ids) {
     c.path = "/backup/dup.jpg";
     c.size_bytes = 4096;
     c.mtime_ns = -1;
+    c.ctime_ns = 1700000000111111111LL;
+    c.has_birth_time = true;
     c.category = FileCategory::Image;
     c.metadata_state = MetadataState::Pending;
     c.hash_state = HashState::Full;

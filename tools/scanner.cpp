@@ -1086,6 +1086,7 @@ int main(int argc, char** argv) {
                 rec.inode = st.inode;
                 rec.mtime_ns = st.mtime_ns;
                 rec.ctime_ns = st.ctime_ns;
+                rec.has_birth_time = st.has_created_time;
                 rec.permissions = st.permissions;
                 rec.category = cat;
                 rec.scan_status = filededup::ScanStatus::Active;
@@ -1151,6 +1152,7 @@ int main(int argc, char** argv) {
             rec.inode = st.inode;
             rec.mtime_ns = st.mtime_ns;
             rec.ctime_ns = st.ctime_ns;
+            rec.has_birth_time = st.has_created_time;
             rec.permissions = st.permissions;
             rec.category = cat;
             rec.scan_status = filededup::ScanStatus::Active;

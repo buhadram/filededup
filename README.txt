@@ -886,9 +886,8 @@ re-run detection afterwards).
 order:  file_id , the full path,  created , and the first 12 hex characters of
 the SHA-256 (blank when the file has no full hash). The default is an aligned
 table;  --format csv  writes CSV with a header row. It requires LMDB storage
-(the default).  created  is the file’s birth time when the filesystem records
-it; otherwise it is the inode change time, and the catalog does not record
-which.
+(the default).  created  is the file’s birth time when the filesystem records it
+( has_birth_time ); otherwise it is the inode change time.
 
 Listing duplicate groups ( tools/list_duplicates.py )
 

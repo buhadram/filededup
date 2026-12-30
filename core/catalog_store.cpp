@@ -204,6 +204,7 @@ std::vector<uint8_t> encode_file_record(const CatalogFileRecord& r) {
     if (r.has_partial_sha256) flags |= 1u << 2;
     if (r.has_phash) flags |= 1u << 3;
     if (r.has_dhash) flags |= 1u << 4;
+    if (r.has_birth_time) flags |= 1u << 5;
     w.write_header(kCodecMagicVersion, flags);
 
     w.write_u64(r.file_id);
@@ -235,6 +236,7 @@ std::optional<CatalogFileRecord> decode_file_record(const MDB_val& v) {
     r.has_partial_sha256 = (flags & (1u << 2)) != 0;
     r.has_phash = (flags & (1u << 3)) != 0;
     r.has_dhash = (flags & (1u << 4)) != 0;
+    r.has_birth_time = (flags & (1u << 5)) != 0;
 
     uint8_t cat = 0, scan = 0, meta = 0, hash = 0;
     if (!rd.read_u64(r.file_id) ||

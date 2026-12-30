@@ -38,7 +38,7 @@ LMDB is the default inter-tool contract, accessed through the shared catalog API
 
 All scanner, metadata, duplicate, evaluator, organizer, renamer, reporter, and metadata-display tools default to `--storage lmdb` and `--db filededup.lmdb`. In LMDB mode, tools check that the catalog directory and required LMDB files exist and can be opened; they must not silently create an empty catalog. A missing catalog produces a clear error naming its path, explaining that explicit initialization is required, and exits nonzero. Catalog creation is reserved for the explicit `filededup catalog init --db <path>` command and import/migration commands whose purpose is to create a catalog. `--storage json` invokes the retained JSON implementation and its existing manifest arguments.
 
-Creation date: for media files, first try to extract dates from embedded metadata (for example EXIF, XMP, and MP4/MKV container atoms). Filesystem timestamps may be recorded separately for reporting or scoring, but must not be treated as embedded dates or used by the renamer. Use suitable libraries where practical; otherwise invoke tools such as ExifTool or FFprobe as subprocesses (popen). Do not require compiling or linking these standalone tools into the application.
+Creation date: for media files, first try to extract dates from embedded metadata (for example EXIF, XMP, and MP4/MKV container atoms). Filesystem timestamps may be recorded separately for reporting or scoring, but must not be treated as embedded capture dates. They are used by the renamer only when the user explicitly selects a filesystem date source (`--date-source filesystem-created` or `filesystem-modified`); they are never substituted for embedded dates automatically. Use suitable libraries where practical; otherwise invoke tools such as ExifTool or FFprobe as subprocesses (popen). Do not require compiling or linking these standalone tools into the application.
 
 ## 3. Tool Specifications
 
@@ -178,7 +178,7 @@ Purpose: identify files that are identical or likely represent the same content.
 1. Only compare candidates with identical sizes.
 1. Calculate SHA-256 hashes.
 1. Group files with identical hashes.
-SHA-256 equality with equal file sizes qualifies as an exact duplicate and yields a 100% duplicate score. Exact grouping uses size + full SHA-256 equality only; no additional byte-wise verification (first-1024-bytes or remaining-bytes comparison) is performed.
+SHA-256 equality with equal file sizes qualifies as an exact duplicate and yields a 100% duplicate score. Exact grouping uses size + full SHA-256 equality only; no additional byte-wise verification (first-1024-bytes or remaining-bytes comparison) is performed. SHA-256 collision risk is treated as negligible, so no separate collision-handling path is specified.
 
 #### B. Image similarity
 
@@ -202,7 +202,7 @@ Output: duplicate_groups.json
 
 ### 3.4 Tool 4 — Duplicate Evaluator / Keep Recommendation Engine
 
-Purpose: evaluate multimedia similarity groups and recommend which file to retain based on metadata and media quality. Files with equal size and SHA-256 receive a 100% duplicate score. Among byte-identical files, prefer the file with the older filesystem creation/birth time as the likely original; this is filesystem time, not the photo/audio/video capture or recording date. If filesystem creation time is unavailable or tied, use the existing review policy. No byte-wise comparison beyond size + full SHA-256 equality is performed.
+Purpose: evaluate multimedia similarity groups and recommend which file to retain based on metadata and media quality. Files with equal size and SHA-256 receive a 100% duplicate score. Among byte-identical files, prefer the file with the older filesystem birth time as the likely original; this is filesystem time, not the photo/audio/video capture or recording date. This tie-break applies only when the catalog records a true birth time (`has_birth_time`); when birth time was unavailable and the catalog stored the inode-change time instead, the tie-break is skipped in favor of the normal score-gap/review policy. If filesystem creation time is unavailable or tied, use the existing review policy. No byte-wise comparison beyond size + full SHA-256 equality is performed; SHA-256 collision risk is treated as negligible.
 
 | Evaluation factor | Initial weight |
 | --- | --- |
@@ -215,7 +215,7 @@ Purpose: evaluate multimedia similarity groups and recommend which file to retai
 | Filename quality | 5% |
 | Total | 100% |
 
-For multimedia similarity groups, overall score: S = sum(w_i × s_i), where S is the overall score, w_i is the factor weight, and s_i is the factor score (0–100). Weights and rules should be configurable, and media types may use different scoring profiles. Filesystem creation/birth time is a provenance signal: when two near-identical files are otherwise equivalent in content, embedded metadata, and quality, prefer the older filesystem creation time. It must not be confused with embedded media capture/recording dates or filesystem modification time. For byte-identical files, the older filesystem creation time is the explicit keep-file tie-breaker, independent of quality scoring. If the required filesystem timestamp is unavailable or cannot be compared reliably, retain the normal score-gap/manual-review behavior.
+For multimedia similarity groups, overall score: S = sum(w_i × s_i), where S is the overall score, w_i is the factor weight, and s_i is the factor score (0–100). Weights and rules should be configurable, and media types may use different scoring profiles. Filesystem creation/birth time is a provenance signal: when two near-identical files are otherwise equivalent in content, embedded metadata, and quality, prefer the older filesystem creation time. It must not be confused with embedded media capture/recording dates or filesystem modification time. For byte-identical files, the older filesystem birth time is the explicit keep-file tie-breaker, independent of quality scoring — but only when the catalog records a genuine birth time (`has_birth_time`); an inode-change-time fallback is never treated as creation time. If the required filesystem timestamp is unavailable or cannot be compared reliably, retain the normal score-gap/manual-review behavior.
 
 #### Illustrative duplicate-photo evaluation
 
@@ -240,7 +240,7 @@ Using the weighted-sum formula above, the rounded scores are File A 100, File B 
 - Prefer originals over transcoded derivatives when provenance is credible.
 - For near-identical files with otherwise equivalent metadata and media quality, prefer the older filesystem creation/birth time as the likely original.
 - Do not use the embedded capture/recording date or filesystem modification time as a substitute for filesystem creation time in this keep-file tie-breaker.
-- If filesystem creation time is missing or ambiguous, do not infer which copy is original; use score-gap/manual review rules.
+- If filesystem creation time is missing, ambiguous, or an inode-change-time fallback (not a true birth time), do not infer which copy is original; use score-gap/manual review rules.
 - Missing metadata is a disadvantage, not an automatic disqualification.
 - If scores are close, mark the group for manual review.
 | Classification | Meaning |
@@ -308,7 +308,8 @@ Default naming format: `YYYY-MM-DD_HH-MM-SS[_P<tz>|_N<tz>]_original-name.extensi
 #### Renaming rules
 
 1. Use the selected date source; with the default `embedded` source, prefer the original capture/recording date and never substitute digitization dates.
-1. If the selected source has no valid date, leave the file unchanged and add a suggestion entry to `rename_suggestions.json` (or the equivalent selected-storage report). Include the original path, reason, proposed name, proposed source, and confidence/status. A filesystem-created date may be offered as a suggestion when available, but must not be applied unless the user selects `--date-source filesystem-created`.
+1. In the default `embedded` mode, when no embedded capture date is available, a valid **full** timestamp token in the filename is used automatically as the rename date (see **Timestamp-first stem construction & filename-date fallback**); this is part of the default mode, not a suggestion.
+1. If there is still no usable date — the selected source yields nothing and, in `embedded` mode, no full filename timestamp exists — leave the file unchanged and add a suggestion entry to `rename_suggestions.json` (or the equivalent selected-storage report). Include the original path, reason, proposed name, proposed source, and confidence/status. A filesystem-created date may be offered as a suggestion when available, but must not be applied unless the user selects `--date-source filesystem-created` (or `filesystem-modified`).
 1. Convert the full resulting filename to lowercase only when `--lowercase` is set; preserve extension apart from this case conversion.
 1. Avoid collisions with a deterministic suffix and never overwrite existing files.
 1. Preserve embedded metadata and record every rename and suggestion.
@@ -397,7 +398,7 @@ Logged errors:                      0
 - `--format table` (default): an aligned table with ASCII borders. A first pass over the snapshot measures column widths and a second pass prints, so memory does not grow with the number of files. Widths count UTF-8 code points, not terminal columns. Control characters and malformed bytes print as `?` so each file stays on one line.
 - `--format csv`: RFC 4180 CSV with a header row and LF line endings. A field containing a comma, quote, CR, or LF is quoted, with embedded quotes doubled. Paths are written exactly as stored.
 - Output goes to stdout in place of the summary. Exit codes: 0 success; 2 usage error (`--format` without `--list-files`, an unknown format, or `--storage json`); 1 the catalog cannot be opened or read. If a read fails partway through CSV output, the output stops and the exit code is 1.
-- `created` comes from `ctime_ns`, which the scanner fills with the birth time when the filesystem reports it and otherwise with the inode change time. The catalog does not record which one it holds, so on filesystems without birth time `created` is a change time.
+- `created` comes from `ctime_ns`, which the scanner fills with the birth time when the filesystem reports it and otherwise with the inode change time. The `has_birth_time` flag records which one it holds, so on filesystems without birth time `has_birth_time` is false and `created` is a change time.
 - JSON storage is not listed. The JSON inventory records only birth time (null when unavailable), so the same file would show a different `created` value than in LMDB output.
 
 ### 3.8 Tool 8 — LMDB ↔ JSON Catalog Interchange
@@ -438,9 +439,9 @@ Add automated tests for scanner-created inventory plus extracted metadata, empty
 
 Output: `file_catalog.json`; import produces a validated LMDB catalog equivalent to the exported source.
 
-## 4. JSON Intermediate File Architecture
+## 4. Retained JSON Mode & Intermediate File Architecture
 
-JSON is the system's communication contract. Every tool should use versioned manifests with stable file identifiers, workflow identifiers, timestamps, explicit status and error fields, and references to upstream records. Validate manifests with JSON Schema.
+JSON is the retained interchange, export, and reporting format (selected with `--storage json`); LMDB is the default inter-tool contract (see §1). In JSON mode every tool uses versioned manifests with stable file identifiers, workflow identifiers, timestamps, explicit status and error fields, and references to upstream records. Validate manifests with JSON Schema.
 
 > The examples below are simplified illustrations. The normative field-level formats are the versioned schemas in `schemas/` (`inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json`) and each tool's actual JSON-mode output; where an example and a schema disagree, the schema wins.
 
@@ -855,7 +856,9 @@ Key design rules:
 
 #### 13.5 Companion Algorithmic & I/O Improvements
 
-Migrating storage alone won't eliminate non-JSON bottlenecks at 1M+ files; pair the DB migration with:
+> **Status:** Implemented (delivered as part of M0–M5).
+
+The storage migration (M0–M5) also included these companion algorithmic and I/O improvements:
 1. **Batched, resumable `metadata_extractor`:**
    - Pull pending `file_id`s from `by_meta_state[pending]` in chunks (e.g. 500–2,000 files).
    - Use unique temp argfiles for `exiftool` subprocess batches. (`third_party/cpp_exiftool/` is vendored in the repo but **not built or linked** — no CMake target references it — so do not plan around its persistent pipe.)

@@ -62,6 +62,10 @@ PNG/TIFF 90, FLAC/WAV 90, MP4/MOV/MKV/PDF 80, JPEG/MP3 70, other 50.
 Filename quality is 85 for descriptive names (60 for names containing
 IMG_ or DSC), plus 10 when the filename is longer than 20 characters
 (capped at 100).
+.PP
+For exact duplicates (byte\-identical files), the member with the oldest
+filesystem birth time is preferred as the keeper when the catalog recorded
+a true birth time; otherwise the highest weighted score is used.
 .SH OPTIONS
 .TP
 .BI \-\-storage " mode"

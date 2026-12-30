@@ -397,6 +397,7 @@ json enc_file(const CatalogFileRecord& r) {
     j["inode"] = u64_text(r.inode);
     j["mtime_ns"] = i64_text(r.mtime_ns);
     j["ctime_ns"] = i64_text(r.ctime_ns);
+    j["has_birth_time"] = r.has_birth_time;
     j["permissions"] = r.permissions;
     j["category"] = enum_name(kFileCategoryNames, r.category);
     j["scan_status"] = enum_name(kScanStatusNames, r.scan_status);
@@ -416,8 +417,9 @@ json enc_file(const CatalogFileRecord& r) {
 CatalogFileRecord dec_file(const json& value, const std::string& where) {
     Obj o(value, where,
           {"file_id", "path", "size_bytes", "has_dev_inode", "device_id", "inode", "mtime_ns", "ctime_ns",
-           "permissions", "category", "scan_status", "metadata_state", "hash_state", "has_full_sha256",
-           "full_sha256", "has_partial_sha256", "partial_sha256", "has_phash", "phash", "has_dhash", "dhash"});
+           "has_birth_time", "permissions", "category", "scan_status", "metadata_state", "hash_state",
+           "has_full_sha256", "full_sha256", "has_partial_sha256", "partial_sha256", "has_phash", "phash",
+           "has_dhash", "dhash"});
     CatalogFileRecord r;
     r.file_id = primary_id(o, "file_id");
     r.path = o.str("path");
@@ -428,6 +430,7 @@ CatalogFileRecord dec_file(const json& value, const std::string& where) {
     r.inode = o.u64("inode");
     r.mtime_ns = o.i64("mtime_ns");
     r.ctime_ns = o.i64("ctime_ns");
+    r.has_birth_time = o.flag("has_birth_time");
     r.permissions = o.u32("permissions");
     r.category = o.named("category", kFileCategoryNames);
     r.scan_status = o.named("scan_status", kScanStatusNames);
