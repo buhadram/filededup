@@ -9,6 +9,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -295,6 +296,26 @@ public:
         flush(true);
     }
 
+    // Thread-safe heartbeat for the hashing phase, called from hashing
+    // workers. `done` counts completed hashes in this phase. The writer
+    // itself is internally synchronized and throttled; the counters read
+    // here are atomics and no traversal mutator runs during hashing.
+    void hashing_progress(std::size_t done, std::size_t total,
+                          const std::string& current, std::size_t errors_count) {
+        writer_.update({
+            {"status", "hashing"},
+            {"files_scanned", files_scanned_.load()},
+            {"current_directory", current},
+            {"current_root", current_root_},
+            {"errors", errors_count},
+            {"counter_label", "Files Hashed"},
+            {"items_done", done},
+            {"items_total", total},
+            {"current_label", "Current File"},
+            {"current_item", current},
+        }, false);
+    }
+
     void finish(const std::string& final_status, std::size_t errors_count) {
         status_ = final_status;
         errors_ = errors_count;
@@ -305,12 +326,12 @@ private:
     void flush(bool force) {
         writer_.update({
             {"status", status_},
-            {"files_scanned", files_scanned_},
+            {"files_scanned", files_scanned_.load()},
             {"current_directory", current_directory_},
             {"current_root", current_root_},
-            {"errors", errors_},
+            {"errors", errors_.load()},
             {"counter_label", "Files Scanned"},
-            {"items_done", files_scanned_},
+            {"items_done", files_scanned_.load()},
             {"items_total", nullptr},
             {"current_label", "Current Subdirectory"},
             {"current_item", current_directory_},
@@ -321,8 +342,8 @@ private:
     std::string status_ = "idle";
     std::string current_root_;
     std::string current_directory_;
-    std::size_t files_scanned_ = 0;
-    std::size_t errors_ = 0;
+    std::atomic<std::size_t> files_scanned_{0};
+    std::atomic<std::size_t> errors_{0};
 };
 
 // Directory containing the running executable, used to resolve the installed
@@ -753,6 +774,7 @@ int main(int argc, char** argv) {
 
     filededup::Logger logger;
     logger.set_level(config.log_level);
+    const bool debug_logging = config.log_level == filededup::LogLevel::Debug;
     if (!config.log_file.empty()) {
         std::string log_err;
         if (!logger.set_file(config.log_file, &log_err)) {
@@ -931,6 +953,9 @@ int main(int argc, char** argv) {
                     logger.debug("scanner", "Excluding directory: " + p.string());
                     continue;
                 }
+                if (debug_logging) {
+                    logger.debug("scanner", "Scanning directory: " + p.string());
+                }
                 progress.set_directory(p.string());
                 continue;
             }
@@ -980,6 +1005,14 @@ int main(int argc, char** argv) {
             entry.extension = ext_of(filename);
             entry.stat_info = stat_info;
             entry.network_fs = net_fs;
+            if (debug_logging) {
+                logger.debug("scanner", "Scanning file: " + entry.abs_path.string());
+            }
+            if ((entries.size() + 1) % 10000 == 0) {
+                logger.info("scanner",
+                            "Scanned " + std::to_string(entries.size() + 1) +
+                                " files so far (current: " + entry.abs_path.string() + ")");
+            }
             entries.push_back(std::move(entry));
             const fs::path parent_dir = p.parent_path();
             progress.record_file(parent_dir.empty() ? "." : parent_dir.string(), errors.size());
@@ -1053,6 +1086,7 @@ int main(int argc, char** argv) {
                 rec.inode = st.inode;
                 rec.mtime_ns = st.mtime_ns;
                 rec.ctime_ns = st.ctime_ns;
+                rec.has_birth_time = st.has_created_time;
                 rec.permissions = st.permissions;
                 rec.category = cat;
                 rec.scan_status = filededup::ScanStatus::Active;
@@ -1118,6 +1152,7 @@ int main(int argc, char** argv) {
             rec.inode = st.inode;
             rec.mtime_ns = st.mtime_ns;
             rec.ctime_ns = st.ctime_ns;
+            rec.has_birth_time = st.has_created_time;
             rec.permissions = st.permissions;
             rec.category = cat;
             rec.scan_status = filededup::ScanStatus::Active;
@@ -1151,8 +1186,13 @@ int main(int argc, char** argv) {
                     (hash_work.network_indices.empty()
                          ? "0"
                          : std::to_string(filededup::kNetworkHashThreads)));
+            std::atomic<std::size_t> hashed_done{0};
+            std::atomic<std::size_t> hash_failures{0};
             filededup::parallel_for_hash_work(hash_work, worker_threads, [&](std::size_t k) {
                 PendingWrite& pw = to_write[hash_indices[k]];
+                if (debug_logging) {
+                    logger.debug("scanner", "Hashing file: " + pw.record.path);
+                }
                 std::string hash_err;
                 auto hex = filededup::sha256_file_full(
                     pw.record.path,
@@ -1171,6 +1211,16 @@ int main(int argc, char** argv) {
                 } else {
                     pw.hash_error = hash_err.empty() ? "SHA-256 computation failed" : hash_err;
                     pw.record.hash_state = filededup::HashState::Error;
+                }
+                if (!pw.hash_error.empty()) ++hash_failures;
+                const std::size_t done = hashed_done.fetch_add(1) + 1;
+                progress.hashing_progress(done, hash_indices.size(), pw.record.path,
+                                          errors.size() + hash_failures.load());
+                if (done % 100 == 0 || done == hash_indices.size()) {
+                    logger.info("scanner",
+                                "Hashing progress: " + std::to_string(done) + "/" +
+                                    std::to_string(hash_indices.size()) +
+                                    " files (current: " + pw.record.path + ")");
                 }
             });
         }
@@ -1277,7 +1327,15 @@ int main(int argc, char** argv) {
                 (hash_work.network_indices.empty()
                      ? "0"
                      : std::to_string(filededup::kNetworkHashThreads)));
+        const std::size_t hash_total = hash_work.local_indices.size() +
+                                       hash_work.network_indices.size();
+        std::atomic<std::size_t> hashed_done{0};
+        std::atomic<std::size_t> hash_failures{0};
         filededup::parallel_for_hash_work(hash_work, worker_threads, [&](std::size_t idx) {
+            if (debug_logging) {
+                logger.debug("scanner",
+                             "Hashing file: " + entries[idx].abs_path.string());
+            }
             std::string hash_err;
             auto digest = filededup::sha256_file_full(
                 entries[idx].abs_path,
@@ -1287,6 +1345,16 @@ int main(int argc, char** argv) {
                 entries[idx].sha256 = std::move(*digest);
             } else {
                 entries[idx].hash_error = hash_err.empty() ? "SHA-256 computation failed" : hash_err;
+            }
+            if (!entries[idx].hash_error.empty()) ++hash_failures;
+            const std::size_t done = hashed_done.fetch_add(1) + 1;
+            progress.hashing_progress(done, hash_total, entries[idx].abs_path.string(),
+                                      errors.size() + hash_failures.load());
+            if (done % 100 == 0 || done == hash_total) {
+                logger.info("scanner",
+                            "Hashing progress: " + std::to_string(done) + "/" +
+                                std::to_string(hash_total) +
+                                " files (current: " + entries[idx].abs_path.string() + ")");
             }
         });
     }

@@ -223,7 +223,7 @@ int main(int argc, char** argv) {
                     if (px > maxpx) maxpx = px;
                 }
                 if (md.file.size_bytes > maxsize) maxsize = md.file.size_bytes;
-                if (md.file.ctime_ns > 0 &&
+                if (md.file.has_birth_time && md.file.ctime_ns > 0 &&
                     (oldest_ctime == 0 || md.file.ctime_ns < oldest_ctime)) {
                     oldest_ctime = md.file.ctime_ns;
                 }
@@ -247,7 +247,7 @@ int main(int argc, char** argv) {
                 }
                 md.fmt = format_score(md.file.path);
                 md.ir = 100.0 * static_cast<double>(md.file.size_bytes) / static_cast<double>(maxsize);
-                if (oldest_ctime > 0 && md.file.ctime_ns > 0) {
+                if (oldest_ctime > 0 && md.file.has_birth_time && md.file.ctime_ns > 0) {
                     md.fsr = (md.file.ctime_ns == oldest_ctime) ? 100.0 : 50.0;
                 } else {
                     md.fsr = 50.0;
@@ -262,7 +262,8 @@ int main(int argc, char** argv) {
             if (g.detection_type == filededup::DetectionType::Exact && oldest_ctime > 0) {
                 // Per Section 3.4: for byte-identical files, prefer older filesystem creation/birth time.
                 for (std::size_t i = 0; i < members.size(); ++i) {
-                    if (members[i].file.ctime_ns == oldest_ctime) {
+                    if (members[i].file.has_birth_time &&
+                        members[i].file.ctime_ns == oldest_ctime) {
                         keeper_idx = i;
                         break;
                     }
@@ -311,7 +312,7 @@ int main(int argc, char** argv) {
 
             const auto& k = members[keeper_idx];
             if (g.detection_type == filededup::DetectionType::Exact && oldest_ctime > 0) {
-                rec.reasons.push_back("Oldest filesystem creation time among byte-identical files");
+                rec.reasons.push_back("Oldest filesystem birth time among byte-identical files");
             }
             if (k.od == 100.0) rec.reasons.push_back("Original capture date available");
             if (k.res >= 99.0) rec.reasons.push_back("Highest image resolution");

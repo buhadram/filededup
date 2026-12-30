@@ -148,6 +148,15 @@ filededup::CatalogMediaMetadata parse_media_metadata(uint64_t file_id, const jso
             ++present;
         }
     }
+    if (mj.contains("gps_latitude")) {
+        if (auto v = parse_double_json(mj["gps_latitude"])) { m.has_gps = true; m.gps_latitude = *v; }
+    }
+    if (mj.contains("gps_longitude")) {
+        if (auto v = parse_double_json(mj["gps_longitude"])) { m.has_gps = true; m.gps_longitude = *v; }
+    }
+    if (mj.contains("gps_timezone")) {
+        m.gps_timezone = json_to_string_opt(mj["gps_timezone"]);
+    }
     if (mj.contains("video_codec")) {
         m.video_codec = json_to_string_opt(mj["video_codec"]);
         if (!m.video_codec.empty()) ++present;

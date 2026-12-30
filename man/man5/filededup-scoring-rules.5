@@ -58,7 +58,8 @@ PNG/TIFF 90, FLAC/WAV 90, MP4/MOV/MKV/PDF 80, JPEG/MP3 70, other 50.
 .IP \(bu 2
 .B filesystem_timestamp
 (0.05) \- baseline 50; exact duplicates tie\-break toward the oldest
-creation timestamp.
+filesystem birth timestamp when the catalog recorded a true birth time
+(ignored when birth time is unavailable).
 .IP \(bu 2
 .B filename_quality
 (0.05) \- 85 for descriptive names, 60 for names containing IMG_ or DSC,

@@ -93,7 +93,7 @@
     "file": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["file_id", "path", "size_bytes", "has_dev_inode", "device_id", "inode", "mtime_ns", "ctime_ns", "permissions", "category", "scan_status", "metadata_state", "hash_state", "has_full_sha256", "full_sha256", "has_partial_sha256", "partial_sha256", "has_phash", "phash", "has_dhash", "dhash"],
+      "required": ["file_id", "path", "size_bytes", "has_dev_inode", "device_id", "inode", "mtime_ns", "ctime_ns", "has_birth_time", "permissions", "category", "scan_status", "metadata_state", "hash_state", "has_full_sha256", "full_sha256", "has_partial_sha256", "partial_sha256", "has_phash", "phash", "has_dhash", "dhash"],
       "properties": {
         "file_id": { "$ref": "#/$defs/primaryId" },
         "path": { "type": "string", "minLength": 1, "description": "Absolute path; may exceed 511 bytes." },
@@ -103,6 +103,7 @@
         "inode": { "$ref": "#/$defs/u64" },
         "mtime_ns": { "$ref": "#/$defs/i64" },
         "ctime_ns": { "$ref": "#/$defs/i64" },
+        "has_birth_time": { "type": "boolean", "description": "True when ctime_ns is a genuine filesystem birth time; false when it is the inode-change-time fallback or unknown." },
         "permissions": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
         "category": { "enum": ["other", "image", "video", "audio", "document"] },
         "scan_status": { "enum": ["active", "missing", "moved"] },
@@ -144,7 +145,11 @@
         "title": { "type": "string" },
         "artist": { "type": "string" },
         "album": { "type": "string" },
-        "author": { "type": "string" }
+        "author": { "type": "string" },
+        "has_gps": { "type": "boolean", "description": "Optional geolocation trailer; absent in exports written before this field existed." },
+        "gps_latitude": { "$ref": "#/$defs/finiteNumber" },
+        "gps_longitude": { "$ref": "#/$defs/finiteNumber" },
+        "gps_timezone": { "type": "string", "description": "IANA timezone resolved from GPS coordinates, when known." }
       }
     },
     "rawMetadata": {

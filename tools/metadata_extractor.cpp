@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "geo_timezone.hpp"
 #include "hashing.hpp"
 #include "json.hpp"
 #include "json_interface.hpp"
@@ -153,6 +154,28 @@ bool has_tz_suffix(const std::string& s) {
     return false;
 }
 
+// Extracts Y/M/D h:m:s components from a capture-datetime string and
+// validates them as a real calendar date/time (leap years included).
+bool parse_capture_components(const std::string& s, int out6[6]) {
+    std::size_t pos = 0;
+    for (int f = 0; f < 6; ++f) {
+        while (pos < s.size() && !(s[pos] >= '0' && s[pos] <= '9')) ++pos;
+        if (pos >= s.size()) return false;
+        int v = 0;
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+            v = v * 10 + (s[pos++] - '0');
+            if (v > 100000) return false;
+        }
+        out6[f] = v;
+    }
+    static constexpr int kDays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = (out6[0] % 4 == 0 && out6[0] % 100 != 0) || (out6[0] % 400 == 0);
+    if (out6[0] < 1 || out6[0] > 9999 || out6[1] < 1 || out6[1] > 12) return false;
+    const int max_day = kDays[out6[1] - 1] + (out6[1] == 2 && leap ? 1 : 0);
+    if (out6[2] < 1 || out6[2] > max_day) return false;
+    return out6[3] <= 23 && out6[4] <= 59 && out6[5] <= 59;
+}
+
 std::string json_to_string_opt(const json& v) {
     if (v.is_string()) return v.get<std::string>();
     if (v.is_number_integer()) return std::to_string(v.get<long long>());
@@ -260,7 +283,8 @@ std::unordered_map<std::string, json> run_exiftool_batch(const std::vector<Extra
 std::vector<ExtractionOutput> extract_chunk(const std::vector<ExtractionInput>& chunk,
                                             std::size_t batch_index,
                                             std::size_t threads,
-                                            filededup::Logger& logger) {
+                                            filededup::Logger& logger,
+                                            const filededup::GeoTimezoneResolver* geo_resolver) {
     auto exif_map = run_exiftool_batch(chunk, batch_index, logger);
     std::vector<ExtractionOutput> results(chunk.size());
 
@@ -391,6 +415,43 @@ std::vector<ExtractionOutput> extract_chunk(const std::vector<ExtractionInput>& 
         else if (has_ffprobe) out.raw_source = "ffprobe";
         else out.raw_source = "none";
 
+        // Geolocation: record coordinates found anywhere in the extracted
+        // metadata; when the capture datetime has no explicit offset,
+        // resolve the historical UTC offset offline from the coordinates.
+        {
+            const auto coords = filededup::find_geo_coordinates(
+                out.exif, out.ffprobe.is_null() ? nullptr : &out.ffprobe);
+            if (coords.has_value()) {
+                meta["gps_latitude"] = coords->latitude;
+                meta["gps_longitude"] = coords->longitude;
+                std::string dto_str;
+                if (meta.contains("date_time_original") &&
+                    meta["date_time_original"].is_string()) {
+                    dto_str = meta["date_time_original"].get<std::string>();
+                }
+                if (geo_resolver != nullptr && geo_resolver->loaded() &&
+                    !dto_str.empty() && !has_tz_suffix(dto_str)) {
+                    int comps[6] = {};
+                    if (parse_capture_components(dto_str, comps)) {
+                        auto res = geo_resolver->resolve(
+                            coords->latitude, coords->longitude, comps[0], comps[1],
+                            comps[2], comps[3], comps[4], comps[5],
+                            filededup::gps_utc_epoch_from_exif(out.exif));
+                        if (res.status == filededup::GeoOffsetStatus::Unique &&
+                            res.offset) {
+                            meta["date_time_original"] =
+                                dto_str + filededup::format_utc_offset(*res.offset);
+                            meta["date_timezone_source"] = "geo";
+                            if (!res.zone.empty()) meta["gps_timezone"] = res.zone;
+                        } else if (res.status ==
+                                   filededup::GeoOffsetStatus::Ambiguous) {
+                            meta["date_timezone_source"] = "geo_ambiguous";
+                        }
+                    }
+                }
+            }
+        }
+
         out.meta_json = std::move(meta);
         results[idx] = std::move(out);
     });
@@ -452,12 +513,35 @@ filededup::CatalogMediaMetadata build_catalog_metadata(uint64_t file_id,
         if (!m.date_time_original.empty()) {
             const bool utc = m.date_time_original.back() == 'Z' ||
                              m.date_time_original.back() == 'z';
-            m.date_timezone_status = utc ? "utc"
-                                         : (has_tz_suffix(m.date_time_original)
-                                                ? "offset"
-                                                : "unknown");
+            std::string source;
+            if (mj.contains("date_timezone_source") &&
+                mj["date_timezone_source"].is_string()) {
+                source = mj["date_timezone_source"].get<std::string>();
+            }
+            if (source == "geo") {
+                m.date_timezone_status = "geo";
+            } else if (source == "geo_ambiguous") {
+                m.date_timezone_status = "geo_ambiguous";
+            } else {
+                m.date_timezone_status = utc ? "utc"
+                                             : (has_tz_suffix(m.date_time_original)
+                                                    ? "offset"
+                                                    : "unknown");
+            }
             ++present;
         }
+    }
+    if (mj.contains("gps_latitude") && mj.contains("gps_longitude")) {
+        if (auto la = parse_double_json(mj["gps_latitude"]),
+            lo = parse_double_json(mj["gps_longitude"]); la && lo &&
+            filededup::valid_geo_coordinates(*la, *lo)) {
+            m.has_gps = true;
+            m.gps_latitude = *la;
+            m.gps_longitude = *lo;
+        }
+    }
+    if (mj.contains("gps_timezone")) {
+        m.gps_timezone = json_to_string_opt(mj["gps_timezone"]);
     }
     if (mj.contains("video_codec")) {
         m.video_codec = json_to_string_opt(mj["video_codec"]);
@@ -511,6 +595,7 @@ void print_usage() {
         << "  --threads <N>            Worker threads for hashing and ffprobe (default: 1)\n"
         << "  --max-batches <N>        Stop after N batches for resumable runs (0 = unlimited)\n"
         << "  --store-raw-metadata     Persist raw ExifTool/ffprobe JSON in LMDB metadata_raw DBI\n"
+        << "  --no-geo-timezone        Do not resolve timezones from GPS/geolocation metadata\n"
         << "  --log-level <level>      Log level: debug|info|warn|error (default: info)\n"
         << "  --log-file <path>        Append logs to file\n"
         << "  -h, --help               Show this help message\n"
@@ -530,6 +615,7 @@ int main(int argc, char** argv) {
     std::size_t threads = 1;
     std::size_t max_batches = 0;
     bool store_raw_metadata = false;
+    bool no_geo_timezone = false;
     filededup::LogLevel log_level = filededup::LogLevel::Info;
     std::string log_file;
 
@@ -577,6 +663,8 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--store-raw-metadata") {
             store_raw_metadata = true;
+        } else if (a == "--no-geo-timezone") {
+            no_geo_timezone = true;
         } else if (a == "--log-level") {
             if (i + 1 >= argc) { std::cerr << "Missing value for --log-level\n"; return 2; }
             auto parsed = filededup::parse_log_level(argv[++i]);
@@ -601,6 +689,27 @@ int main(int argc, char** argv) {
         if (!logger.set_file(log_file, &log_err)) {
             std::cerr << log_err << "\n";
             return 2;
+        }
+    }
+
+    std::shared_ptr<filededup::GeoTimezoneResolver> geo_resolver;
+    if (!no_geo_timezone) {
+#ifdef FILEDEDUP_DATADIR_RELATIVE_TO_BINDIR
+        constexpr std::string_view geo_relative = FILEDEDUP_DATADIR_RELATIVE_TO_BINDIR;
+#else
+        constexpr std::string_view geo_relative;
+#endif
+#ifdef FILEDEDUP_DEFAULT_DATADIR
+        constexpr std::string_view geo_baked = FILEDEDUP_DEFAULT_DATADIR;
+#else
+        constexpr std::string_view geo_baked;
+#endif
+        geo_resolver = filededup::load_default_geo_timezone_resolver(
+            argc > 0 ? argv[0] : nullptr, geo_relative, geo_baked);
+        if (!geo_resolver) {
+            logger.warn("metadata",
+                        "Timezone boundary dataset not found; geolocation "
+                        "timezone resolution disabled");
         }
     }
 
@@ -647,7 +756,8 @@ int main(int argc, char** argv) {
             }
             if (chunk.empty()) break;
 
-            auto outputs = extract_chunk(chunk, batches_done, threads, logger);
+            auto outputs = extract_chunk(chunk, batches_done, threads, logger,
+                                         geo_resolver.get());
             const int64_t ts_ns = now_ns();
             std::string txn_err;
             const bool ok = store.with_write_txn([&](filededup::CatalogStore::WriteBatch& batch) {
@@ -764,7 +874,8 @@ int main(int argc, char** argv) {
             chunk.push_back(std::move(item));
         }
 
-        auto outputs = extract_chunk(chunk, batch_idx++, threads, logger);
+        auto outputs = extract_chunk(chunk, batch_idx++, threads, logger,
+                                     geo_resolver.get());
         for (std::size_t idx = 0; idx < chunk.size(); ++idx) {
             const auto& item = chunk[idx];
             const auto& res = outputs[idx];

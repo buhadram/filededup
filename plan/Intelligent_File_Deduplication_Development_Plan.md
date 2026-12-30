@@ -38,7 +38,7 @@ LMDB is the default inter-tool contract, accessed through the shared catalog API
 
 All scanner, metadata, duplicate, evaluator, organizer, renamer, reporter, and metadata-display tools default to `--storage lmdb` and `--db filededup.lmdb`. In LMDB mode, tools check that the catalog directory and required LMDB files exist and can be opened; they must not silently create an empty catalog. A missing catalog produces a clear error naming its path, explaining that explicit initialization is required, and exits nonzero. Catalog creation is reserved for the explicit `filededup catalog init --db <path>` command and import/migration commands whose purpose is to create a catalog. `--storage json` invokes the retained JSON implementation and its existing manifest arguments.
 
-Creation date: for media files, first try to extract dates from embedded metadata (for example EXIF, XMP, and MP4/MKV container atoms). Filesystem timestamps may be recorded separately for reporting or scoring, but must not be treated as embedded dates or used by the renamer. Use suitable libraries where practical; otherwise invoke tools such as ExifTool or FFprobe as subprocesses (popen). Do not require compiling or linking these standalone tools into the application.
+Creation date: for media files, first try to extract dates from embedded metadata (for example EXIF, XMP, and MP4/MKV container atoms). Filesystem timestamps may be recorded separately for reporting or scoring, but must not be treated as embedded capture dates. They are used by the renamer only when the user explicitly selects a filesystem date source (`--date-source filesystem-created` or `filesystem-modified`); they are never substituted for embedded dates automatically. Use suitable libraries where practical; otherwise invoke tools such as ExifTool or FFprobe as subprocesses (popen). Do not require compiling or linking these standalone tools into the application.
 
 ## 3. Tool Specifications
 
@@ -133,6 +133,39 @@ Every metadata record must include both `path` and the file's full content hash 
 
 Implemented with the system `exiftool` and `ffprobe` subprocesses (batched; no in-process Mutagen/Pillow/pypdf — Pillow is used only by the repo-only `compute_phash.py` helper).
 
+#### Geolocation-based timezone determination (implemented; boundary dataset optional)
+
+When a file has a capture timestamp with **no explicit timezone offset** (such as EXIF `DateTimeOriginal` without `OffsetTimeOriginal`), `metadata_extractor` (and `file_renamer` during on-disk inspection) should determine the capture timezone offline from any geolocation metadata present anywhere in the file, via a shared `core/geo_timezone.*` module.
+
+1. **Precedence gate (never override explicit offsets):**
+   - If the capture timestamp already carries an explicit timezone (`OffsetTimeOriginal`, an ISO 8601 `±HH:MM` offset, or `Z`), keep it as-is (`date_timezone_status = "offset"` or `"utc"`). Geolocation lookup runs **only** when the capture timestamp has no explicit timezone and a valid capture date/time is available (needed to evaluate historical DST rules).
+   - Geolocation coordinates may still be recorded on the metadata record even when an explicit offset is already present.
+2. **Geolocation discovery anywhere in the file:**
+   Search all metadata returned by the existing `exiftool -j -n` and `ffprobe` passes (adding zero extra subprocesses) in priority order, stopping at the first valid coordinate pair:
+   - **EXIF GPS IFD** (JPEG, TIFF, HEIC/HEIF, PNG, RAW/DNG): `GPSLatitude` + `GPSLongitude` (numeric signed degrees from `exiftool -n`, or DMS strings combined with `GPSLatitudeRef` `N`/`S` and `GPSLongitudeRef` `E`/`W`), and `Composite:GPSPosition`.
+   - **XMP / IPTC packets** (images, PDF, MP4/MOV): `XMP:GPSLatitude`, `XMP:GPSLongitude`, `XMP:GPSPosition`.
+   - **Video / audio container atoms** (QuickTime, MP4, MOV, 3GP, MKV): `Keys:GPSCoordinates`, `UserData:GPSCoordinates`, `QuickTime:GPSCoordinates`, `com.apple.quicktime.location.ISO6709`, and `Location` / `location` / `location-eng` (FFprobe `format.tags` / stream tags), parsing ISO 6709 strings such as `+37.7749-122.4194+015.0/` or `+37.7749-122.4194/`.
+   - **Generic fallback scan across all remaining extracted tags:** Inspect any remaining string or numeric metadata fields (vendor MakerNotes, ID3/Vorbis/RIFF tags, PDF/document custom properties) whose keys or values match coordinate pairs (labeled lat/lon keys or ISO 6709 coordinate syntax).
+   - **Validation & sentinel rejection:** Coordinates must be finite with `latitude ∈ [-90.0, 90.0]` and `longitude ∈ [-180.0, 180.0]` (and DMS minutes/seconds in `[0, 60)` when parsing DMS). Reject Null Island `(0.0, 0.0)` and all-zero sentinels written by cameras/encoders without a GPS fix.
+3. **Stage 1 — Offline spatial lookup (`(latitude, longitude)` → IANA timezone ID):**
+   - **Strictly offline & private:** Never call external web APIs; all lookups run locally against a pre-indexed binary boundary dataset derived from `timezone-boundary-builder` (OpenStreetMap + IANA polygons, including ocean zones, installed under `${CMAKE_INSTALL_DATADIR}/filededup/tzdata/` and resolved relative to the executable like config files). Do **not** use naive `round(longitude / 15)` for land coordinates, because political boundaries and fractional-hour zones (e.g., China `UTC+8`, India `UTC+5:30`, Nepal `UTC+5:45`, Kiribati `UTC+14:00`) deviate substantially from 15° meridians.
+   - **Spatial index & point-in-polygon:** Map `(lat, lon)` into a coarse spatial grid / R-tree leaf.
+     - *Fast path:* If the cell lies wholly inside one timezone polygon, return its IANA ID (e.g., `Asia/Jakarta`, `America/Los_Angeles`) immediately in `O(1)`.
+     - *Boundary cell path:* Filter candidate polygons by bounding box and run exact point-in-polygon (ray-casting / winding-number), respecting inner hole rings (e.g., enclaves such as Lesotho or the Navajo/Hopi reservations).
+   - **Coastal jitter & open ocean:** If a point lands just outside land polygons due to shoreline GPS jitter, search the nearest land polygon within a small bounded coastal buffer; if truly in international waters, resolve to the enclosing nautical `Etc/GMT±N` ocean polygon (clamped to `−12…+12`, accounting for POSIX's inverted `Etc/GMT` sign convention).
+   - **Overlapping border polygons:** If multiple candidate zones match (disputed or border overlap), evaluate Stage 2 for every candidate: if all candidates yield the **same** UTC offset at the capture timestamp, use that offset; otherwise mark the result `geo_ambiguous` and do not guess.
+4. **Stage 2 — Historical UTC offset & DST evaluation (`(IANA zone, capture timestamp)` → UTC offset):**
+   - Evaluate the resolved IANA zone against the host's IANA `tzdata` database (`/usr/share/zoneinfo`, via C++20 `std::chrono::locate_zone` or a direct TZif v2/v3 parser fallback) at the **file's capture date and time** — never today's offset — so seasonal DST and historical timezone rule changes are accurate.
+   - **Unique local time:** Yields an exact `(sign, hours, minutes)` offset.
+   - **Fall-back DST overlap (`ambiguous_local_time`, repeated wall-clock hour):** If the file also carries a UTC GPS timestamp (`GPSDateTime`, or `GPSDateStamp` + `GPSTimeStamp`), compare against both candidate UTC instants (within a bounded clock-skew tolerance) to pick the matching offset; otherwise record `date_timezone_status = "geo_ambiguous"` and omit the offset rather than guessing.
+   - **Spring-forward DST gap (`nonexistent_local_time`):** Record `date_timezone_status = "geo_ambiguous"` and omit the offset rather than fabricating a nonexistent local time.
+   - Validate the resulting offset with the same bounds enforced by `file_renamer` (`−12:00…+14:00`, minutes `0–59`).
+5. **Storage, provenance, performance & graceful degradation:**
+   - Record provenance in `date_timezone_status`: `"utc"`, `"offset"` (explicit), `"geo"` (derived from geolocation + IANA `tzdata`), `"geo_ambiguous"` (geolocation present, offset could not be uniquely resolved), or `"unknown"`. When resolved (`"geo"`), append the validated offset to the effective capture timestamp (or supply it alongside `gps_latitude`, `gps_longitude`, and `gps_timezone`) so downstream tools such as `file_renamer` emit the `_P<tz>` / `_N<tz>` suffix consistently.
+   - Load/mmap the read-only spatial index once per run and share it lock-free across worker threads, with a small quantized-coordinate cache so photo bursts taken in the same location resolve in nanoseconds.
+   - If the offline timezone boundary dataset or `tzdata` is not installed, log one warning at startup and fall back cleanly to `date_timezone_status = "unknown"` without failing extraction or inventing the host timezone. Provide an opt-out flag/setting (e.g., `--no-geo-timezone`) for operators who want explicit embedded offsets only.
+   - **Verification:** Add unit and integration tests covering explicit-offset precedence over GPS, EXIF/XMP/ISO 6709 video/generic-tag coordinate extraction, `(0, 0)` sentinel rejection, summer vs. winter DST offsets for identical coordinates, fractional-hour zones (`+05:30`, `+05:45`, `+14:00`), DST fall-back disambiguation with and without `GPSDateTime`, coastal/ocean fallback, and graceful degradation when the boundary dataset is missing.
+
 Output: file_metadata.json
 
 ### 3.3 Tool 3 — Duplicate Detector
@@ -145,7 +178,7 @@ Purpose: identify files that are identical or likely represent the same content.
 1. Only compare candidates with identical sizes.
 1. Calculate SHA-256 hashes.
 1. Group files with identical hashes.
-SHA-256 equality with equal file sizes qualifies as an exact duplicate and yields a 100% duplicate score. Exact grouping uses size + full SHA-256 equality only; no additional byte-wise verification (first-1024-bytes or remaining-bytes comparison) is performed.
+SHA-256 equality with equal file sizes qualifies as an exact duplicate and yields a 100% duplicate score. Exact grouping uses size + full SHA-256 equality only; no additional byte-wise verification (first-1024-bytes or remaining-bytes comparison) is performed. SHA-256 collision risk is treated as negligible, so no separate collision-handling path is specified.
 
 #### B. Image similarity
 
@@ -169,7 +202,7 @@ Output: duplicate_groups.json
 
 ### 3.4 Tool 4 — Duplicate Evaluator / Keep Recommendation Engine
 
-Purpose: evaluate multimedia similarity groups and recommend which file to retain based on metadata and media quality. Files with equal size and SHA-256 receive a 100% duplicate score. Among byte-identical files, prefer the file with the older filesystem creation/birth time as the likely original; this is filesystem time, not the photo/audio/video capture or recording date. If filesystem creation time is unavailable or tied, use the existing review policy. No byte-wise comparison beyond size + full SHA-256 equality is performed.
+Purpose: evaluate multimedia similarity groups and recommend which file to retain based on metadata and media quality. Files with equal size and SHA-256 receive a 100% duplicate score. Among byte-identical files, prefer the file with the older filesystem birth time as the likely original; this is filesystem time, not the photo/audio/video capture or recording date. This tie-break applies only when the catalog records a true birth time (`has_birth_time`); when birth time was unavailable and the catalog stored the inode-change time instead, the tie-break is skipped in favor of the normal score-gap/review policy. If filesystem creation time is unavailable or tied, use the existing review policy. No byte-wise comparison beyond size + full SHA-256 equality is performed; SHA-256 collision risk is treated as negligible.
 
 | Evaluation factor | Initial weight |
 | --- | --- |
@@ -182,7 +215,7 @@ Purpose: evaluate multimedia similarity groups and recommend which file to retai
 | Filename quality | 5% |
 | Total | 100% |
 
-For multimedia similarity groups, overall score: S = sum(w_i × s_i), where S is the overall score, w_i is the factor weight, and s_i is the factor score (0–100). Weights and rules should be configurable, and media types may use different scoring profiles. Filesystem creation/birth time is a provenance signal: when two near-identical files are otherwise equivalent in content, embedded metadata, and quality, prefer the older filesystem creation time. It must not be confused with embedded media capture/recording dates or filesystem modification time. For byte-identical files, the older filesystem creation time is the explicit keep-file tie-breaker, independent of quality scoring. If the required filesystem timestamp is unavailable or cannot be compared reliably, retain the normal score-gap/manual-review behavior.
+For multimedia similarity groups, overall score: S = sum(w_i × s_i), where S is the overall score, w_i is the factor weight, and s_i is the factor score (0–100). Weights and rules should be configurable, and media types may use different scoring profiles. Filesystem creation/birth time is a provenance signal: when two near-identical files are otherwise equivalent in content, embedded metadata, and quality, prefer the older filesystem creation time. It must not be confused with embedded media capture/recording dates or filesystem modification time. For byte-identical files, the older filesystem birth time is the explicit keep-file tie-breaker, independent of quality scoring — but only when the catalog records a genuine birth time (`has_birth_time`); an inode-change-time fallback is never treated as creation time. If the required filesystem timestamp is unavailable or cannot be compared reliably, retain the normal score-gap/manual-review behavior.
 
 #### Illustrative duplicate-photo evaluation
 
@@ -207,7 +240,7 @@ Using the weighted-sum formula above, the rounded scores are File A 100, File B 
 - Prefer originals over transcoded derivatives when provenance is credible.
 - For near-identical files with otherwise equivalent metadata and media quality, prefer the older filesystem creation/birth time as the likely original.
 - Do not use the embedded capture/recording date or filesystem modification time as a substitute for filesystem creation time in this keep-file tie-breaker.
-- If filesystem creation time is missing or ambiguous, do not infer which copy is original; use score-gap/manual review rules.
+- If filesystem creation time is missing, ambiguous, or an inode-change-time fallback (not a true birth time), do not infer which copy is original; use score-gap/manual review rules.
 - Missing metadata is a disadvantage, not an automatic disqualification.
 - If scores are close, mark the group for manual review.
 | Classification | Meaning |
@@ -275,7 +308,8 @@ Default naming format: `YYYY-MM-DD_HH-MM-SS[_P<tz>|_N<tz>]_original-name.extensi
 #### Renaming rules
 
 1. Use the selected date source; with the default `embedded` source, prefer the original capture/recording date and never substitute digitization dates.
-1. If the selected source has no valid date, leave the file unchanged and add a suggestion entry to `rename_suggestions.json` (or the equivalent selected-storage report). Include the original path, reason, proposed name, proposed source, and confidence/status. A filesystem-created date may be offered as a suggestion when available, but must not be applied unless the user selects `--date-source filesystem-created`.
+1. In the default `embedded` mode, when no embedded capture date is available, a valid **full** timestamp token in the filename is used automatically as the rename date (see **Timestamp-first stem construction & filename-date fallback**); this is part of the default mode, not a suggestion.
+1. If there is still no usable date — the selected source yields nothing and, in `embedded` mode, no full filename timestamp exists — leave the file unchanged and add a suggestion entry to `rename_suggestions.json` (or the equivalent selected-storage report). Include the original path, reason, proposed name, proposed source, and confidence/status. A filesystem-created date may be offered as a suggestion when available, but must not be applied unless the user selects `--date-source filesystem-created` (or `filesystem-modified`).
 1. Convert the full resulting filename to lowercase only when `--lowercase` is set; preserve extension apart from this case conversion.
 1. Avoid collisions with a deterministic suffix and never overwrite existing files.
 1. Preserve embedded metadata and record every rename and suggestion.
@@ -296,7 +330,7 @@ Default naming format: `YYYY-MM-DD_HH-MM-SS[_P<tz>|_N<tz>]_original-name.extensi
 
 **Timestamp format, timezone suffix, and validation:**
 - The timestamp prefix always uses a 24-hour clock with zero-padded components: four-digit year and two-digit month, day, hour, minute, and second (`YYYY-MM-DD_HH-MM-SS`), regardless of the separators or padding in the source metadata or filename.
-- When the selected metadata carries a detected UTC offset (for example EXIF `DateTimeOriginal` together with `OffsetTimeOriginal`, captured by `metadata_extractor` into the stored datetime string), the prefix gains a timezone suffix after the seconds: `_P<hours>` for positive offsets and `_N<hours>` for negative offsets, with `-MM` (zero-padded) appended when the offset has non-zero minutes. Examples: `2026-12-13 23:25:59 +7` / `+07:00` → `2026-12-13_23-25-59_P7`; `-05:30` → `_N5-30`; `Z`/`+00:00` → `_P0`. No suffix is added when no offset was detected (including filesystem-derived dates, which carry no metadata timezone); internal timestamps are never converted between timezones, and the suffix is emitted only from a detected offset, never invented from the host timezone.
+- When the selected metadata carries a detected UTC offset — either an explicit embedded offset (for example EXIF `DateTimeOriginal` together with `OffsetTimeOriginal`, captured by `metadata_extractor` into the stored datetime string) or, once implemented, a geolocation-derived offset from the file's GPS/location metadata evaluated against IANA `tzdata` for the capture date (see §3.2 **Geolocation-based timezone determination**; precedence: explicit embedded offset > geolocation-derived offset > none) — the prefix gains a timezone suffix after the seconds: `_P<hours>` for positive offsets and `_N<hours>` for negative offsets, with `-MM` (zero-padded) appended when the offset has non-zero minutes. Examples: `2026-12-13 23:25:59 +7` / `+07:00` → `2026-12-13_23-25-59_P7`; `-05:30` → `_N5-30`; `Z`/`+00:00` → `_P0`. No suffix is added when no offset was detected or when geolocation resolution is ambiguous (`geo_ambiguous` / `unknown`, as well as filesystem-derived dates, which carry no metadata timezone); internal timestamps are never converted between timezones, and the suffix is never invented from the host timezone. `file_renamer`'s on-disk inspection and `--fill-date-from-filename` path should reuse the same shared `core/geo_timezone.*` resolver when geolocation tags are present on disk.
 - Before any rename (or backfill) is planned, the full timestamp is validated as a real calendar date and clock time: month 1–12, day within the actual month length including Gregorian leap-year rules (for example `2024-02-29` is valid, `2026-02-29` and `2026-04-31` are not), hour 0–23, minute and second 0–59. A detected timezone offset is likewise validated (minutes 0–59, total offset within −12:00…+14:00). Any invalid date, time, or offset — from metadata, on-disk tags, or a filename timestamp — is treated as "no usable date": the file is not renamed with invented or corrected components and instead receives a missing-date suggestion entry. Filenames produced by this scheme remain fixed points, so re-runs (including applying the timezone suffix) are idempotent.
 
 **Timestamp-first stem construction & filename-date fallback:**
@@ -364,7 +398,7 @@ Logged errors:                      0
 - `--format table` (default): an aligned table with ASCII borders. A first pass over the snapshot measures column widths and a second pass prints, so memory does not grow with the number of files. Widths count UTF-8 code points, not terminal columns. Control characters and malformed bytes print as `?` so each file stays on one line.
 - `--format csv`: RFC 4180 CSV with a header row and LF line endings. A field containing a comma, quote, CR, or LF is quoted, with embedded quotes doubled. Paths are written exactly as stored.
 - Output goes to stdout in place of the summary. Exit codes: 0 success; 2 usage error (`--format` without `--list-files`, an unknown format, or `--storage json`); 1 the catalog cannot be opened or read. If a read fails partway through CSV output, the output stops and the exit code is 1.
-- `created` comes from `ctime_ns`, which the scanner fills with the birth time when the filesystem reports it and otherwise with the inode change time. The catalog does not record which one it holds, so on filesystems without birth time `created` is a change time.
+- `created` comes from `ctime_ns`, which the scanner fills with the birth time when the filesystem reports it and otherwise with the inode change time. The `has_birth_time` flag records which one it holds, so on filesystems without birth time `has_birth_time` is false and `created` is a change time.
 - JSON storage is not listed. The JSON inventory records only birth time (null when unavailable), so the same file would show a different `created` value than in LMDB output.
 
 ### 3.8 Tool 8 — LMDB ↔ JSON Catalog Interchange
@@ -405,9 +439,9 @@ Add automated tests for scanner-created inventory plus extracted metadata, empty
 
 Output: `file_catalog.json`; import produces a validated LMDB catalog equivalent to the exported source.
 
-## 4. JSON Intermediate File Architecture
+## 4. Retained JSON Mode & Intermediate File Architecture
 
-JSON is the system's communication contract. Every tool should use versioned manifests with stable file identifiers, workflow identifiers, timestamps, explicit status and error fields, and references to upstream records. Validate manifests with JSON Schema.
+JSON is the retained interchange, export, and reporting format (selected with `--storage json`); LMDB is the default inter-tool contract (see §1). In JSON mode every tool uses versioned manifests with stable file identifiers, workflow identifiers, timestamps, explicit status and error fields, and references to upstream records. Validate manifests with JSON Schema.
 
 > The examples below are simplified illustrations. The normative field-level formats are the versioned schemas in `schemas/` (`inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json`) and each tool's actual JSON-mode output; where an example and a schema disagree, the schema wins.
 
@@ -639,7 +673,7 @@ Weights and media-specific priorities should be editable without changing source
 
 ### G. Handle time zones correctly
 
-Embedded dates may not contain timezone information. Preserve the original date and timezone status instead of assuming UTC or converting camera-local timestamps.
+Embedded dates may not contain timezone information. Preserve the original date and timezone status instead of assuming UTC, converting camera-local timestamps, or inventing the host's local timezone. When an explicit offset is absent but valid geolocation metadata is present anywhere in the file, resolve the IANA timezone offline from the coordinates and evaluate the historical UTC offset (including DST) for the capture date via IANA `tzdata` (see §3.2), recording explicit provenance (`offset`/`utc` vs. `geo`/`geo_ambiguous`/`unknown`). Explicit embedded offsets always take precedence over geolocation-derived offsets.
 
 ### H. Ignore NAS system metadata directories by default
 
@@ -790,7 +824,7 @@ Key design rules:
 | --- | --- | --- | --- | --- |
 | `meta` | default | ASCII string (`"schema_version"`, `"next_file_id"`, `"next_group_id"`, `"next_op_id"`, `"next_err_id"`) | Small scalar / UTF-8 string | Versioning, monotonic ID counters, workflow metadata |
 | `files` | `MDB_INTEGERKEY` | `uint64_t file_id` (8 B) | Packed `FileRecord` header (`size_bytes`, `device_id`, `inode`, `mtime_ns`, `ctime_ns`, `permissions`, `category`, `scan_status`, `metadata_state`, `hash_state`, `full_sha256[32]`, `partial_sha256[32]`, `phash`, `dhash`, `path_len`) + UTF-8 `path` bytes (supports up to ~4 GiB) | Primary file record, hashes, incremental state |
-| `metadata` | `MDB_INTEGERKEY` | `uint64_t file_id` (8 B) | Versioned binary `MediaMetadata` (`width`, `height`, `duration_seconds`, `frame_rate`, `audio_bitrate`, `sample_rate`, `non_null_field_count`, `total_field_count`, `raw_source`, `date_timezone_status`, plus length-prefixed UTF-8 strings: `date_time_original`, `video_codec`, `audio_codec`, `camera_make`, `camera_model`, `title`, `artist`, `album`, `author`) | Compact hot metadata record |
+| `metadata` | `MDB_INTEGERKEY` | `uint64_t file_id` (8 B) | Versioned binary `MediaMetadata` (`width`, `height`, `duration_seconds`, `frame_rate`, `audio_bitrate`, `sample_rate`, `non_null_field_count`, `total_field_count`, `raw_source`, `date_timezone_status` [`utc`/`offset`/`geo`/`geo_ambiguous`/`unknown`], plus length-prefixed UTF-8 strings: `date_time_original`, `video_codec`, `audio_codec`, `camera_make`, `camera_model`, `title`, `artist`, `album`, `author`; planned schema extension for §3.2 geolocation: `has_gps`, `gps_latitude`, `gps_longitude`, `gps_timezone`) | Compact hot metadata record |
 | `metadata_raw` | `MDB_INTEGERKEY` | `uint64_t file_id` (8 B) | Optional compressed `exif` + `ffprobe` payload (only written with `--store-raw-metadata`) | Cold raw provenance |
 | `fingerprints` | `MDB_INTEGERKEY` | `uint64_t file_id` (8 B) | Packed frame `uint64_t` pHashes + audio fingerprint vector | Cached video/audio similarity features |
 | `by_path` | `MDB_DUPSORT \| MDB_DUPFIXED \| MDB_INTEGERDUP` | 32 B `SHA-256(path)` | 8 B `uint64_t file_id` | Exact path lookup (handles `PATH_MAX = 4096` safely) |
@@ -822,7 +856,9 @@ Key design rules:
 
 #### 13.5 Companion Algorithmic & I/O Improvements
 
-Migrating storage alone won't eliminate non-JSON bottlenecks at 1M+ files; pair the DB migration with:
+> **Status:** Implemented (delivered as part of M0–M5).
+
+The storage migration (M0–M5) also included these companion algorithmic and I/O improvements:
 1. **Batched, resumable `metadata_extractor`:**
    - Pull pending `file_id`s from `by_meta_state[pending]` in chunks (e.g. 500–2,000 files).
    - Use unique temp argfiles for `exiftool` subprocess batches. (`third_party/cpp_exiftool/` is vendored in the repo but **not built or linked** — no CMake target references it — so do not plan around its persistent pipe.)
@@ -917,6 +953,7 @@ sudo cmake --install build
 | `CMAKE_INSTALL_BINDIR` | `/usr/local/bin` | All compiled CLI executables (`filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, plus LMDB utilities `json_to_db`, `db_to_json`, `benchmark_catalog`) and executable Python helpers `display_metadata.py`, `list_duplicates.py`, and `progress_server.py` |
 | `CMAKE_INSTALL_SYSCONFDIR/filededup` | `/usr/local/etc/filededup` | Default JSON configuration files (`settings.json`, `scoring_rules.json`, `file_types.json`) |
 | `CMAKE_INSTALL_DATADIR/filededup/schemas` | `/usr/local/share/filededup/schemas` | JSON Schema definitions (`inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json`) |
+| `CMAKE_INSTALL_DATADIR/filededup/tzdata` | `/usr/local/share/filededup/tzdata` | Offline timezone boundary spatial index for geolocation-based timezone resolution (§3.2), resolved relative to the executable location like installed config files; installed only when a generated dataset is supplied via `-DFILEDUP_TZDATA_FILE=...` (see `misc/generate_tz_boundaries.py`), otherwise resolution degrades gracefully to `unknown` |
 | `CMAKE_INSTALL_MANDIR/man{1,5,7}` | `/usr/local/share/man/man{1,5,7}` | Unix reference manuals for every tool (`man1`), config formats (`man5`: `filededup-settings.5`, `filededup-scoring-rules.5`), and the toolkit overview (`man7`: `filededup.7`); installed from the `man/` tree by both `make install` and `cmake --install`, and validated by `tests/test_manpages.py` under `ctest` |
 
 ### 14.3 Packaging Hygiene & Runtime Behavior

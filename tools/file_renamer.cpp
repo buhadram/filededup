@@ -5,6 +5,7 @@
 #include "operation_journal.hpp"
 #endif
 #include "filename_date.hpp"
+#include "geo_timezone.hpp"
 #include "hashing.hpp"
 #include "logger.hpp"
 #include "progress_writer.hpp"
@@ -916,6 +917,7 @@ void print_usage() {
         << "  --progress-file <path>         Atomically write live rename progress JSON for monitoring\n"
         << "  --log-level <level>            Log level: debug|info|warn|error (default: info)\n"
         << "  --log-file <path>              Append logs to file\n"
+        << "  --no-geo-timezone              Do not resolve timezones from GPS/geolocation metadata\n"
         << "  -h, --help                     Show this help message\n";
 }
 
@@ -935,6 +937,7 @@ int main(int argc, char** argv) {
     bool fill_date_from_filename = false;
     bool no_rename = false;
     std::string progress_path;
+    bool no_geo_timezone = false;
     filededup::LogLevel log_level = filededup::LogLevel::Info;
     std::string log_file;
 
@@ -994,6 +997,8 @@ int main(int argc, char** argv) {
         } else if (a == "--log-file") {
             if (i + 1 >= argc) { std::cerr << "Missing value for --log-file\n"; return 2; }
             log_file = argv[++i];
+        } else if (a == "--no-geo-timezone") {
+            no_geo_timezone = true;
         } else {
             std::cerr << "Unknown or incomplete argument: " << a << "\n";
             return 2;
@@ -1017,6 +1022,43 @@ int main(int argc, char** argv) {
     }
     filededup::ProgressWriter progress(progress_path, "file_renamer",
                                        filededup::generate_workflow_id(), logger);
+
+    std::shared_ptr<filededup::GeoTimezoneResolver> geo_resolver;
+    if (!no_geo_timezone) {
+#ifdef FILEDEDUP_DATADIR_RELATIVE_TO_BINDIR
+        constexpr std::string_view geo_relative = FILEDEDUP_DATADIR_RELATIVE_TO_BINDIR;
+#else
+        constexpr std::string_view geo_relative;
+#endif
+#ifdef FILEDEDUP_DEFAULT_DATADIR
+        constexpr std::string_view geo_baked = FILEDEDUP_DEFAULT_DATADIR;
+#else
+        constexpr std::string_view geo_baked;
+#endif
+        geo_resolver = filededup::load_default_geo_timezone_resolver(
+            argc > 0 ? argv[0] : nullptr, geo_relative, geo_baked);
+        if (!geo_resolver) {
+            logger.warn("renamer",
+                        "Timezone boundary dataset not found; geolocation "
+                        "timezone resolution disabled");
+        }
+    }
+    // Appends a geolocation-derived "_P<tz>"/"_N<tz>" suffix to a
+    // normalized 19-char date prefix when it has no explicit offset yet.
+    const auto append_geo_suffix =
+        [&](std::string& dateprefix,
+            const std::optional<filededup::GeoCoordinates>& coords) {
+            if (!geo_resolver || !coords || dateprefix.size() != 19) return;
+            const auto num = [&](std::size_t pos, std::size_t len) {
+                return std::stoi(dateprefix.substr(pos, len));
+            };
+            auto res = geo_resolver->resolve(
+                coords->latitude, coords->longitude, num(0, 4), num(5, 2), num(8, 2),
+                num(11, 2), num(14, 2), num(17, 2));
+            if (res.status == filededup::GeoOffsetStatus::Unique && res.offset) {
+                dateprefix += filededup::format_tz_suffix(*res.offset);
+            }
+        };
     const auto progress_update = [&](std::size_t done, std::size_t total,
                                      const std::string& status,
                                      const std::string& current,
@@ -1390,6 +1432,11 @@ int main(int argc, char** argv) {
             if (date_source == DateSource::Embedded) {
                 if (auto meta_rec = store.get_metadata(rec.file_id)) {
                     has_date = normalize_date_string(meta_rec->date_time_original, dateprefix);
+                    if (has_date && meta_rec->has_gps) {
+                        append_geo_suffix(dateprefix,
+                                          filededup::GeoCoordinates{meta_rec->gps_latitude,
+                                                                    meta_rec->gps_longitude});
+                    }
                 }
                 if (!has_date && ondisk_date.has_value()) {
                     // No catalog date: the file's own embedded capture date is
@@ -1708,6 +1755,24 @@ int main(int argc, char** argv) {
                     } else if (fm->date.to_rename_prefix() == dateprefix.substr(0, 19)) {
                         fraction = fm->fraction;
                     }
+                }
+                if (has_date) {
+                    std::optional<filededup::GeoCoordinates> coords;
+                    const json* meta_obj = &m;
+                    if (m.is_object() && m.contains("metadata") && m["metadata"].is_object()) {
+                        meta_obj = &m["metadata"];
+                    }
+                    if (meta_obj->is_object() && meta_obj->contains("gps_latitude") &&
+                        meta_obj->contains("gps_longitude") &&
+                        (*meta_obj)["gps_latitude"].is_number() &&
+                        (*meta_obj)["gps_longitude"].is_number()) {
+                        coords = filededup::GeoCoordinates{
+                            (*meta_obj)["gps_latitude"].get<double>(),
+                            (*meta_obj)["gps_longitude"].get<double>()};
+                    } else if (m.is_object() && m.contains("exif")) {
+                        coords = filededup::find_geo_coordinates(m["exif"]);
+                    }
+                    append_geo_suffix(dateprefix, coords);
                 }
             } else if (date_source == DateSource::FilesystemCreated &&
                        f.contains("filesystem") && f["filesystem"].contains("created_time") &&

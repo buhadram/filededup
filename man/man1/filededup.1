@@ -241,6 +241,8 @@ filededup /mnt/photos \-\-workflow\-id 2026-photos-audit
 Log verbosity:
 .BR debug | info | warn | error
 (default: info).
+Debug level additionally logs every directory entered and file scanned or
+hashed; at info level the scanner logs a progress line every 10,000 files.
 .RS
 .EX
 filededup /mnt/photos \-\-log\-level debug
