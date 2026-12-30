@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
+# Generic photo/file deduplication pipeline.
+# Override locations via environment variables (OUT_DIR, LMDBFILE, OUT_TXT,
+# ZERO_TXT, SUGGESTION_JSON, CFGPATH, CONFIG_JSON, SETTINGS_JSON, REVIEW_DIR,
+# LOG_DIR, THREADS, RUN_BENCH).
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
-	echo "Usage: $0 <path>"
-	exit 1
+    echo "Usage: $0 <path>"
+    exit 1
 fi
 
-FULLPATH="${1%/}"
-if [[ "$FULLPATH" != */* ]]; then
+FULLPATH="${1}"
+while [[ "${FULLPATH}" != "/" && "${FULLPATH}" == */ ]]; do
+    FULLPATH="${FULLPATH%/}"
+done
+if [[ -z "${FULLPATH}" || "${FULLPATH}" == "/" || "${FULLPATH}" != */* ]]; then
     echo "Error: Path must contain at least two components."
     exit 1
 fi
@@ -16,73 +23,135 @@ LAST="${FULLPATH##*/}"
 TEMP="${FULLPATH%/*}"
 SECOND_LAST="${TEMP##*/}"
 
-NAME="${SECOND_LAST}_${LAST}"
+if [[ -n "${SECOND_LAST}" ]]; then
+    NAME="${SECOND_LAST}_${LAST}"
+else
+    NAME="${LAST}"
+fi
 
-echo "DB Name: $NAME"
+echo "DB Name: ${NAME}"
 
-LMDBFILE="${HOME}/${NAME}.lmdb"
-OUT_TXT="${HOME}/${NAME}_duplicates_exact.txt"
-ZERO_TXT="${HOME}/${NAME}_zero_size.txt"
-CFGPATH="${HOME}/.config/filededup"
-CONFIG_JSON="${CFGPATH}/scoring_rules.json"
-SUGGESTION_JSON="${CFGPATH}/rename_suggestions.json"
-SETTINGS_JSON="${CFGPATH}/settings.json"
-REVIEW_DIR=./File_Review
+OUT_DIR="${OUT_DIR:-.}"
+mkdir -p "${OUT_DIR}"
+
+LMDBFILE="${LMDBFILE:-${OUT_DIR}/${NAME}.lmdb}"
+OUT_TXT="${OUT_TXT:-${OUT_DIR}/${NAME}_duplicates_exact.txt}"
+ZERO_TXT="${ZERO_TXT:-${OUT_DIR}/${NAME}_zero_size.txt}"
+SUGGESTION_JSON="${SUGGESTION_JSON:-${OUT_DIR}/${NAME}_rename_suggestions.json}"
+REVIEW_DIR="${REVIEW_DIR:-${OUT_DIR}/File_Review}"
+THREADS="${THREADS:-$(nproc)}"
+
+if [[ -n "${LOG_DIR:-}" ]]; then
+    mkdir -p "${LOG_DIR}"
+else
+    LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/filededup-${NAME}.XXXXXX")"
+fi
+
+CFGPATH="${CFGPATH:-${XDG_CONFIG_HOME:-${HOME}/.config}/filededup}"
+
+resolve_config() {
+    local filename="$1"
+    local candidate
+    for candidate in \
+        "${CFGPATH}/${filename}" \
+        "./config/${filename}" \
+        "/usr/local/etc/filededup/${filename}"; do
+        if [[ -f "${candidate}" ]]; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+CONFIG_JSON="${CONFIG_JSON:-$(resolve_config scoring_rules.json || true)}"
+SETTINGS_JSON="${SETTINGS_JSON:-$(resolve_config settings.json || true)}"
+
+SCAN_CFG_ARGS=()
+if [[ -n "${SETTINGS_JSON}" ]]; then
+    SCAN_CFG_ARGS=(--config "${SETTINGS_JSON}")
+fi
+
+EVAL_CFG_ARGS=()
+if [[ -n "${CONFIG_JSON}" ]]; then
+    EVAL_CFG_ARGS=(--config "${CONFIG_JSON}")
+fi
+
+echo "Output dir: ${OUT_DIR}"
+echo "Log dir:    ${LOG_DIR}"
 
 # 1
-filededup catalog init --db "${LMDBFILE}" --config "${CONFIG_JSON}"
+filededup catalog init --db "${LMDBFILE}"
 
 # 2
 echo
-echo running filededup ...
-filededup "${FULLPATH}" --db "${LMDBFILE}" --config "${CONFIG_JSON}" --log-level debug --log-file /tmp/filededup.log
+echo "running filededup ..."
+filededup "${FULLPATH}" \
+    --db "${LMDBFILE}" \
+    "${SCAN_CFG_ARGS[@]}" \
+    --threads "${THREADS}" \
+    --log-level debug \
+    --log-file "${LOG_DIR}/filededup.log"
 
-benchmark_catalog \
-    --sizes 500,10000 \
-    --lookups 200 \
-    --json-max-rows 500 \
-    --detector-max-rows 500 \
-    --heap-iterations 2 \
-    --work-dir /tmp/filededup-bench \
-    --output /tmp/benchmark.json \
-    --markdown /tmp/benchmark.md
+if [[ "${RUN_BENCH:-0}" == "1" ]]; then
+    benchmark_catalog \
+        --sizes 500,10000 \
+        --lookups 200 \
+        --json-max-rows 500 \
+        --detector-max-rows 500 \
+        --heap-iterations 2 \
+        --work-dir "${LOG_DIR}/filededup-bench" \
+        --output "${LOG_DIR}/benchmark.json" \
+        --markdown "${LOG_DIR}/benchmark.md"
 
-echo "Reports: /tmp/benchmark.json /tmp/benchmark.md"
+    echo "Reports: ${LOG_DIR}/benchmark.json ${LOG_DIR}/benchmark.md"
+fi
 
 # 3
 echo
-echo duplicate_detector ...
-duplicate_detector --db "${LMDBFILE}" --exact-only --threads $(nproc) --progress-file /tmp/dupdet.log
+echo "duplicate_detector ..."
+duplicate_detector \
+    --db "${LMDBFILE}" \
+    --exact-only \
+    --threads "${THREADS}" \
+    --progress-file "${LOG_DIR}/dupdet.log"
 reporter --db "${LMDBFILE}"
 
 # 4a
-echo 
-echo running list_duplocates.py
+echo
+echo "running list_duplicates.py ..."
 list_duplicates.py --db "${LMDBFILE}" --type exact --output "${OUT_TXT}"
 
 # 4b - list zero-size files (cannot use --type or --limit)
 echo
-echo running list_duplicates.py --zero-size:
+echo "running list_duplicates.py --zero-size ..."
 list_duplicates.py --db "${LMDBFILE}" --output "${ZERO_TXT}" --zero-size
 
 # 5
-duplicate_evaluator --db "${LMDBFILE}" --config "${CONFIG_JSON}"
+duplicate_evaluator --db "${LMDBFILE}" "${EVAL_CFG_ARGS[@]}"
 
 # 6
 echo
-echo Organizing files...
-file_organizer --db "${LMDBFILE}" --dry-run --log-level info --review-root ${REVIEW_DIR}
+echo "Organizing files..."
+file_organizer --db "${LMDBFILE}" --dry-run --log-level info --review-root "${REVIEW_DIR}"
 
 # 7
 echo
 echo "Content of ${OUT_TXT}:"
-cat ${NAME}_duplicates_exact.txt
+cat "${OUT_TXT}"
 
 # 8
 echo
-echo file renaming ...
-file_renamer --db "${LMDBFILE}" --dry-run --lowercase --fill-date-from-filename --suggestions "${SUGGESTION_JSON}" --log-level debug --log-file /tmp/renamer.log
+echo "file renaming ..."
+file_renamer \
+    --db "${LMDBFILE}" \
+    --dry-run \
+    --lowercase \
+    --fill-date-from-filename \
+    --suggestions "${SUGGESTION_JSON}" \
+    --log-level debug \
+    --log-file "${LOG_DIR}/renamer.log"
 
-
-# 9
+echo
+echo "Logs saved in: ${LOG_DIR}"
 
