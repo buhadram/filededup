@@ -1550,6 +1550,7 @@ int main(int argc, char** argv) {
     const std::size_t json_total =
         (ij.contains("files") && ij["files"].is_array()) ? ij["files"].size() : 0;
     std::size_t json_processed = 0;
+    std::size_t rename_failed = 0;
     logger.info("renamer", "Starting rename: storage=json files=" +
                                std::to_string(json_total) +
                                " date_source=" + date_source_name +
@@ -1559,7 +1560,7 @@ int main(int argc, char** argv) {
         for (auto& f : ij["files"]) {
             ++json_processed;
             progress_update(json_processed, json_total, "renaming",
-                            f.value("path", ""), backfill_failed, false);
+                            f.value("path", ""), backfill_failed + rename_failed, false);
             std::string fid = f["file_id"].get<std::string>();
             std::string path = f["path"].get<std::string>();
             json m = id2meta.count(fid) ? id2meta[fid] : json(nullptr);
@@ -1762,7 +1763,10 @@ int main(int argc, char** argv) {
             o["old_path"] = path;
             o["new_path"] = dst;
             o["metadata_source"] = date_source_name;
-            if (ec) o["reason"] = ec.message();
+            if (ec) {
+                ++rename_failed;
+                o["reason"] = ec.message();
+            }
             ops.push_back(o);
         }
     }
@@ -1802,11 +1806,13 @@ int main(int argc, char** argv) {
             fs::remove(backup, bec);
         }
     }
+    const std::size_t total_errors = backfill_failed + rename_failed;
     progress_update(json_processed, json_total,
-                    backfill_failed == 0 ? "completed" : "completed_with_errors",
-                    "Rename complete", backfill_failed, true);
+                    total_errors == 0 ? "completed" : "completed_with_errors",
+                    "Rename complete", total_errors, true);
     logger.info("renamer", "Rename complete: operations=" +
                                std::to_string(ops.size()) +
+                               " rename_failed=" + std::to_string(rename_failed) +
                                " backfilled=" + std::to_string(backfilled) +
                                " backfill_failed=" + std::to_string(backfill_failed));
     std::cout << "Rename operations: " << ops.size() << " (lowercase=" << lowercase;
