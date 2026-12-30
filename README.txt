@@ -687,6 +687,9 @@ Include/exclude rules live in  settings.json . A minimal copy-paste fragment:
 •  --store-raw-metadata  — store raw ExifTool/ ffprobe  JSON in LMDB
    metadata_raw  (off by default)
 
+•  --no-geo-timezone  — do not resolve timezones from GPS/geolocation metadata
+  (coordinates are still recorded)
+
 •  --log-level <debug|info|warn|error>  /  --log-file <path>
 
 Full SHA-256 hashing is mandatory for every completed metadata record (there is
@@ -825,15 +828,17 @@ Timestamps always use a 24-hour clock with zero-padded components, and are
 validated as real calendar dates/times (month lengths and leap years included;
 hour 0–23, minute/second 0–59) plus any detected timezone offset (−12:00…+14:00)
 — invalid values are treated as “no usable date” (suggestion entry) instead of
-being written into a filename. When the metadata carries a detected UTC offset,
-a suffix is appended after the seconds:  _P7  for  +07:00 ,  _N5-30  for
- -05:30 ,  _P0  for  Z / +00:00  (e.g.  2026-12-13 23:25:59 +7  →
- 2026-12-13_23-25-59_P7_... ); no suffix is added when no offset was detected.
-Only full timestamps (year, month, day, hour, minute, second —
-e.g.  YYYYMMDD_HHMMSS ,  YYYY-MM-DD_HH-MM-SS ,  YYYYMMDDHHMMSS ) are recognized
-as filename timestamps; partial numbers such as 4-digit tokens
-( IMG_2024_ISO.JPG , where  2024  may be a camera sequence number) or date-only
-tokens never count as timestamps:
+being written into a filename. When the metadata carries a detected UTC offset —
+an explicit embedded offset, or one derived offline from GPS/geolocation
+metadata via IANA  tzdata  (see  filededup  development plan §3.2) — a suffix is
+appended after the seconds:  _P7  for  +07:00 ,  _N5-30  for  -05:30 ,  _P0  for
+ Z / +00:00  (e.g.  2026-12-13 23:25:59 +7  →  2026-12-13_23-25-59_P7_... ); no
+suffix is added when no offset was detected; pass  --no-geo-timezone  to disable
+geolocation-derived suffixes. Only full timestamps (year, month, day, hour,
+minute, second — e.g.  YYYYMMDD_HHMMSS ,  YYYY-MM-DD_HH-MM-SS ,
+ YYYYMMDDHHMMSS ) are recognized as filename timestamps; partial numbers such as
+4-digit tokens ( IMG_2024_ISO.JPG , where  2024  may be a camera sequence
+number) or date-only tokens never count as timestamps:
 
 • Filename contains a full timestamp token: the timestamp moves to the front in
    YYYY-MM-DD_HH-MM-SS[-FF]  form and remaining prefix/suffix parts follow in

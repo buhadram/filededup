@@ -129,6 +129,11 @@ metadata_extractor \-\-store\-raw\-metadata
 .EE
 .RE
 .TP
+.B \-\-no\-geo\-timezone
+Do not resolve the capture timezone from GPS/geolocation metadata.
+Coordinates are still recorded when present, but no geolocation\-derived
+UTC offset is appended to the capture datetime.
+.TP
 .BI \-\-log\-level " level"
 Log verbosity:
 .BR debug | info | warn | error

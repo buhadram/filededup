@@ -29,6 +29,31 @@ import tempfile
 from pathlib import Path
 
 DETECTION_TYPES = ["exact", "similar_image", "similar_video", "similar_audio"]
+FILE_TYPES = ["audio", "photo", "video", "data"]
+
+_CATEGORY_TO_FILE_TYPE = {
+    "audio": "audio",
+    "image": "photo",
+    "video": "video",
+    "document": "data",
+    "other": "data",
+}
+
+# Fallback extension sets mirroring core/config.cpp::classify_extension()
+# for interchange records that omit a recognized "category" field.
+_PHOTO_EXTS = frozenset({
+    ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp",
+    ".heic", ".heif", ".raw", ".cr2", ".cr3", ".nef", ".arw", ".dng",
+    ".orf", ".rw2", ".pgm", ".ppm",
+})
+_VIDEO_EXTS = frozenset({
+    ".mp4", ".mov", ".mkv", ".avi", ".wmv", ".flv", ".webm", ".m4v",
+    ".mpg", ".mpeg", ".3gp", ".mts", ".m2ts",
+})
+_AUDIO_EXTS = frozenset({
+    ".mp3", ".flac", ".wav", ".aac", ".m4a", ".ogg", ".opus", ".wma",
+    ".aiff", ".alac",
+})
 
 
 def find_db_to_json(explicit):
@@ -90,11 +115,30 @@ def _absolutize(path):
     return path
 
 
+def _classify_file_type(record, path):
+    """Map a catalog file record to one of FILE_TYPES (audio/photo/video/data)."""
+    category = record.get("category")
+    if isinstance(category, str):
+        mapped = _CATEGORY_TO_FILE_TYPE.get(category.lower())
+        if mapped is not None:
+            return mapped
+    ext = Path(path).suffix.lower()
+    if ext in _AUDIO_EXTS:
+        return "audio"
+    if ext in _PHOTO_EXTS:
+        return "photo"
+    if ext in _VIDEO_EXTS:
+        return "video"
+    return "data"
+
+
 def load_records(catalog_path):
     """Load the interchange document.
 
-    Returns ``(files_by_id, groups, zero_size_paths)`` where
-    ``zero_size_paths`` holds the absolutized path of every file record
+    Returns ``(files_by_id, file_types_by_id, groups, zero_size_entries)``
+    where ``file_types_by_id`` maps each file_id string to its file type
+    (``audio``, ``photo``, ``video``, or ``data``), and ``zero_size_entries``
+    holds ``(absolutized_path, file_type)`` tuples for every file record
     whose ``size_bytes`` is zero, in export order.
     """
     with open(catalog_path, encoding="utf-8") as fh:
@@ -110,16 +154,20 @@ def load_records(catalog_path):
     if not isinstance(files, list) or not isinstance(groups, list):
         raise ValueError(f"'{catalog_path}': records.files and records.duplicate_groups must be arrays")
     by_id = {}
-    zero_size_paths = []
+    file_types_by_id = {}
+    zero_size_entries = []
     for record in files:
         if isinstance(record, dict) and "file_id" in record and isinstance(record.get("path"), str):
             # Display full paths: absolutize legacy relative paths (e.g.
             # "File_Review/...") stored by older organizer runs.
             path = _absolutize(record["path"])
-            by_id[str(record["file_id"])] = path
+            fid = str(record["file_id"])
+            ftype = _classify_file_type(record, path)
+            by_id[fid] = path
+            file_types_by_id[fid] = ftype
             if path and _is_zero_size(record.get("size_bytes")):
-                zero_size_paths.append(path)
-    return by_id, groups, zero_size_paths
+                zero_size_entries.append((path, ftype))
+    return by_id, file_types_by_id, groups, zero_size_entries
 
 
 def write_listing(groups, by_id, out_path):
@@ -212,6 +260,10 @@ def main():
                     help="Path to db_to_json (default: search PATH, then build/db_to_json)")
     ap.add_argument("--type", dest="types", action="append", choices=DETECTION_TYPES,
                     help="Only list groups of this detection type (repeatable; default: all)")
+    ap.add_argument("--file-type", dest="file_types", action="append", choices=FILE_TYPES,
+                    help="Only include files/groups of this file type: audio, photo, "
+                         "video, or data (documents/other). Repeatable; works in both "
+                         "duplicate-group and --zero-size modes (default: all)")
     ap.add_argument("--limit", type=int, default=None,
                     help="Stop after N groups (default: no limit)")
     ap.add_argument("--zero-size", action="store_true",
@@ -261,12 +313,18 @@ def main():
         return 1
 
     try:
-        by_id, groups, zero_size_paths = load_records(args.catalog)
+        by_id, file_types_by_id, groups, zero_size_entries = load_records(args.catalog)
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 
+    wanted_file_types = set(args.file_types) if args.file_types else None
+
     if args.zero_size:
+        zero_size_paths = [
+            path for path, ftype in zero_size_entries
+            if wanted_file_types is None or ftype in wanted_file_types
+        ]
         try:
             written, skipped = write_zero_size_listing(zero_size_paths, output)
         except OSError as exc:
@@ -282,6 +340,14 @@ def main():
     if args.types:
         wanted = set(args.types)
         groups = [g for g in groups if isinstance(g, dict) and g.get("detection_type") in wanted]
+    if wanted_file_types is not None:
+        groups = [
+            g for g in groups
+            if isinstance(g, dict) and any(
+                file_types_by_id.get(str(mid)) in wanted_file_types
+                for mid in (g.get("member_file_ids") or [])
+            )
+        ]
     if args.limit is not None:
         groups = groups[: args.limit]
 

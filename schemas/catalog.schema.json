@@ -144,7 +144,11 @@
         "title": { "type": "string" },
         "artist": { "type": "string" },
         "album": { "type": "string" },
-        "author": { "type": "string" }
+        "author": { "type": "string" },
+        "has_gps": { "type": "boolean", "description": "Optional geolocation trailer; absent in exports written before this field existed." },
+        "gps_latitude": { "$ref": "#/$defs/finiteNumber" },
+        "gps_longitude": { "$ref": "#/$defs/finiteNumber" },
+        "gps_timezone": { "type": "string", "description": "IANA timezone resolved from GPS coordinates, when known." }
       }
     },
     "rawMetadata": {

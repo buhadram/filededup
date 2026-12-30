@@ -85,6 +85,7 @@ add_library(filededup_foundation STATIC
     core/json_interface.cpp
     core/progress_writer.cpp
     core/filename_date.cpp
+    core/geo_timezone.cpp
 )
 target_include_directories(filededup_foundation PUBLIC
     ${CMAKE_SOURCE_DIR}/core
@@ -103,6 +104,16 @@ file(RELATIVE_PATH FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR
     "${CMAKE_INSTALL_FULL_BINDIR}"
     "${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup"
 )
+file(RELATIVE_PATH FILEDEDUP_DATADIR_RELATIVE_TO_BINDIR
+    "${CMAKE_INSTALL_FULL_BINDIR}"
+    "${CMAKE_INSTALL_FULL_DATADIR}/filededup"
+)
+
+# Optional offline timezone boundary dataset for geolocation-based
+# timezone resolution (see misc/generate_tz_boundaries.py). When unset or
+# missing, resolution degrades gracefully to "unknown".
+set(FILEDEDUP_TZDATA_FILE "" CACHE FILEPATH
+    "Pre-generated tzdata.txt boundary dataset to install (optional)")
 
 add_executable(filededup tools/scanner.cpp)
 target_compile_definitions(filededup PRIVATE
@@ -165,6 +176,10 @@ target_link_libraries(file_organizer PRIVATE filededup_foundation)
 add_executable(file_renamer tools/file_renamer.cpp)
 target_include_directories(file_renamer PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(file_renamer PRIVATE filededup_foundation filededup_hashing)
+target_compile_definitions(file_renamer PRIVATE
+    FILEDEDUP_DEFAULT_DATADIR="${CMAKE_INSTALL_FULL_DATADIR}/filededup"
+    FILEDEDUP_DATADIR_RELATIVE_TO_BINDIR="${FILEDEDUP_DATADIR_RELATIVE_TO_BINDIR}"
+)
 add_executable(reporter tools/reporter.cpp)
 target_include_directories(reporter PRIVATE ${CMAKE_SOURCE_DIR}/include)
 
@@ -199,6 +214,10 @@ endif()
 
 add_executable(metadata_extractor tools/metadata_extractor.cpp)
 target_link_libraries(metadata_extractor PRIVATE filededup_foundation filededup_hashing)
+target_compile_definitions(metadata_extractor PRIVATE
+    FILEDEDUP_DEFAULT_DATADIR="${CMAKE_INSTALL_FULL_DATADIR}/filededup"
+    FILEDEDUP_DATADIR_RELATIVE_TO_BINDIR="${FILEDEDUP_DATADIR_RELATIVE_TO_BINDIR}"
+)
 if(HAVE_CATALOG_STORE)
     target_link_libraries(metadata_extractor PRIVATE catalog_store)
     target_compile_definitions(metadata_extractor PRIVATE FILEDEDUP_HAVE_CATALOG_STORE=1)
@@ -319,6 +338,10 @@ if(BUILD_TESTING)
         )
         add_dependencies(test_filename_date file_renamer)
         gtest_discover_tests(test_filename_date)
+
+        add_executable(test_geo_timezone tests/test_geo_timezone.cpp)
+        target_link_libraries(test_geo_timezone PRIVATE filededup_foundation GTest::gtest_main)
+        gtest_discover_tests(test_geo_timezone)
     endif()
 endif()
 
@@ -398,3 +421,9 @@ install(FILES
     man/man7/filededup.7
     DESTINATION ${CMAKE_INSTALL_MANDIR}/man7
 )
+if(FILEDEDUP_TZDATA_FILE AND EXISTS ${FILEDEDUP_TZDATA_FILE})
+    install(FILES ${FILEDEDUP_TZDATA_FILE}
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/tzdata
+        RENAME tzdata.txt
+    )
+endif()

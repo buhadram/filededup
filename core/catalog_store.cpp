@@ -289,6 +289,11 @@ std::vector<uint8_t> encode_media_metadata(const CatalogMediaMetadata& m) {
     w.write_str(m.artist);
     w.write_str(m.album);
     w.write_str(m.author);
+    // Optional geolocation trailer (older records end after author).
+    w.write_u8(m.has_gps ? 1 : 0);
+    w.write_f64(m.gps_latitude);
+    w.write_f64(m.gps_longitude);
+    w.write_str(m.gps_timezone);
     return w.data();
 }
 
@@ -321,6 +326,15 @@ std::optional<CatalogMediaMetadata> decode_media_metadata(const MDB_val& v) {
         !rd.read_str(m.album) ||
         !rd.read_str(m.author)) {
         return std::nullopt;
+    }
+    // Optional geolocation trailer (absent in older records).
+    if (rd.remaining() > 0) {
+        uint8_t has_gps = 0;
+        if (!rd.read_u8(has_gps) || !rd.read_f64(m.gps_latitude) ||
+            !rd.read_f64(m.gps_longitude) || !rd.read_str(m.gps_timezone)) {
+            return std::nullopt;
+        }
+        m.has_gps = has_gps != 0;
     }
     return m;
 }

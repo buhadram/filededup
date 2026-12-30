@@ -132,6 +132,12 @@ struct CatalogMediaMetadata {
     std::string artist;
     std::string album;
     std::string author;
+    // Geolocation (optional trailer in the binary record; absent in
+    // catalogs written before this field existed).
+    bool has_gps = false;
+    double gps_latitude = 0.0;
+    double gps_longitude = 0.0;
+    std::string gps_timezone;  // IANA zone resolved from coordinates, if any
 };
 
 struct CatalogRawMetadata {

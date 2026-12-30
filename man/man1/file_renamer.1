@@ -216,6 +216,16 @@ file_renamer \-\-log\-file ~/rename.log \-\-dry\-run
 .EE
 .RE
 .TP
+.B \-\-no\-geo\-timezone
+Do not resolve a timezone suffix from GPS/geolocation metadata stored
+with the file or present in the metadata record.
+Embedded explicit UTC offsets are unaffected.
+.RS
+.EX
+file_renamer \-\-no\-geo\-timezone \-\-dry\-run
+.EE
+.RE
+.TP
 .BR \-h ", " \-\-help
 Print usage help and exit successfully.
 .RS

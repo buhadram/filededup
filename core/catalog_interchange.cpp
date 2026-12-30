@@ -468,6 +468,10 @@ json enc_metadata(const CatalogMediaMetadata& m) {
     j["artist"] = m.artist;
     j["album"] = m.album;
     j["author"] = m.author;
+    j["has_gps"] = m.has_gps;
+    j["gps_latitude"] = finite_number(m.gps_latitude, "gps_latitude");
+    j["gps_longitude"] = finite_number(m.gps_longitude, "gps_longitude");
+    j["gps_timezone"] = m.gps_timezone;
     return j;
 }
 
@@ -476,7 +480,8 @@ CatalogMediaMetadata dec_metadata(const json& value, const std::string& where) {
           {"file_id", "width", "height", "has_duration", "duration_seconds", "has_frame_rate", "frame_rate",
            "audio_bitrate", "sample_rate", "non_null_field_count", "total_field_count", "raw_source",
            "date_time_original", "date_timezone_status", "video_codec", "audio_codec", "camera_make",
-           "camera_model", "title", "artist", "album", "author"});
+           "camera_model", "title", "artist", "album", "author",
+           "has_gps", "gps_latitude", "gps_longitude", "gps_timezone"});
     CatalogMediaMetadata m;
     m.file_id = primary_id(o, "file_id");
     m.width = o.i32("width");
@@ -500,6 +505,12 @@ CatalogMediaMetadata dec_metadata(const json& value, const std::string& where) {
     m.artist = o.str("artist");
     m.album = o.str("album");
     m.author = o.str("author");
+    // Geolocation fields are optional for backward compatibility with
+    // interchange documents exported before they existed.
+    if (value.contains("has_gps")) m.has_gps = o.flag("has_gps");
+    if (value.contains("gps_latitude")) m.gps_latitude = o.f64("gps_latitude");
+    if (value.contains("gps_longitude")) m.gps_longitude = o.f64("gps_longitude");
+    if (value.contains("gps_timezone")) m.gps_timezone = o.str("gps_timezone");
     return m;
 }
 

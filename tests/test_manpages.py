@@ -63,7 +63,8 @@ EXPECTED_FLAGS = {
     "metadata_extractor": [
         "--storage", "--db", "--input", "--output", "--out",
         "--batch-size", "--threads", "--max-batches",
-        "--store-raw-metadata", "--log-level", "--log-file", "--help",
+        "--store-raw-metadata", "--no-geo-timezone", "--log-level",
+        "--log-file", "--help",
     ],
     "duplicate_detector": [
         "--storage", "--db", "--inventory", "--input", "--metadata",
@@ -88,7 +89,7 @@ EXPECTED_FLAGS = {
         "--storage", "--db", "--input", "--metadata", "--output",
         "--suggestions", "--date-source", "--lowercase", "--dry-run",
         "--fill-date-from-filename", "--no-rename", "--progress-file",
-        "--log-level", "--log-file", "--help",
+        "--log-level", "--log-file", "--no-geo-timezone", "--help",
     ],
     "reporter": [
         "--storage", "--db", "--inventory", "--metadata", "--groups",
