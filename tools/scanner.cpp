@@ -1059,15 +1059,28 @@ int main(int argc, char** argv) {
                     existing->mtime_ns == st.mtime_ns;
 
                 if (unchanged_file) {
-                    if (config.compute_hash && !existing->has_full_sha256) {
+                    // Refresh birth-time provenance even though the content is
+                    // unchanged: legacy records may decode with
+                    // has_birth_time=false while statx reports a real birth
+                    // time here, and the evaluator keys off the flag.
+                    const bool provenance_stale =
+                        existing->has_birth_time != st.has_created_time ||
+                        existing->ctime_ns != st.ctime_ns;
+                    const bool needs_hash =
+                        config.compute_hash && !existing->has_full_sha256;
+                    if (needs_hash || provenance_stale) {
                         PendingWrite pw;
                         pw.record = *existing;
+                        pw.record.ctime_ns = st.ctime_ns;
+                        pw.record.has_birth_time = st.has_created_time;
                         pw.record.permissions = st.permissions;
                         pw.record.category = cat;
                         pw.record.scan_status = filededup::ScanStatus::Active;
                         pw.network_fs = entry.network_fs;
-                        pw.needs_hash = true;
-                        hash_indices.push_back(to_write.size());
+                        pw.needs_hash = needs_hash;
+                        if (needs_hash) {
+                            hash_indices.push_back(to_write.size());
+                        }
                         to_write.push_back(std::move(pw));
                         ++updated;
                     } else {
@@ -1127,6 +1140,8 @@ int main(int argc, char** argv) {
             if (moved_match.has_value()) {
                 filededup::CatalogFileRecord rec = *moved_match;
                 rec.path = path_str;
+                rec.ctime_ns = st.ctime_ns;
+                rec.has_birth_time = st.has_created_time;
                 rec.permissions = st.permissions;
                 rec.category = cat;
                 rec.scan_status = filededup::ScanStatus::Active;

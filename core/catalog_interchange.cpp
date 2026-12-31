@@ -430,7 +430,11 @@ CatalogFileRecord dec_file(const json& value, const std::string& where) {
     r.inode = o.u64("inode");
     r.mtime_ns = o.i64("mtime_ns");
     r.ctime_ns = o.i64("ctime_ns");
-    r.has_birth_time = o.flag("has_birth_time");
+    // has_birth_time was added after schema_version 1.0 exports shipped;
+    // older exports lack it. Default to false (birth time unknown, so
+    // ctime_ns is not treated as a genuine creation time) rather than
+    // rejecting restorable backups.
+    if (value.contains("has_birth_time")) r.has_birth_time = o.flag("has_birth_time");
     r.permissions = o.u32("permissions");
     r.category = o.named("category", kFileCategoryNames);
     r.scan_status = o.named("scan_status", kScanStatusNames);
