@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Generic photo/file deduplication pipeline.
-# Override locations via environment variables (OUT_DIR, LMDBFILE, OUT_TXT,
-# ZERO_TXT, SUGGESTION_JSON, CFGPATH, CONFIG_JSON, SETTINGS_JSON, REVIEW_DIR,
+# Override locations via environment variables (OUT_DIR, LMDBFILE, DUPLICATE_FILE,
+# ZEROSIZE_LIST, SUGGESTION_JSON, CFGPATH, CONFIG_JSON, SETTINGS_JSON, REVIEW_DIR,
 # LOG_DIR, THREADS, RUN_BENCH).
 set -euo pipefail
 
@@ -35,8 +35,8 @@ OUT_DIR="${OUT_DIR:-.}"
 mkdir -p "${OUT_DIR}"
 
 LMDBFILE="${LMDBFILE:-${OUT_DIR}/${NAME}.lmdb}"
-OUT_TXT="${OUT_TXT:-${OUT_DIR}/${NAME}_duplicates_exact.txt}"
-ZERO_TXT="${ZERO_TXT:-${OUT_DIR}/${NAME}_zero_size.txt}"
+DUPLICATE_FILE="${DUPLICATE_FILE:-${OUT_DIR}/${NAME}_duplicates_exact.txt}"
+ZEROSIZE_LIST="${ZEROSIZE_LIST:-${OUT_DIR}/${NAME}_zero_size.txt}"
 SUGGESTION_JSON="${SUGGESTION_JSON:-${OUT_DIR}/${NAME}_rename_suggestions.json}"
 REVIEW_DIR="${REVIEW_DIR:-${OUT_DIR}/File_Review}"
 THREADS="${THREADS:-$(nproc)}"
@@ -120,12 +120,12 @@ reporter --db "${LMDBFILE}"
 # 4a
 echo
 echo "running list_duplicates.py ..."
-list_duplicates.py --db "${LMDBFILE}" --type exact --output "${OUT_TXT}"
+list_duplicates.py --db "${LMDBFILE}" --type exact --output "${DUPLICATE_FILE}"
 
 # 4b - list zero-size files (cannot use --type or --limit)
 echo
 echo "running list_duplicates.py --zero-size ..."
-list_duplicates.py --db "${LMDBFILE}" --output "${ZERO_TXT}" --zero-size
+list_duplicates.py --db "${LMDBFILE}" --output "${ZEROSIZE_LIST}" --zero-size
 
 # 5
 duplicate_evaluator --db "${LMDBFILE}" "${EVAL_CFG_ARGS[@]}"
@@ -137,8 +137,8 @@ file_organizer --db "${LMDBFILE}" --dry-run --log-level info --review-root "${RE
 
 # 7
 echo
-echo "Content of ${OUT_TXT}:"
-cat "${OUT_TXT}"
+echo "Content of ${DUPLICATE_LIST}:"
+cat "${DUPLICATE_FILE}"
 
 # 8
 echo
