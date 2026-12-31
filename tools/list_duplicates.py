@@ -9,10 +9,10 @@ header plus its member paths per group:
       KEEP (oldest): /path/to/one/copy
       rm -- /path/to/other/copy
 
-Members are listed oldest first. Groups are listed largest first
-(by their largest member's file size), so the biggest duplicates come
-first and ``--limit`` keeps the largest groups. The oldest member of
-each group is marked ``KEEP (oldest)`` and every newer member is
+Members are listed oldest first. Groups are listed smallest first
+(by their largest member's file size, unknown sizes last), so the
+smallest duplicates come first and ``--limit`` keeps the smallest
+groups. The oldest member of each group is marked ``KEEP (oldest)`` and every newer member is
 written as an ``rm -- <path>`` command: for identical files the newer
 ones are usually just later copies of the original. Ages use the
 filesystem birth time (``ctime_ns`` when ``has_birth_time`` is set),
@@ -157,8 +157,13 @@ def _group_max_size(group, sizes_by_id):
 
 
 def sort_groups_by_size(groups, sizes_by_id):
-    """Groups descending by largest member file size (stable for ties)."""
-    return sorted(groups, key=lambda g: _group_max_size(g, sizes_by_id), reverse=True)
+    """Groups ascending by largest member file size (stable for ties; unknown last)."""
+
+    def key(group):
+        size = _group_max_size(group, sizes_by_id)
+        return (size < 0, size)
+
+    return sorted(groups, key=key)
 
 
 def _absolutize(path):
@@ -440,7 +445,7 @@ def main():
                 for mid in (g.get("member_file_ids") or [])
             )
         ]
-    # Largest groups first, so --limit keeps the biggest ones.
+    # Smallest groups first, so --limit keeps the smallest ones.
     groups = sort_groups_by_size(groups, sizes_by_id)
     if args.limit is not None:
         groups = groups[: args.limit]
