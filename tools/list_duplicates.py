@@ -9,13 +9,15 @@ header plus its member paths per group:
       KEEP (oldest): /path/to/one/copy
       rm -- /path/to/other/copy
 
-Members are listed oldest first. The oldest member of each group is
-marked ``KEEP (oldest)`` and every newer member is written as an
-``rm -- <path>`` command: for identical files the newer ones are
-usually just later copies of the original. Ages use the filesystem
-birth time (``ctime_ns`` when ``has_birth_time`` is set), falling back
-to ``mtime_ns``. This is only a guess to guide manual review/deletion,
-as in the ``--zero-size`` mode below.
+Members are listed oldest first. Groups are listed largest first
+(by their largest member's file size), so the biggest duplicates come
+first and ``--limit`` keeps the largest groups. The oldest member of
+each group is marked ``KEEP (oldest)`` and every newer member is
+written as an ``rm -- <path>`` command: for identical files the newer
+ones are usually just later copies of the original. Ages use the
+filesystem birth time (``ctime_ns`` when ``has_birth_time`` is set),
+falling back to ``mtime_ns``. This is only a guess to guide manual
+review/deletion, as in the ``--zero-size`` mode below.
 
 With ``--zero-size`` it instead writes ``zero_size.txt``: one absolute
 path per line for every catalogued file whose size is zero, with no
@@ -145,6 +147,20 @@ def _age_ns(record):
     return ctime or None
 
 
+def _group_max_size(group, sizes_by_id):
+    """Largest known member size (bytes) of a group, or -1 when unknown."""
+    if not isinstance(group, dict):
+        return -1
+    known = [sizes_by_id.get(str(mid)) for mid in (group.get("member_file_ids") or [])]
+    known = [size for size in known if size is not None]
+    return max(known) if known else -1
+
+
+def sort_groups_by_size(groups, sizes_by_id):
+    """Groups descending by largest member file size (stable for ties)."""
+    return sorted(groups, key=lambda g: _group_max_size(g, sizes_by_id), reverse=True)
+
+
 def _absolutize(path):
     """Return the absolute form of a catalogued path (see load_records)."""
     path = str(path)
@@ -174,12 +190,13 @@ def load_records(catalog_path):
     """Load the interchange document.
 
     Returns ``(files_by_id, file_types_by_id, groups, zero_size_entries,
-    ages_by_id)`` where ``file_types_by_id`` maps each file_id string to its
-    file type (``audio``, ``photo``, ``video``, or ``data``),
-    ``zero_size_entries`` holds ``(absolutized_path, file_type)`` tuples for
-    every file record whose ``size_bytes`` is zero, in export order, and
-    ``ages_by_id`` maps each file_id string to an age timestamp in ns
-    (see :func:`_age_ns`) or ``None`` when unknown.
+    ages_by_id, sizes_by_id)`` where ``file_types_by_id`` maps each
+    file_id string to its file type (``audio``, ``photo``, ``video``, or
+    ``data``), ``zero_size_entries`` holds ``(absolutized_path, file_type)``
+    tuples for every file record whose ``size_bytes`` is zero, in export
+    order, and ``ages_by_id`` / ``sizes_by_id`` map each file_id string to
+    an age timestamp in ns (see :func:`_age_ns`) / a size in bytes, or
+    ``None`` when unknown.
     """
     with open(catalog_path, encoding="utf-8") as fh:
         document = json.load(fh)
@@ -196,6 +213,7 @@ def load_records(catalog_path):
     by_id = {}
     file_types_by_id = {}
     ages_by_id = {}
+    sizes_by_id = {}
     zero_size_entries = []
     for record in files:
         if isinstance(record, dict) and "file_id" in record and isinstance(record.get("path"), str):
@@ -207,9 +225,10 @@ def load_records(catalog_path):
             by_id[fid] = path
             file_types_by_id[fid] = ftype
             ages_by_id[fid] = _age_ns(record)
+            sizes_by_id[fid] = _int_or_none(record.get("size_bytes"))
             if path and _is_zero_size(record.get("size_bytes")):
                 zero_size_entries.append((path, ftype))
-    return by_id, file_types_by_id, groups, zero_size_entries, ages_by_id
+    return by_id, file_types_by_id, groups, zero_size_entries, ages_by_id, sizes_by_id
 
 
 def write_listing(groups, by_id, out_path, ages_by_id=None):
@@ -384,7 +403,9 @@ def main():
         return 1
 
     try:
-        by_id, file_types_by_id, groups, zero_size_entries, ages_by_id = load_records(args.catalog)
+        by_id, file_types_by_id, groups, zero_size_entries, ages_by_id, sizes_by_id = load_records(
+            args.catalog
+        )
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -419,6 +440,8 @@ def main():
                 for mid in (g.get("member_file_ids") or [])
             )
         ]
+    # Largest groups first, so --limit keeps the biggest ones.
+    groups = sort_groups_by_size(groups, sizes_by_id)
     if args.limit is not None:
         groups = groups[: args.limit]
 
