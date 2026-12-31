@@ -148,7 +148,7 @@ cat "${ZEROSIZE_LIST}"
 
 # 8
 echo
-echo "file renaming ..."
+echo "file renaming (dry-run)..."
 file_renamer \
     --db "${LMDBFILE}" \
     --dry-run \
