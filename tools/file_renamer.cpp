@@ -159,9 +159,12 @@ bool normalize_date_string(std::string raw, std::string& out) {
             out += tz_sign;
             out += std::to_string(tz_hour);
         } else {
-            char tzbuf[16];
-            std::snprintf(tzbuf, sizeof(tzbuf), "_%c%d-%02d", tz_sign, tz_hour, tz_minute);
-            out += tzbuf;
+            out += "_";
+            out += tz_sign;
+            out += std::to_string(tz_hour);
+            out += '-';
+            if (tz_minute < 10) out += '0';
+            out += std::to_string(tz_minute);
         }
     }
     return true;
