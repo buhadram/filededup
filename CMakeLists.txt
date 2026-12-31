@@ -399,7 +399,7 @@ install(FILES
     DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/examples
 )
 install(PROGRAMS
-    misc/dedup_photos.sh
+    misc/dedup_folder.sh
     DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/examples
 )
 install(FILES
