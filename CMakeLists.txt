@@ -398,6 +398,10 @@ install(FILES
     examples/rename_suggestions.json
     DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/examples
 )
+install(PROGRAMS
+    misc/dedup_photos.sh
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/examples
+)
 install(FILES
     man/man1/filededup.1
     man/man1/metadata_extractor.1
