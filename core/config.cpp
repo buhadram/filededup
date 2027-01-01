@@ -1,6 +1,6 @@
 #include "config.hpp"
 
-#include "json.hpp"
+#include <nlohmann/json.hpp>
 
 #include <array>
 #include <algorithm>

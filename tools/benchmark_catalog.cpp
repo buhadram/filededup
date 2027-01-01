@@ -1,7 +1,7 @@
 #include "catalog_store.hpp"
 #include "duplicate_detector_engine.hpp"
 #include "hashing.hpp"
-#include "json.hpp"
+#include <nlohmann/json.hpp>
 #include "json_interface.hpp"
 
 #include <algorithm>

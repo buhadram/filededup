@@ -120,11 +120,16 @@ M1–M3 tool migrations), and optional media/hashing dependencies:
     sudo apt install -y \
       build-essential cmake pkg-config \
       liblmdb-dev lmdb-utils python3-lmdb \
+      nlohmann-json3-dev \
       libssl-dev \
       libimage-exiftool-perl ffmpeg \
       python3-pil python3-tabulate
 
 •  liblmdb-dev  — C header ( lmdb.h ) and library ( -llmdb ) for  catalog_store
+
+•  nlohmann-json3-dev  — the nlohmann/json library (external, installed by the
+  user) used for all JSON parsing/serialization;  find_package(nlohmann_json)
+  is required at configure time
 
 •  lmdb-utils  — CLI utilities ( mdb_stat ,  mdb_copy ,  mdb_dump ) for
   inspecting and backing up  .lmdb  catalogs
@@ -150,6 +155,11 @@ Verify LMDB is detected:
 or fetched via CMake  FetchContent  during configure.)
 
 Build & Test
+
+nlohmann/json is a required dependency: install it before configuring
+(Debian/Ubuntu:  sudo apt install nlohmann-json3-dev ; see Prerequisites &
+Setup). Configure fails with a clear  find_package(nlohmann_json)  error if it
+is missing.
 
     cmake -S . -B build
     cmake --build build -j
@@ -405,7 +415,8 @@ Step 1: Install and build (one time)
 Install the prerequisites, then build the tools:
 
     sudo apt install -y build-essential cmake pkg-config liblmdb-dev lmdb-utils \
-      python3-lmdb libssl-dev libimage-exiftool-perl ffmpeg python3-pil python3-tabulate
+      python3-lmdb nlohmann-json3-dev libssl-dev libimage-exiftool-perl ffmpeg \
+      python3-pil python3-tabulate
     cmake -S . -B build
     cmake --build build -j
 

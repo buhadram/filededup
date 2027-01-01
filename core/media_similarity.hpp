@@ -1,7 +1,7 @@
 #pragma once
 
 #include "hashing.hpp"
-#include "json.hpp"
+#include <nlohmann/json.hpp>
 
 #include <cstdint>
 #include <filesystem>

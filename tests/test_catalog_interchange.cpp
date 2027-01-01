@@ -2,7 +2,7 @@
 
 #include "catalog_interchange.hpp"
 #include "catalog_store.hpp"
-#include "json.hpp"
+#include <nlohmann/json.hpp>
 
 #include <cctype>
 #include <chrono>

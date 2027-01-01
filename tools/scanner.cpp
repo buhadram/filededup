@@ -1,6 +1,6 @@
 #include "config.hpp"
 #include "hashing.hpp"
-#include "json.hpp"
+#include <nlohmann/json.hpp>
 #include "json_interface.hpp"
 #include "logger.hpp"
 #include "progress_writer.hpp"

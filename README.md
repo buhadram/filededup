@@ -66,12 +66,14 @@ sudo apt update
 sudo apt install -y \
   build-essential cmake pkg-config \
   liblmdb-dev lmdb-utils python3-lmdb \
+  nlohmann-json3-dev \
   libssl-dev \
   libimage-exiftool-perl ffmpeg \
   python3-pil python3-tabulate
 ```
 
 - `liblmdb-dev` — C header (`lmdb.h`) and library (`-llmdb`) for `catalog_store`
+- `nlohmann-json3-dev` — the **nlohmann/json** library (external, installed by the user) used for all JSON parsing/serialization; `find_package(nlohmann_json)` is required at configure time
 - `lmdb-utils` — CLI utilities (`mdb_stat`, `mdb_copy`, `mdb_dump`) for inspecting and backing up `.lmdb` catalogs
 - `python3-lmdb` — Python bindings for upcoming `tools/display_metadata.py --db` support
 - `libssl-dev` — enables hardware-accelerated OpenSSL EVP SHA-256 (falls back to pure C++ FIPS 180-4 if absent)
@@ -88,6 +90,11 @@ python3 -c "import lmdb; print(lmdb.__version__)"
 *(Note: GoogleTest is picked up automatically if installed, e.g. `libgtest-dev`, or fetched via CMake `FetchContent` during configure.)*
 
 ## Build & Test
+
+nlohmann/json is a **required** dependency: install it before configuring
+(Debian/Ubuntu: `sudo apt install nlohmann-json3-dev`; see
+[Prerequisites & Setup](#prerequisites--setup)). Configure fails with a clear
+`find_package(nlohmann_json)` error if it is missing.
 
 ```bash
 cmake -S . -B build
@@ -271,7 +278,8 @@ Install the prerequisites, then build the tools:
 
 ```bash
 sudo apt install -y build-essential cmake pkg-config liblmdb-dev lmdb-utils \
-  python3-lmdb libssl-dev libimage-exiftool-perl ffmpeg python3-pil python3-tabulate
+  python3-lmdb nlohmann-json3-dev libssl-dev libimage-exiftool-perl ffmpeg \
+  python3-pil python3-tabulate
 cmake -S . -B build
 cmake --build build -j
 ```

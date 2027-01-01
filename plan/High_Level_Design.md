@@ -121,7 +121,7 @@ flowchart TB
     end
 
     lmdb[["LMDB (liblmdb)"]]
-    foundation_json["nlohmann::json<br/>(include/json.hpp)"]
+    foundation_json["nlohmann::json<br/>(external, installed)"]
 
     filededup --> catalog_store
     metadata_extractor --> catalog_store

@@ -1,4 +1,4 @@
-#include "json.hpp"
+#include <nlohmann/json.hpp>
 #include "json_interface.hpp"
 #include "config.hpp"
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE

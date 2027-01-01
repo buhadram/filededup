@@ -1,7 +1,7 @@
 #include "config.hpp"
 #include "geo_timezone.hpp"
 #include "hashing.hpp"
-#include "json.hpp"
+#include <nlohmann/json.hpp>
 #include "json_interface.hpp"
 #include "logger.hpp"
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE

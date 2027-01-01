@@ -1,5 +1,5 @@
 #include "duplicate_detector_engine.hpp"
-#include "json.hpp"
+#include <nlohmann/json.hpp>
 #include "json_interface.hpp"
 #include "logger.hpp"
 #include "progress_writer.hpp"

@@ -1,5 +1,5 @@
 #include "config.hpp"
-#include "json.hpp"
+#include <nlohmann/json.hpp>
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 #include "catalog_store.hpp"
 #endif

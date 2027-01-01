@@ -1,7 +1,7 @@
 #include "catalog_interchange.hpp"
 #include "catalog_store.hpp"
 #include "config.hpp"
-#include "json.hpp"
+#include <nlohmann/json.hpp>
 #include "json_interface.hpp"
 
 #include <cstdint>

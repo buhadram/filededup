@@ -19,6 +19,10 @@ find_package(Threads REQUIRED)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 find_package(OpenSSL QUIET)
 find_package(PkgConfig QUIET)
+# JSON parsing/serialization is handled by the external nlohmann/json library.
+# The user must install it first (e.g. `sudo apt install nlohmann-json3-dev`);
+# see README.md "Prerequisites & Setup" and the plan §14.1.
+find_package(nlohmann_json 3.11.3 REQUIRED)
 if(PkgConfig_FOUND)
     pkg_check_modules(LMDB QUIET lmdb)
 endif()
@@ -99,11 +103,11 @@ add_library(filededup_foundation STATIC
 )
 target_include_directories(filededup_foundation PUBLIC
     ${CMAKE_SOURCE_DIR}/core
-    ${CMAKE_SOURCE_DIR}/include
 )
 target_link_libraries(filededup_foundation PUBLIC
     filededup_hashing
     Threads::Threads
+    nlohmann_json::nlohmann_json
 )
 
 # Path from the executable directory (bindir) to the installed config
@@ -158,12 +162,12 @@ add_library(duplicate_detector_core STATIC
     core/duplicate_detector_engine.cpp
 )
 target_include_directories(duplicate_detector_core PUBLIC
-    ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/core
 )
 target_link_libraries(duplicate_detector_core PUBLIC
     filededup_hashing
     Threads::Threads
+    nlohmann_json::nlohmann_json
 )
 if(HAVE_CATALOG_STORE)
     target_link_libraries(duplicate_detector_core PUBLIC catalog_store)
@@ -175,23 +179,20 @@ target_link_libraries(duplicate_detector PRIVATE duplicate_detector_core fileded
 
 add_executable(duplicate_evaluator tools/duplicate_evaluator.cpp)
 target_link_libraries(duplicate_evaluator PRIVATE filededup_foundation)
-target_include_directories(duplicate_evaluator PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_compile_definitions(duplicate_evaluator PRIVATE
     FILEDEDUP_DEFAULT_SYSCONFDIR="${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup"
     FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR="${FILEDEDUP_SYSCONFDIR_RELATIVE_TO_BINDIR}"
 )
 add_executable(file_organizer tools/file_organizer.cpp)
-target_include_directories(file_organizer PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(file_organizer PRIVATE filededup_foundation)
 add_executable(file_renamer tools/file_renamer.cpp)
-target_include_directories(file_renamer PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(file_renamer PRIVATE filededup_foundation filededup_hashing)
 target_compile_definitions(file_renamer PRIVATE
     FILEDEDUP_DEFAULT_DATADIR="${CMAKE_INSTALL_FULL_DATADIR}/filededup"
     FILEDEDUP_DATADIR_RELATIVE_TO_BINDIR="${FILEDEDUP_DATADIR_RELATIVE_TO_BINDIR}"
 )
 add_executable(reporter tools/reporter.cpp)
-target_include_directories(reporter PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(reporter PRIVATE nlohmann_json::nlohmann_json)
 
 if(HAVE_CATALOG_STORE)
     add_library(operation_journal STATIC
@@ -205,7 +206,6 @@ if(HAVE_CATALOG_STORE)
     )
     target_include_directories(catalog_interchange PUBLIC
         ${CMAKE_SOURCE_DIR}/core
-        ${CMAKE_SOURCE_DIR}/include
     )
     target_link_libraries(catalog_interchange PUBLIC catalog_store filededup_foundation)
 
@@ -233,11 +233,9 @@ if(HAVE_CATALOG_STORE)
     target_compile_definitions(metadata_extractor PRIVATE FILEDEDUP_HAVE_CATALOG_STORE=1)
 
     add_executable(json_to_db tools/json_to_db.cpp)
-    target_include_directories(json_to_db PRIVATE ${CMAKE_SOURCE_DIR}/include)
     target_link_libraries(json_to_db PRIVATE catalog_interchange catalog_store filededup_foundation)
 
     add_executable(db_to_json tools/db_to_json.cpp)
-    target_include_directories(db_to_json PRIVATE ${CMAKE_SOURCE_DIR}/include)
     target_link_libraries(db_to_json PRIVATE catalog_interchange catalog_store filededup_foundation)
 
     add_executable(benchmark_catalog tools/benchmark_catalog.cpp)

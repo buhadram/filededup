@@ -10,6 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     cmake \
     liblmdb-dev \
+    nlohmann-json3-dev \
     libssl-dev \
     pkg-config \
     && rm -rf /var/lib/apt/lists/*

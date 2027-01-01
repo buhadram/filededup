@@ -7,7 +7,7 @@
 #include "catalog_store.hpp"
 #include "filename_date.hpp"
 #include "hashing.hpp"
-#include "json.hpp"
+#include <nlohmann/json.hpp>
 
 #include <gtest/gtest.h>
 

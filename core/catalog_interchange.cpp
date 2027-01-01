@@ -1,6 +1,6 @@
 #include "catalog_interchange.hpp"
 
-#include "json.hpp"
+#include <nlohmann/json.hpp>
 #include "json_interface.hpp"
 
 #include <fcntl.h>

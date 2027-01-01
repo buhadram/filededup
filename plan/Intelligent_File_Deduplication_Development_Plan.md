@@ -572,7 +572,7 @@ The renamer should be independently executable and may reuse scanner and metadat
 | Component | Technology |
 | --- | --- |
 | Core implementation | Modern C++20, built with CMake |
-| JSON | Vendored single-header nlohmann/json (`include/json.hpp`) |
+| JSON | nlohmann/json (external dependency installed by the user; configured via `find_package(nlohmann_json)`) |
 | Schema validation | Versioned JSON Schemas in `schemas/`, plus the catalog interchange validator |
 | Hashing | OpenSSL EVP SHA-256 when available, else built-in FIPS 180-4 SHA-256; partial (head/tail) hashing in `core/hashing.*` |
 | Image perceptual hashing | Built-in C++ pHash/dHash (`core/media_similarity.*`); Pillow is used only by the repo-only helper `tools/compute_phash.py` |
@@ -627,8 +627,6 @@ filededup/
 ├── CMakeLists.txt
 ├── config/                  # settings.json, scoring_rules.json, file_types.json
 ├── schemas/                 # inventory.schema.json, duplicates.schema.json, catalog.schema.json
-├── include/
-│   └── json.hpp             # vendored nlohmann/json (single header)
 ├── core/                    # static libraries
 │   ├── logger.*, config.*, json_interface.*, progress_writer.*
 │   ├── hashing.*
@@ -945,6 +943,15 @@ Keep existing JSON tests and CLI workflows working throughout migration until cu
 Because the tools target Linux, installation follows standard Linux filesystem hierarchy conventions under `/usr/local` via CMake `GNUInstallDirs`.
 
 ### 14.1 Standard Installation Commands
+
+Install the build prerequisites before configuring. On Debian/Ubuntu:
+
+```bash
+sudo apt install -y build-essential cmake pkg-config \
+  liblmdb-dev nlohmann-json3-dev libssl-dev
+```
+
+The `nlohmann-json3-dev` package provides **nlohmann/json**, the external library used for all JSON parsing/serialization. Configure fails with a clear `find_package(nlohmann_json)` error if it is not installed (see README §Prerequisites & Setup). Then build and install:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
