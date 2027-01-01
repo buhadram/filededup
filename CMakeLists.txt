@@ -417,6 +417,8 @@ install(FILES
     man/man1/list_duplicates.1
     man/man1/progress_server.py.1
     man/man1/progress_server.1
+    man/man1/unzip_noclobber.py.1
+    man/man1/unzip_noclobber.1
     DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
 )
 if(HAVE_CATALOG_STORE)

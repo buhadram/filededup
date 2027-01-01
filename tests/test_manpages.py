@@ -39,11 +39,13 @@ SECTION1 = {
     "display_metadata.py": "display_metadata.py.1",
     "list_duplicates.py": "list_duplicates.py.1",
     "progress_server.py": "progress_server.py.1",
+    "unzip_noclobber.py": "unzip_noclobber.py.1",
 }
 ALIASES = {  # .so stubs: name without .py -> target page file
     "display_metadata": "display_metadata.py.1",
     "list_duplicates": "list_duplicates.py.1",
     "progress_server": "progress_server.py.1",
+    "unzip_noclobber": "unzip_noclobber.py.1",
 }
 SECTION5 = {
     "filededup-settings": "filededup-settings.5",
@@ -118,6 +120,7 @@ EXPECTED_FLAGS = {
         "--progress-file", "--host", "--port", "--poll-ms",
         "--exit-on-complete", "--quiet", "--help",
     ],
+    "unzip_noclobber.py": ["--help"],
 }
 
 REQUIRED_SECTIONS = [".TH", ".SH NAME", ".SH DESCRIPTION", '.SH "SEE ALSO"']

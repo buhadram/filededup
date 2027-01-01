@@ -5,7 +5,11 @@ Each entry is extracted under the destination directory (preserving the
 archive's internal paths). When the target path already exists, the new
 file is renamed by inserting ``_<letters>`` before its extension --
 ``photo_a.jpg``, ``photo_b.jpg``, ..., ``photo_z.jpg``, ``photo_aa.jpg``,
-... -- using the first suffix that is free, so nothing is overwritten.
+``photo_ab.jpg``, ..., ``photo_zz.jpg``, ``photo_aaa.jpg``, ... --
+using the first suffix that is free, so nothing is overwritten. The
+letter sequence counts like spreadsheet columns (a..z, aa..az, ba..zz,
+aaa..), so it never runs out: when every one- and two-letter suffix is
+taken, three-letter suffixes follow, and so on.
 Entries are also renamed this way when an archive contains the same
 path more than once. Absolute or ``..`` entry paths are skipped.
 """
@@ -19,7 +23,7 @@ from pathlib import Path, PurePosixPath
 
 
 def _suffix(index):
-    """0->a, 1->b, ..., 25->z, 26->aa, ..."""
+    """0->a, ..., 25->z, 26->aa, ..., 51->az, 52->ba, ..., 701->zz, 702->aaa, ..."""
     text = ""
     index += 1
     while index:
