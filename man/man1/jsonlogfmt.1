@@ -1,0 +1,142 @@
+.\" Man page for jsonlogfmt
+.\" Part of the filededup toolkit.
+.TH JSONLOGFMT 1 "2027-01-01" "filededup" "User Commands"
+.SH NAME
+jsonlogfmt \- render filededup JSON-Lines logs as readable text
+.SH SYNOPSIS
+.B jsonlogfmt
+.RB [ options ]
+.RI [ FILE \.\.\. ]
+.br
+.B jsonlogfmt
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B jsonlogfmt
+reads the JSON-Lines log output written by the filededup tools (one compact
+JSON object per line on stderr) and rewrites each log record as a bracketed
+plain-text line of the form:
+.RS
+.EX
+[YYYY-MM-DDTHH:MM:SSZ] [LEVEL] [logger] message
+.EE
+.RE
+.PP
+The four mandatory fields are
+.BR ts ,
+.BR level ,
+.BR logger ,
+and
+.BR msg ;
+any additional fields are ignored unless
+.B \-\-fields
+is given.
+.PP
+Input is read from the given
+.I FILE
+arguments in order, or from standard input when none are given, so
+.B jsonlogfmt
+works both as a pipe filter and on saved logs.
+.PP
+Lines that are not JSON log records (blank lines, report tables, or other
+output mixed into a log) are passed through unchanged by default so nothing
+is lost; use
+.B \-\-drop\-other
+to discard them.
+.SH OPTIONS
+.TP
+.BI \-\-level " LEVEL"
+Only print records whose severity is at least
+.I LEVEL
+.RB ( debug ", " info ", " warn ", " error ;
+default: print all).
+.RS
+.EX
+jsonlogfmt \-\-level warn /tmp/dedup_folder.log
+.EE
+.RE
+.TP
+.BI \-\-logger " SUBSTR"
+Only print records whose
+.B logger
+field contains
+.I SUBSTR
+(case-sensitive).
+.RS
+.EX
+jsonlogfmt \-\-logger file_renamer /tmp/dedup_folder.log
+.EE
+.RE
+.TP
+.BI \-\-msg " SUBSTR"
+Only print records whose message contains
+.I SUBSTR
+(case-sensitive).
+.RS
+.EX
+jsonlogfmt \-\-msg "exiftool failed"
+.EE
+.RE
+.TP
+.B \-\-fields
+Append any extra fields present on a record as
+.I key=value
+pairs after the message (nested values are rendered as compact JSON).
+.RS
+.EX
+jsonlogfmt \-\-fields /tmp/dedup_folder.log
+.EE
+.RE
+.TP
+.B \-\-drop\-other
+Discard non-log lines instead of passing them through unchanged.
+.RS
+.EX
+jsonlogfmt \-\-drop\-other < /tmp/dedup_folder.log
+.EE
+.RE
+.TP
+.BR \-\-color ", " \-\-no\-color
+Colorize (or never colorize) the level token by severity. The default is to
+colorize only when standard output is a terminal.
+.RS
+.EX
+jsonlogfmt \-\-color < /tmp/dedup_folder.log
+jsonlogfmt \-\-no\-color < /tmp/dedup_folder.log
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Show the argument help message and exit successfully.
+.SH EXAMPLES
+.PP
+Render a saved log file:
+.RS
+.EX
+jsonlogfmt /tmp/dedup_folder.log
+.EE
+.RE
+.PP
+Capture a run's output and view it as plain text, live:
+.RS
+.EX
+\&./build/filededup /mnt/photos 2>&1 | tee /tmp/dedup_folder.log | jsonlogfmt
+.EE
+.RE
+.PP
+Show only warnings and errors from the renamer, with extra fields:
+.RS
+.EX
+jsonlogfmt \-\-level warn \-\-logger file_renamer \-\-fields /tmp/dedup_folder.log
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Success (including when some lines were filtered out or passed through).
+.TP
+.B 1
+An input file could not be opened for reading.
+.SH "SEE ALSO"
+.BR filededup (1),
+.BR reporter (1),
+.BR filededup (7)

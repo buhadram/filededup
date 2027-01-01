@@ -40,6 +40,7 @@ SECTION1 = {
     "list_duplicates.py": "list_duplicates.py.1",
     "progress_server.py": "progress_server.py.1",
     "unzip_noclobber.py": "unzip_noclobber.py.1",
+    "jsonlogfmt": "jsonlogfmt.1",
 }
 ALIASES = {  # .so stubs: name without .py -> target page file
     "display_metadata": "display_metadata.py.1",
@@ -121,6 +122,10 @@ EXPECTED_FLAGS = {
         "--exit-on-complete", "--quiet", "--help",
     ],
     "unzip_noclobber.py": ["--help"],
+    "jsonlogfmt": [
+        "--level", "--logger", "--msg", "--fields", "--drop-other",
+        "--color", "--no-color", "--help",
+    ],
 }
 
 REQUIRED_SECTIONS = [".TH", ".SH NAME", ".SH DESCRIPTION", '.SH "SEE ALSO"']

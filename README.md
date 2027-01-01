@@ -45,6 +45,7 @@ Modular C++20 CLI tools for scanning, extracting metadata, detecting exact/simil
   - [7. Reporter (build/reporter)](#7-reporter-buildreporter)
   - [Listing duplicate groups (tools/list_duplicates.py)](#listing-duplicate-groups-toolslist_duplicatespy)
     - [Listing zero-size files (for deletion with rm)](#listing-zero-size-files-for-deletion-with-rm)
+- [Log formatting (`tools/jsonlogfmt`)](#log-formatting-toolsjsonlogfmt)
 - [Metadata Display](#metadata-display)
 - [Live Progress Monitor](#live-progress-monitor)
   - [Start the server and scanner](#start-the-server-and-scanner)
@@ -200,7 +201,7 @@ sudo cmake --install build
 
 | Path | Contents |
 | --- | --- |
-| `/usr/local/bin/` | All CLI tools: `filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, `json_to_db`, `db_to_json`, `benchmark_catalog`, `display_metadata.py`, `list_duplicates.py`, and `progress_server.py` |
+| `/usr/local/bin/` | All CLI tools: `filededup`, `metadata_extractor`, `duplicate_detector`, `duplicate_evaluator`, `file_organizer`, `file_renamer`, `reporter`, `json_to_db`, `db_to_json`, `benchmark_catalog`, `display_metadata.py`, `list_duplicates.py`, `progress_server.py`, and `jsonlogfmt` |
 | `/usr/local/etc/filededup/` | Default configuration files: `settings.json`, `scoring_rules.json`, `file_types.json` |
 | `/usr/local/share/filededup/schemas/` | JSON Schema definitions: `inventory.schema.json`, `duplicates.schema.json`, `catalog.schema.json` |
 | `/usr/local/share/man/man{1,5,7}/` | Manual pages for every tool (`man <tool>`), config formats (`filededup-settings(5)`, `filededup-scoring-rules(5)`), and the toolkit overview (`filededup(7)`) |
@@ -642,6 +643,32 @@ xargs -d '\n' -r -a zero_size.txt rm -i --
 - The list reflects the catalog at export time. If files were created, filled, moved, or deleted since the last scan, re-scan first (`./build/filededup …`) so the list is current; `rm` reports already-missing paths harmlessly.
 - Paths containing a newline or carriage return cannot be represented in this one-per-line format and are omitted (the script warns with a count on stderr).
 - Never feed `duplicates.txt` to `rm` — its group headers and indentation are for reading, not deletion. The script itself never deletes anything.
+
+## Log formatting (`tools/jsonlogfmt`)
+
+Every tool writes its logs to stderr as one compact JSON object per line (JSON Lines). To view those logs as readable, bracketed plain text, pipe them through `jsonlogfmt`:
+
+```bash
+./build/filededup /path/to/photos --db filededup.lmdb 2>&1 | tee /tmp/dedup_folder.log | jsonlogfmt
+```
+
+or format a saved log file:
+
+```bash
+jsonlogfmt /tmp/dedup_folder.log
+```
+
+Each log record is converted to `[<ts>] [<level>] [<logger>] <msg>`. For example:
+
+```text
+{"ts":"2026-12-31T08:02:47Z","level":"INFO","logger":"filededup.scanner","msg":"Starting scan","roots":2,"threads":"auto"}
+```
+becomes
+```text
+[2026-12-31T08:02:47Z] [INFO] [filededup.scanner] Starting scan
+```
+
+Non-log lines (blank lines, report tables, or other output mixed into a log) pass through unchanged so nothing is lost. Useful options: `--level <debug|info|warn|error>` to filter by severity, `--logger <substr>` / `--msg <substr>` to filter events, `--fields` to append extra fields as `key=value`, `--drop-other` to discard non-log lines, and `--color`/`--no-color` to control level coloring (default: color only when writing to a terminal). Run `jsonlogfmt --help` for the full list. `jsonlogfmt` is standard-library-only Python 3.
 
 ## Metadata Display
 

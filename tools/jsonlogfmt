@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Render the filededup JSON-Lines log stream as readable text.
+
+Reads the JSON-Lines log output written by the filededup tools (one compact
+JSON object per line on stderr) and rewrites each log record as a bracketed
+plain-text line:
+
+    [<ts>] [<level>] [<logger>] <msg>
+
+The four mandatory fields are ``ts``, ``level``, ``logger``, and ``msg``.
+Non-log lines (anything that is not a JSON object carrying those four string
+fields) are passed through unchanged by default so no output is lost; use
+``--drop-other`` to discard them.
+
+Usage:
+    filededup ... 2>&1 | jsonlogfmt
+    jsonlogfmt /tmp/dedup_folder.log
+"""
+
+import argparse
+import json
+import sys
+
+MANDATORY = ("ts", "level", "logger", "msg")
+
+_SEVERITY = {"DEBUG": 0, "INFO": 1, "WARN": 2, "ERROR": 3}
+
+_LEVEL_COLORS = {
+    "DEBUG": "90",   # bright black (gray)
+    "INFO": "32",    # green
+    "WARN": "33",    # yellow
+    "ERROR": "31",   # red
+}
+_RESET = "\033[0m"
+
+
+def _colorize(level, use_color):
+    if not use_color:
+        return level
+    code = _LEVEL_COLORS.get(level)
+    if code is None:
+        return level
+    return "\033[{}m{}{}".format(code, level, _RESET)
+
+
+def _format_value(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _render(record, show_fields, use_color):
+    parts = [
+        "[{}]".format(record["ts"]),
+        "[{}]".format(_colorize(record["level"], use_color)),
+        "[{}]".format(record["logger"]),
+        record["msg"],
+    ]
+    if show_fields:
+        for key, value in record.items():
+            if key in MANDATORY:
+                continue
+            parts.append("{}={}".format(key, _format_value(value)))
+    return " ".join(parts)
+
+
+def _is_log_record(record):
+    return isinstance(record, dict) and all(
+        isinstance(record.get(k), str) for k in MANDATORY
+    )
+
+
+def _process(stream, args, min_severity, use_color):
+    for raw in stream:
+        line = raw.rstrip("\r\n")
+        record = None
+        try:
+            record = json.loads(line)
+        except ValueError:
+            record = None
+
+        if _is_log_record(record):
+            severity = _SEVERITY.get(record["level"].upper(), 0)
+            if severity < min_severity:
+                continue
+            if args.logger and args.logger not in record["logger"]:
+                continue
+            if args.msg and args.msg not in record["msg"]:
+                continue
+            sys.stdout.write(_render(record, args.fields, use_color) + "\n")
+        elif not args.drop_other:
+            sys.stdout.write(line + "\n")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=(
+            "Convert filededup's JSON-Lines log output to bracketed plain "
+            "text: [ts] [level] [logger] msg."
+        ),
+    )
+    parser.add_argument(
+        "files",
+        nargs="*",
+        metavar="FILE",
+        help="log file(s) to read in order; read standard input when none are given",
+    )
+    parser.add_argument(
+        "--level",
+        metavar="LEVEL",
+        choices=["debug", "info", "warn", "error"],
+        help="only print records at or above this severity",
+    )
+    parser.add_argument(
+        "--logger",
+        metavar="SUBSTR",
+        help="only print records whose logger contains SUBSTR (case-sensitive)",
+    )
+    parser.add_argument(
+        "--msg",
+        metavar="SUBSTR",
+        help="only print records whose message contains SUBSTR (case-sensitive)",
+    )
+    parser.add_argument(
+        "--fields",
+        action="store_true",
+        help="append extra log fields as key=value after the message",
+    )
+    parser.add_argument(
+        "--drop-other",
+        action="store_true",
+        help="discard non-log lines instead of passing them through",
+    )
+    parser.add_argument(
+        "--color",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="colorize the level by severity (default: only when stdout is a TTY)",
+    )
+    args = parser.parse_args(argv)
+
+    min_severity = _SEVERITY[args.level.upper()] if args.level else 0
+    use_color = args.color if args.color is not None else sys.stdout.isatty()
+
+    if not args.files:
+        _process(sys.stdin, args, min_severity, use_color)
+        return 0
+
+    for path in args.files:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as stream:
+                _process(stream, args, min_severity, use_color)
+        except OSError as exc:
+            print("jsonlogfmt: {}: {}".format(path, exc), file=sys.stderr)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -93,6 +93,8 @@ Table of Contents
 
     • Listing zero-size files (for deletion with rm)
 
+• Log formatting ( tools/jsonlogfmt )
+
 • Metadata Display
 
 • Live Progress Monitor
@@ -301,8 +303,8 @@ Path                                    Contents
                                          reporter ,  json_to_db ,  db_to_json ,
                                          benchmark_catalog ,
                                          display_metadata.py ,
-                                         list_duplicates.py , and
-                                         progress_server.py
+                                         list_duplicates.py ,
+                                         progress_server.py , and  jsonlogfmt
  /usr/local/etc/filededup/              Default configuration files:
                                          settings.json ,  scoring_rules.json ,
                                          file_types.json
@@ -1018,6 +1020,35 @@ option parsing. Notes:
 
 • Never feed  duplicates.txt  to  rm  — its group headers and indentation are
   for reading, not deletion. The script itself never deletes anything.
+
+Log formatting ( tools/jsonlogfmt )
+
+Every tool writes its logs to stderr as one compact JSON object per line (JSON
+Lines). To view those logs as readable, bracketed plain text, pipe them through
+ jsonlogfmt :
+
+    ./build/filededup /path/to/photos --db filededup.lmdb 2>&1 | tee /tmp/dedup_folder.log | jsonlogfmt
+
+or format a saved log file:
+
+    jsonlogfmt /tmp/dedup_folder.log
+
+Each log record is converted to  [<ts>] [<level>] [<logger>] <msg> . For
+example:
+
+    {"ts":"2026-12-31T08:02:47Z","level":"INFO","logger":"filededup.scanner","msg":"Starting scan","roots":2,"threads":"auto"}
+
+becomes
+
+    [2026-12-31T08:02:47Z] [INFO] [filededup.scanner] Starting scan
+
+Non-log lines (blank lines, report tables, or other output mixed into a log)
+pass through unchanged so nothing is lost. Useful options:  --level
+<debug|info|warn|error>  to filter by severity,  --logger <substr>  /  --msg
+<substr>  to filter events,  --fields  to append extra fields as  key=value ,
+ --drop-other  to discard non-log lines, and  --color / --no-color  to control
+level coloring (default: color only when writing to a terminal). Run  jsonlogfmt
+--help  for the full list.  jsonlogfmt  is standard-library-only Python 3.
 
 Metadata Display
 

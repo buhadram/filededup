@@ -294,6 +294,8 @@ if(BUILD_TESTING)
     if(Python3_Interpreter_FOUND)
         add_test(NAME ManPages
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_manpages.py)
+        add_test(NAME JsonLogFmt
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_jsonlogfmt.py)
     endif()
 
     if(HAVE_CATALOG_STORE)
@@ -376,6 +378,7 @@ install(PROGRAMS
     tools/list_duplicates.py
     tools/progress_server.py
     tools/unzip_noclobber.py
+    tools/jsonlogfmt
     DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(FILES
@@ -419,6 +422,7 @@ install(FILES
     man/man1/progress_server.1
     man/man1/unzip_noclobber.py.1
     man/man1/unzip_noclobber.1
+    man/man1/jsonlogfmt.1
     DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
 )
 if(HAVE_CATALOG_STORE)

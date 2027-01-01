@@ -31,7 +31,7 @@ The system consists of independent tools connected through a shared LMDB catalog
 | Tool 6 — File Renamer | Rename files using embedded creation dates; optionally lowercase names via an argument. |
 | Tool 7 — Audit / Reporter | Generate reports, operation history, and per-file listings. |
 | Tool 8 — Catalog Interchange | Export LMDB catalogs to versioned JSON and import interchange JSON back into LMDB without losing scanner or metadata records. |
-| Supporting Python tools | `display_metadata.py` (browse catalog metadata), `list_duplicates.py` (print duplicate-group members), `progress_server.py` (web dashboard/JSON API for `--progress-file` progress, with opt-in `--exit-on-complete`), and repo-only helper `compute_phash.py` (not installed). |
+| Supporting Python tools | `display_metadata.py` (browse catalog metadata), `list_duplicates.py` (print duplicate-group members), `progress_server.py` (web dashboard/JSON API for `--progress-file` progress, with opt-in `--exit-on-complete`), `jsonlogfmt` (render the JSON-Lines log stream as bracketed plain text), and repo-only helper `compute_phash.py` (not installed). |
 | Deployment | Docker/Synology DS923+ packaging under `deployment/` (see `deployment/Synology_DS923Plus_Docker.md`). |
 
 LMDB is the default inter-tool contract, accessed through the shared catalog API. Select `--storage json` to use the retained JSON manifest workflow. Modules should not depend on one another's internal C++ classes. JSON/NDJSON remain available for configuration, imports, exports, reports, and standalone interchange.
