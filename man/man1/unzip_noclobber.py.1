@@ -1,0 +1,102 @@
+.\" Man page for unzip_noclobber.py
+.\" Part of the filededup toolkit.
+.TH UNZIP_NOCLOBBER.PY 1 "2026-12-31" "filededup" "User Commands"
+.SH NAME
+unzip_noclobber.py \- unzip an archive without overwriting existing files
+.SH SYNOPSIS
+.B unzip_noclobber.py
+.I archive
+.RB [ dest ]
+.br
+.B unzip_noclobber.py
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B unzip_noclobber.py
+extracts a ZIP archive into a destination directory, preserving the
+archive's internal paths, but never overwrites an existing file.
+When an entry's target path already exists, the new file is renamed
+by inserting an underscore and a letter sequence before the file
+extension, using the first suffix that is free:
+.PP
+.RS
+.EX
+photo.jpg      (already present, kept as is)
+photo_a.jpg    first incoming copy
+photo_b.jpg    next incoming copy
+photo_z.jpg    (last single letter)
+photo_aa.jpg   (single letters exhausted)
+photo_ab.jpg
+photo_zz.jpg   (last two-letter suffix)
+photo_aaa.jpg  (three letters follow)
+.EE
+.RE
+.PP
+The same renaming applies when one archive contains the same path
+more than once. Each rename is reported on standard output as
+.IB "target " exists " -> " final .
+.PP
+Entries with absolute paths, or paths containing a
+.B ..
+component, are skipped with a warning on standard error (zip slip
+protection). Unix permission bits stored in the archive are applied
+to the extracted files when present.
+.SH OPTIONS
+.TP
+.I archive
+ZIP archive to extract (required).
+.RS
+.EX
+unzip_noclobber.py /tmp/photos.zip
+.EE
+.RE
+.TP
+.I dest
+Destination directory (default: current directory).
+.RS
+.EX
+unzip_noclobber.py /tmp/photos.zip /mnt/photos
+.EE
+.RE
+.TP
+.BR \-h ", " \-\-help
+Show the argument help message and exit successfully.
+.RS
+.EX
+unzip_noclobber.py \-\-help
+.EE
+.RE
+.SH EXAMPLES
+.PP
+Extract into the current directory, renaming any file that would
+overwrite an existing one:
+.RS
+.EX
+unzip_noclobber.py downloads/photos.zip
+.EE
+.RE
+.PP
+Extract into a specific directory:
+.RS
+.EX
+unzip_noclobber.py downloads/photos.zip /mnt/photos
+.EE
+.RE
+.SH "EXIT STATUS"
+.TP
+.B 0
+Archive extracted successfully.
+.TP
+.B 1
+Operational failure (archive missing, not a ZIP file, or a write
+error), or at least one entry was skipped as unsafe (absolute or
+.B ..
+path).
+.SH NOTES
+The suffix is inserted before the last extension only, so
+.IR archive.tar.gz
+becomes
+.IR archive.tar_a.gz
+on the first collision.
+.SH "SEE ALSO"
+.BR unzip (1),
+.BR filededup (7)

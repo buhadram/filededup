@@ -6,8 +6,18 @@ Exports the catalog with ``db_to_json`` and joins
 header plus its member paths per group:
 
     Group 1 (exact, sha256):
-      /path/to/one/copy
-      /path/to/other/copy
+      KEEP (oldest): /path/to/one/copy
+      rm -- /path/to/other/copy
+
+Members are listed oldest first. Groups are listed smallest first
+(by their largest member's file size, unknown sizes last), so the
+smallest duplicates come first and ``--limit`` keeps the smallest
+groups. The oldest member of each group is marked ``KEEP (oldest)`` and every newer member is
+written as an ``rm -- <path>`` command: for identical files the newer
+ones are usually just later copies of the original. Ages use the
+filesystem birth time (``ctime_ns`` when ``has_birth_time`` is set),
+falling back to ``mtime_ns``. This is only a guess to guide manual
+review/deletion, as in the ``--zero-size`` mode below.
 
 With ``--zero-size`` it instead writes ``zero_size.txt``: one absolute
 path per line for every catalogued file whose size is zero, with no
@@ -22,6 +32,7 @@ is only ever opened read-only, by ``db_to_json``.
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -107,6 +118,54 @@ def _is_zero_size(value):
         return False
 
 
+def _int_or_none(value):
+    """Parse an interchange integer field (decimal string or int); None if absent/invalid."""
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _age_ns(record):
+    """Best age timestamp (ns) for a file record, or None when unknown.
+
+    Prefer the filesystem birth time (``ctime_ns`` when ``has_birth_time``
+    is set, mirroring duplicate_evaluator's oldest-birth preference);
+    fall back to ``mtime_ns``, then an unflagged ``ctime_ns``. Zero is
+    treated as missing (records may carry sentinel zeros).
+    """
+    if record.get("has_birth_time") is True:
+        birth = _int_or_none(record.get("ctime_ns"))
+        if birth:
+            return birth
+    mtime = _int_or_none(record.get("mtime_ns"))
+    if mtime:
+        return mtime
+    ctime = _int_or_none(record.get("ctime_ns"))
+    return ctime or None
+
+
+def _group_max_size(group, sizes_by_id):
+    """Largest known member size (bytes) of a group, or -1 when unknown."""
+    if not isinstance(group, dict):
+        return -1
+    known = [sizes_by_id.get(str(mid)) for mid in (group.get("member_file_ids") or [])]
+    known = [size for size in known if size is not None]
+    return max(known) if known else -1
+
+
+def sort_groups_by_size(groups, sizes_by_id):
+    """Groups ascending by largest member file size (stable for ties; unknown last)."""
+
+    def key(group):
+        size = _group_max_size(group, sizes_by_id)
+        return (size < 0, size)
+
+    return sorted(groups, key=key)
+
+
 def _absolutize(path):
     """Return the absolute form of a catalogued path (see load_records)."""
     path = str(path)
@@ -135,11 +194,14 @@ def _classify_file_type(record, path):
 def load_records(catalog_path):
     """Load the interchange document.
 
-    Returns ``(files_by_id, file_types_by_id, groups, zero_size_entries)``
-    where ``file_types_by_id`` maps each file_id string to its file type
-    (``audio``, ``photo``, ``video``, or ``data``), and ``zero_size_entries``
-    holds ``(absolutized_path, file_type)`` tuples for every file record
-    whose ``size_bytes`` is zero, in export order.
+    Returns ``(files_by_id, file_types_by_id, groups, zero_size_entries,
+    ages_by_id, sizes_by_id)`` where ``file_types_by_id`` maps each
+    file_id string to its file type (``audio``, ``photo``, ``video``, or
+    ``data``), ``zero_size_entries`` holds ``(absolutized_path, file_type)``
+    tuples for every file record whose ``size_bytes`` is zero, in export
+    order, and ``ages_by_id`` / ``sizes_by_id`` map each file_id string to
+    an age timestamp in ns (see :func:`_age_ns`) / a size in bytes, or
+    ``None`` when unknown.
     """
     with open(catalog_path, encoding="utf-8") as fh:
         document = json.load(fh)
@@ -155,6 +217,8 @@ def load_records(catalog_path):
         raise ValueError(f"'{catalog_path}': records.files and records.duplicate_groups must be arrays")
     by_id = {}
     file_types_by_id = {}
+    ages_by_id = {}
+    sizes_by_id = {}
     zero_size_entries = []
     for record in files:
         if isinstance(record, dict) and "file_id" in record and isinstance(record.get("path"), str):
@@ -165,13 +229,22 @@ def load_records(catalog_path):
             ftype = _classify_file_type(record, path)
             by_id[fid] = path
             file_types_by_id[fid] = ftype
+            ages_by_id[fid] = _age_ns(record)
+            sizes_by_id[fid] = _int_or_none(record.get("size_bytes"))
             if path and _is_zero_size(record.get("size_bytes")):
                 zero_size_entries.append((path, ftype))
-    return by_id, file_types_by_id, groups, zero_size_entries
+    return by_id, file_types_by_id, groups, zero_size_entries, ages_by_id, sizes_by_id
 
 
-def write_listing(groups, by_id, out_path):
-    """Write the listing atomically; return (member_files, surplus, unresolved)."""
+def write_listing(groups, by_id, out_path, ages_by_id=None):
+    """Write the listing atomically; return (member_files, surplus, unresolved).
+
+    Resolved members are listed oldest first: when at least two members
+    have a known age, the oldest is marked ``KEEP (oldest)`` and each
+    newer aged member is written as an ``rm -- <path>`` command (path
+    shell-quoted). Members without a known age, and groups with fewer
+    than two aged members, stay unmarked.
+    """
     out_path = Path(out_path)
     parent = out_path.parent if str(out_path.parent) else Path(".")
     member_files = 0
@@ -195,14 +268,36 @@ def write_listing(groups, by_id, out_path):
                 )
                 if len(members) > 1:
                     surplus += len(members) - 1
+                member_files += len(members)
+                resolved = []
+                missing = []
                 for member_id in members:
-                    member_files += 1
                     path = by_id.get(str(member_id))
                     if path is None:
-                        unresolved += 1
-                        fh.write(f"  <missing file_id {member_id}>\n")
+                        missing.append(member_id)
+                    else:
+                        age = ages_by_id.get(str(member_id)) if ages_by_id else None
+                        resolved.append((member_id, path, age))
+                # Oldest first; unknown ages last, paths break ties.
+                resolved.sort(
+                    key=lambda item: (
+                        item[2] is None,
+                        item[2] if item[2] is not None else 0,
+                        item[1],
+                    )
+                )
+                aged = [item for item in resolved if item[2] is not None]
+                keep_id = aged[0][0] if len(aged) > 1 else None
+                for member_id, path, age in resolved:
+                    if keep_id is not None and member_id == keep_id:
+                        fh.write(f"  KEEP (oldest): {path}\n")
+                    elif keep_id is not None and age is not None:
+                        fh.write(f"  rm -- {shlex.quote(path)}\n")
                     else:
                         fh.write(f"  {path}\n")
+                for member_id in missing:
+                    unresolved += 1
+                    fh.write(f"  <missing file_id {member_id}>\n")
         tmp.replace(out_path)
     except OSError as exc:
         if tmp is not None:
@@ -313,7 +408,9 @@ def main():
         return 1
 
     try:
-        by_id, file_types_by_id, groups, zero_size_entries = load_records(args.catalog)
+        by_id, file_types_by_id, groups, zero_size_entries, ages_by_id, sizes_by_id = load_records(
+            args.catalog
+        )
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -348,11 +445,13 @@ def main():
                 for mid in (g.get("member_file_ids") or [])
             )
         ]
+    # Smallest groups first, so --limit keeps the smallest ones.
+    groups = sort_groups_by_size(groups, sizes_by_id)
     if args.limit is not None:
         groups = groups[: args.limit]
 
     try:
-        member_files, surplus, unresolved = write_listing(groups, by_id, output)
+        member_files, surplus, unresolved = write_listing(groups, by_id, output, ages_by_id)
     except OSError as exc:
         print(str(exc), file=sys.stderr)
         return 1

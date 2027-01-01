@@ -377,6 +377,7 @@ install(PROGRAMS
     tools/display_metadata.py
     tools/list_duplicates.py
     tools/progress_server.py
+    tools/unzip_noclobber.py
     DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(FILES
@@ -393,9 +394,15 @@ install(FILES
 )
 # Example of the runtime-generated missing-date suggestions document
 # (file_renamer writes the real one to --suggestions, default
-# ./rename_suggestions.json; this installed copy is format reference only).
+# ./rename_suggestions.json; this installed copy is the format reference
+# and the default exclude_extensions template loaded when the
+# --suggestions file defines none).
 install(FILES
     examples/rename_suggestions.json
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/examples
+)
+install(PROGRAMS
+    misc/dedup_folder.sh
     DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/examples
 )
 install(FILES
@@ -412,6 +419,8 @@ install(FILES
     man/man1/list_duplicates.1
     man/man1/progress_server.py.1
     man/man1/progress_server.1
+    man/man1/unzip_noclobber.py.1
+    man/man1/unzip_noclobber.1
     DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
 )
 if(HAVE_CATALOG_STORE)

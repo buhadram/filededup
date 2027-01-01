@@ -128,6 +128,23 @@ cmake --build build-debug -j
 ctest --test-dir build-debug --output-on-failure
 ```
 
+#### CMake presets
+
+With CMake ≥ 3.21, [CMakePresets.json](CMakePresets.json) provides one-word aliases for the four build types (`release` uses `./build`, the others create `build-debug/`, `build-relwithdebinfo/`, `build-minsizerel/`):
+
+```bash
+cmake --list-presets            # show configure/build/test presets
+cmake --preset release          # configure (same as cmake -S . -B build -DCMAKE_BUILD_TYPE=Release)
+cmake --build --preset release  # build
+ctest --preset release          # test (outputOnFailure on)
+
+cmake --preset debug            # configure into ./build-debug
+cmake --build --preset debug
+ctest --preset debug
+```
+
+A local, uncommitted `CMakeUserPresets.json` (gitignored) can add personal presets that inherit from these.
+
 Notes:
 
 - The build type is cached: re-running `cmake -S . -B build` later without `-DCMAKE_BUILD_TYPE` keeps the previously chosen value, so switching requires passing it again (or editing `build/CMakeCache.txt`).

@@ -1,5 +1,6 @@
 #include "json.hpp"
 #include "json_interface.hpp"
+#include "config.hpp"
 #ifdef FILEDEDUP_HAVE_CATALOG_STORE
 #include "catalog_store.hpp"
 #include "operation_journal.hpp"
@@ -159,9 +160,12 @@ bool normalize_date_string(std::string raw, std::string& out) {
             out += tz_sign;
             out += std::to_string(tz_hour);
         } else {
-            char tzbuf[16];
-            std::snprintf(tzbuf, sizeof(tzbuf), "_%c%d-%02d", tz_sign, tz_hour, tz_minute);
-            out += tzbuf;
+            out += "_";
+            out += tz_sign;
+            out += std::to_string(tz_hour);
+            out += '-';
+            if (tz_minute < 10) out += '0';
+            out += std::to_string(tz_minute);
         }
     }
     return true;
@@ -329,6 +333,100 @@ bool is_writable_media_path(const fs::path& path, bool& is_video) {
     }
     is_video = false;
     return is_writable_image_extension(ext);
+}
+
+// Extensions excluded from renaming are data-driven, not compiled in:
+// the suggestions document may carry an "exclude_extensions" list
+// (e.g. archive formats). file_renamer loads the list once at startup
+// and echoes it back into every suggestions manifest it writes, so it
+// persists across runs via the --suggestions file itself.
+bool is_excluded_extension(const fs::path& path,
+                           const std::vector<std::string>& exclude_exts) {
+    const std::string e = lowercase_ascii(path.extension().string());
+    for (const auto& x : exclude_exts) {
+        if (e == x) return true;
+    }
+    return false;
+}
+
+std::string normalize_exclude_extension(std::string ext) {
+    ext = lowercase_ascii(std::move(ext));
+    if (ext.rfind("*.", 0) == 0) ext.erase(0, 1);
+    if (!ext.empty() && ext.front() != '.') ext.insert(ext.begin(), '.');
+    return ext;
+}
+
+// Loads "exclude_extensions" from the first candidate that defines it:
+// the --suggestions file itself (a previous run's output), then the
+// installed examples template, then ./examples/rename_suggestions.json
+// (repository layout). Candidates without the field are skipped, so a
+// suggestions file written by an older version falls through to the
+// template. Returns an empty list when no candidate defines the field;
+// on malformed input, sets *error_out and returns an empty list.
+std::vector<std::string> load_rename_exclude_extensions(const char* argv0,
+                                                        const std::string& suggestions_path,
+                                                        std::string* error_out) {
+    std::vector<fs::path> candidates;
+    candidates.emplace_back(suggestions_path);
+#ifdef FILEDEDUP_DATADIR_RELATIVE_TO_BINDIR
+    constexpr std::string_view relative = FILEDEDUP_DATADIR_RELATIVE_TO_BINDIR;
+#else
+    constexpr std::string_view relative;
+#endif
+#ifdef FILEDEDUP_DEFAULT_DATADIR
+    constexpr std::string_view baked = FILEDEDUP_DEFAULT_DATADIR;
+#else
+    constexpr std::string_view baked;
+#endif
+    for (auto& c : filededup::installed_config_candidates(
+             argv0, relative, baked, "examples/rename_suggestions.json")) {
+        candidates.push_back(std::move(c));
+    }
+    candidates.emplace_back("examples/rename_suggestions.json");
+
+    const auto fail = [&](const std::string& message) {
+        if (error_out != nullptr) *error_out = message;
+        return std::vector<std::string>{};
+    };
+    std::error_code ec;
+    for (const auto& candidate : candidates) {
+        if (!fs::is_regular_file(candidate, ec)) continue;
+        std::ifstream ifs(candidate);
+        if (!ifs) continue;
+        json doc;
+        try {
+            ifs >> doc;
+        } catch (const json::exception& e) {
+            return fail("Cannot parse rename suggestions/exclusions file '" +
+                        candidate.string() + "': " + e.what());
+        }
+        if (!doc.is_object() || !doc.contains("exclude_extensions")) continue;
+        const json& arr = doc["exclude_extensions"];
+        if (!arr.is_array()) {
+            return fail("'" + candidate.string() +
+                        "': \"exclude_extensions\" must be an array of strings");
+        }
+        std::vector<std::string> result;
+        for (const auto& item : arr) {
+            if (!item.is_string()) {
+                return fail("'" + candidate.string() +
+                            "': \"exclude_extensions\" must be an array of strings");
+            }
+            std::string ext = normalize_exclude_extension(item.get<std::string>());
+            if (ext.size() < 2) {
+                return fail("'" + candidate.string() +
+                            "': invalid exclude_extensions entry '" +
+                            item.get<std::string>() + "'");
+            }
+            bool seen = false;
+            for (const auto& existing : result) {
+                if (existing == ext) seen = true;
+            }
+            if (!seen) result.push_back(ext);
+        }
+        return result;
+    }
+    return {};
 }
 
 // ExifTool JSON output is a single-element array when run on one file.
@@ -1043,6 +1141,16 @@ int main(int argc, char** argv) {
                         "timezone resolution disabled");
         }
     }
+
+    std::string exclude_err;
+    const std::vector<std::string> rename_exclude_extensions =
+        load_rename_exclude_extensions(argc > 0 ? argv[0] : nullptr, suggestions_path,
+                                       &exclude_err);
+    if (!exclude_err.empty()) {
+        std::cerr << exclude_err << "\n";
+        return 2;
+    }
+
     // Appends a geolocation-derived "_P<tz>"/"_N<tz>" suffix to a
     // normalized 19-char date prefix when it has no explicit offset yet.
     const auto append_geo_suffix =
@@ -1422,6 +1530,10 @@ int main(int argc, char** argv) {
 
             if (no_rename) continue;
             if (backfill_uncommitted) continue;  // replaced but uncommitted; next run reconciles
+            if (is_excluded_extension(fs::path(rec.path), rename_exclude_extensions)) {
+                ++skipped;
+                continue;
+            }
 
             // ---- Phase B: rename by date ----
             const std::string origname = fs::path(rec.path).filename().string();
@@ -1532,6 +1644,7 @@ int main(int argc, char** argv) {
                 {"schema_version", "1.0"},
                 {"tool", "file_renamer"},
                 {"date_source", date_source_name},
+                {"exclude_extensions", rename_exclude_extensions},
                 {"suggestions", std::move(suggestions)}
             };
             std::string write_err;
@@ -1733,6 +1846,14 @@ int main(int argc, char** argv) {
             }
 
             if (no_rename) continue;
+            if (is_excluded_extension(p, rename_exclude_extensions)) {
+                ops.push_back({
+                    {"file_id", fid},
+                    {"status", "skipped"},
+                    {"reason", "Excluded extension: not renamed"}
+                });
+                continue;
+            }
 
             // ---- Phase B: rename by date ----
             const std::string origname = p.filename().string();
@@ -1847,6 +1968,7 @@ int main(int argc, char** argv) {
             {"schema_version", "1.0"},
             {"tool", "file_renamer"},
             {"date_source", date_source_name},
+            {"exclude_extensions", rename_exclude_extensions},
             {"suggestions", std::move(suggestions)}
         };
         filededup::write_json_manifest(suggestions_path, smanifest);

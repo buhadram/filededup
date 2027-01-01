@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Generic photo/file deduplication pipeline.
-# Override locations via environment variables (OUT_DIR, LMDBFILE, OUT_TXT,
-# ZERO_TXT, SUGGESTION_JSON, CFGPATH, CONFIG_JSON, SETTINGS_JSON, REVIEW_DIR,
+# Override locations via environment variables (OUT_DIR, LMDBFILE, DUPLICATE_LIST,
+# ZEROSIZE_LIST, SUGGESTION_JSON, CFGPATH, CONFIG_JSON, SETTINGS_JSON, REVIEW_DIR,
 # LOG_DIR, THREADS, RUN_BENCH).
 set -euo pipefail
 
@@ -35,8 +35,8 @@ OUT_DIR="${OUT_DIR:-.}"
 mkdir -p "${OUT_DIR}"
 
 LMDBFILE="${LMDBFILE:-${OUT_DIR}/${NAME}.lmdb}"
-OUT_TXT="${OUT_TXT:-${OUT_DIR}/${NAME}_duplicates_exact.txt}"
-ZERO_TXT="${ZERO_TXT:-${OUT_DIR}/${NAME}_zero_size.txt}"
+DUPLICATE_LIST="${DUPLICATE_LIST:-${OUT_DIR}/${NAME}_duplicates_exact.txt}"
+ZEROSIZE_LIST="${ZEROSIZE_LIST:-${OUT_DIR}/${NAME}_zero_size.txt}"
 SUGGESTION_JSON="${SUGGESTION_JSON:-${OUT_DIR}/${NAME}_rename_suggestions.json}"
 REVIEW_DIR="${REVIEW_DIR:-${OUT_DIR}/File_Review}"
 THREADS="${THREADS:-$(nproc)}"
@@ -76,6 +76,14 @@ EVAL_CFG_ARGS=()
 if [[ -n "${CONFIG_JSON}" ]]; then
     EVAL_CFG_ARGS=(--config "${CONFIG_JSON}")
 fi
+
+echo
+echo LMDBFILE="${LMDBFILE}"
+echo DUPLICATE_LIST="${DUPLICATE_LIST}"
+echo ZEROSIZE_LIST="${ZEROSIZE_LIST}"
+echo SUGGESTION_JSON="${SUGGESTION_JSON}"
+echo REVIEW_DIR="${REVIEW_DIR}"
+echo THREADS="${THREADS}"
 
 echo "Output dir: ${OUT_DIR}"
 echo "Log dir:    ${LOG_DIR}"
@@ -120,12 +128,12 @@ reporter --db "${LMDBFILE}"
 # 4a
 echo
 echo "running list_duplicates.py ..."
-list_duplicates.py --db "${LMDBFILE}" --type exact --output "${OUT_TXT}"
+list_duplicates.py --db "${LMDBFILE}" --type exact --output "${DUPLICATE_LIST}"
 
 # 4b - list zero-size files (cannot use --type or --limit)
 echo
 echo "running list_duplicates.py --zero-size ..."
-list_duplicates.py --db "${LMDBFILE}" --output "${ZERO_TXT}" --zero-size
+list_duplicates.py --db "${LMDBFILE}" --output "${ZEROSIZE_LIST}" --zero-size
 
 # 5
 duplicate_evaluator --db "${LMDBFILE}" "${EVAL_CFG_ARGS[@]}"
@@ -135,14 +143,20 @@ echo
 echo "Organizing files..."
 file_organizer --db "${LMDBFILE}" --dry-run --log-level info --review-root "${REVIEW_DIR}"
 
-# 7
+# 7a
 echo
-echo "Content of ${OUT_TXT}:"
-cat "${OUT_TXT}"
+echo "Content of ${DUPLICATE_LIST}:"
+cat "${DUPLICATE_LIST}"
+
+# 7b
+echo
+echo "Content of ${ZEROSIZE_LIST}:"
+cat "${ZEROSIZE_LIST}"
+
 
 # 8
 echo
-echo "file renaming ..."
+echo "file renaming (dry-run)..."
 file_renamer \
     --db "${LMDBFILE}" \
     --dry-run \

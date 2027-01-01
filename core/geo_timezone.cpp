@@ -44,10 +44,156 @@ struct TtInfo {
     bool isdst = false;
 };
 
+// POSIX TZ rule from a TZif v2+ footer (e.g. "EST5EDT,M3.2.0,M11.1.0"),
+// which governs dates after the last explicit transition. Offsets are
+// stored as gmtoff seconds (east of UTC), inverting POSIX sign convention.
+struct PosixRule {
+    enum class Kind { JulianNoLeap, JulianZeroBased, MonthWeekDow };
+    Kind kind = Kind::MonthWeekDow;
+    int month = 1;        // MonthWeekDow
+    int week = 1;         // MonthWeekDow: 1-5 (5 = last)
+    int dow = 0;          // MonthWeekDow: 0 = Sunday
+    int day_of_year = 0;  // Julian kinds
+    int64_t time_sec = 7200;  // wall-clock transition time (default 02:00)
+};
+
+struct PosixTz {
+    int64_t std_gmtoff = 0;
+    bool has_dst = false;
+    int64_t dst_gmtoff = 0;
+    bool has_rules = false;
+    PosixRule start;
+    PosixRule end;
+};
+
+std::optional<int64_t> posix_offset_at(const PosixTz& tz, int64_t epoch);
+
+bool posix_parse_int(const std::string& s, std::size_t& pos, int& out) {
+    if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return false;
+    long v = 0;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+        v = v * 10 + (s[pos++] - '0');
+        if (v > 100000) return false;
+    }
+    out = static_cast<int>(v);
+    return true;
+}
+
+bool posix_parse_name(const std::string& s, std::size_t& pos) {
+    if (pos >= s.size()) return false;
+    if (s[pos] == '<') {
+        const std::size_t close = s.find('>', pos + 1);
+        if (close == std::string::npos || close == pos + 1) return false;
+        pos = close + 1;
+        return true;
+    }
+    const std::size_t begin = pos;
+    while (pos < s.size() && std::isalpha(static_cast<unsigned char>(s[pos]))) ++pos;
+    return pos > begin;
+}
+
+// Parses [+-]hh[:mm[:ss]] into signed seconds (POSIX sign convention:
+// positive is west of Greenwich, i.e. the negation of gmtoff).
+bool posix_parse_hms(const std::string& s, std::size_t& pos, int64_t& seconds) {
+    int64_t sign = 1;
+    if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) {
+        sign = s[pos] == '-' ? -1 : 1;
+        ++pos;
+    }
+    int h = 0, m = 0, sec = 0;
+    if (!posix_parse_int(s, pos, h)) return false;
+    if (pos < s.size() && s[pos] == ':') {
+        ++pos;
+        if (!posix_parse_int(s, pos, m) || m > 59) return false;
+        if (pos < s.size() && s[pos] == ':') {
+            ++pos;
+            if (!posix_parse_int(s, pos, sec) || sec > 59) return false;
+        }
+    }
+    seconds = sign * (static_cast<int64_t>(h) * 3600 + m * 60 + sec);
+    return true;
+}
+
+bool posix_parse_rule(const std::string& s, std::size_t& pos, PosixRule& rule) {
+    rule = PosixRule{};
+    if (pos >= s.size()) return false;
+    if (s[pos] == 'M') {
+        ++pos;
+        int month = 0, week = 0, dow = 0;
+        if (!posix_parse_int(s, pos, month)) return false;
+        if (pos >= s.size() || s[pos] != '.') return false;
+        ++pos;
+        if (!posix_parse_int(s, pos, week)) return false;
+        if (pos >= s.size() || s[pos] != '.') return false;
+        ++pos;
+        if (!posix_parse_int(s, pos, dow)) return false;
+        if (month < 1 || month > 12 || week < 1 || week > 5 || dow > 6) return false;
+        rule.kind = PosixRule::Kind::MonthWeekDow;
+        rule.month = month;
+        rule.week = week;
+        rule.dow = dow;
+    } else if (s[pos] == 'J') {
+        ++pos;
+        int n = 0;
+        if (!posix_parse_int(s, pos, n) || n < 1 || n > 365) return false;
+        rule.kind = PosixRule::Kind::JulianNoLeap;
+        rule.day_of_year = n;
+    } else if (s[pos] >= '0' && s[pos] <= '9') {
+        int n = 0;
+        if (!posix_parse_int(s, pos, n) || n > 365) return false;
+        rule.kind = PosixRule::Kind::JulianZeroBased;
+        rule.day_of_year = n;
+    } else {
+        return false;
+    }
+    if (pos < s.size() && s[pos] == '/') {
+        ++pos;
+        int64_t t = 0;
+        if (!posix_parse_hms(s, pos, t) || t < -200 * 3600 || t > 200 * 3600) return false;
+        rule.time_sec = t;
+    }
+    return true;
+}
+
+std::optional<PosixTz> parse_posix_tz(const std::string& s) {
+    if (s.empty()) return std::nullopt;
+    PosixTz tz;
+    std::size_t pos = 0;
+    if (!posix_parse_name(s, pos)) return std::nullopt;
+    int64_t std_off = 0;
+    if (!posix_parse_hms(s, pos, std_off) || std_off < -24 * 3600 || std_off > 24 * 3600) {
+        return std::nullopt;
+    }
+    tz.std_gmtoff = -std_off;
+    if (pos == s.size()) return tz;  // fixed-offset zone, no DST
+    if (!posix_parse_name(s, pos)) return std::nullopt;
+    tz.has_dst = true;
+    if (pos < s.size() && s[pos] != ',') {
+        int64_t dst_off = 0;
+        if (!posix_parse_hms(s, pos, dst_off) || dst_off < -24 * 3600 || dst_off > 24 * 3600) {
+            return std::nullopt;
+        }
+        tz.dst_gmtoff = -dst_off;
+    } else {
+        tz.dst_gmtoff = tz.std_gmtoff + 3600;  // POSIX default: one hour ahead
+    }
+    if (pos == s.size()) return tz;  // DST name without rules: caller falls back
+    if (s[pos] != ',') return std::nullopt;
+    ++pos;
+    if (!posix_parse_rule(s, pos, tz.start)) return std::nullopt;
+    if (pos >= s.size() || s[pos] != ',') return std::nullopt;
+    ++pos;
+    if (!posix_parse_rule(s, pos, tz.end)) return std::nullopt;
+    if (pos != s.size()) return std::nullopt;
+    tz.has_rules = true;
+    return tz;
+}
+
 struct TzifData {
     std::vector<int64_t> transitions;
     std::vector<int> type_indexes;
     std::vector<TtInfo> types;
+    std::optional<PosixTz> posix_tz;  // footer rules for after the last transition
 };
 
 uint32_t read_be32(const unsigned char*& p, const unsigned char* end) {
@@ -121,11 +267,41 @@ std::optional<TzifData> parse_tzif(const std::filesystem::path& path) {
         ++p;  // abbreviation index (unused)
         data.types.push_back(t);
     }
+    if (version > 0) {
+        // Skip abbreviation chars, leap-second records, and the std/ut
+        // indicator bytes to reach the POSIX TZ footer ("\n<tz>\n") that
+        // governs dates after the last explicit transition.
+        const unsigned char* q = p;
+        const std::size_t skip = static_cast<std::size_t>(counts[5]) +
+                                 static_cast<std::size_t>(counts[2]) * 12 +
+                                 static_cast<std::size_t>(counts[1]) +
+                                 static_cast<std::size_t>(counts[0]);
+        if (static_cast<std::size_t>(end - q) >= skip) {
+            q += skip;
+            if (q < end && *q == '\n') {
+                ++q;
+                const unsigned char* const footer_begin = q;
+                while (q < end && *q != '\n') ++q;
+                if (q > footer_begin) {
+                    data.posix_tz = parse_posix_tz(std::string(
+                        reinterpret_cast<const char*>(footer_begin),
+                        reinterpret_cast<const char*>(q)));
+                }
+            }
+        }
+    }
     if (data.types.empty()) return std::nullopt;
     return data;
 }
 
 int64_t offset_at(const TzifData& tz, int64_t epoch) {
+    // Past the last explicit transition, TZif v2+ files carry recurring
+    // rules in the POSIX footer; applying them keeps future DST dates on
+    // the correct offset instead of reusing the final transition type.
+    if (tz.posix_tz && tz.posix_tz->has_dst && tz.posix_tz->has_rules &&
+        !tz.transitions.empty() && epoch > tz.transitions.back()) {
+        if (auto off = posix_offset_at(*tz.posix_tz, epoch)) return *off;
+    }
     if (tz.transitions.empty() || tz.type_indexes.empty()) {
         return tz.types.front().gmtoff;
     }
@@ -152,6 +328,105 @@ int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
     const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
     const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     return era * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+bool is_leap_year_for_posix(int64_t y) {
+    return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+}
+
+int days_in_month_for_posix(int64_t y, unsigned m) {
+    static constexpr int kDays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    return kDays[m - 1] + (m == 2 && is_leap_year_for_posix(y) ? 1 : 0);
+}
+
+struct CivilDate {
+    int64_t year = 0;
+    unsigned month = 1;
+    unsigned day = 1;
+};
+
+// Inverse of days_from_civil (Hinnant's algorithm).
+CivilDate civil_from_days(int64_t z) {
+    z += 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t y = static_cast<int64_t>(yoe) + era * 400;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    const unsigned d = doy - (153 * mp + 2) / 5 + 1;
+    const unsigned m = mp < 10 ? mp + 3 : mp - 9;
+    y += m <= 2;
+    return CivilDate{y, m, d};
+}
+
+unsigned weekday_sunday0(int64_t days) {
+    int64_t w = (days + 4) % 7;  // 1970-01-01 was a Thursday
+    if (w < 0) w += 7;
+    return static_cast<unsigned>(w);
+}
+
+// Naive wall-clock epoch (seconds) of a rule in the given year.
+int64_t posix_rule_wall_epoch(int64_t year, const PosixRule& rule) {
+    int64_t days = 0;
+    switch (rule.kind) {
+        case PosixRule::Kind::MonthWeekDow: {
+            const int64_t first = days_from_civil(year, static_cast<unsigned>(rule.month), 1);
+            int day = 1 + static_cast<int>((static_cast<unsigned>(rule.dow) + 7 -
+                                            weekday_sunday0(first)) %
+                                           7) +
+                      (rule.week - 1) * 7;
+            if (day > days_in_month_for_posix(year, static_cast<unsigned>(rule.month))) {
+                day -= 7;  // week 5 = last occurrence of the weekday
+            }
+            days = days_from_civil(year, static_cast<unsigned>(rule.month),
+                                   static_cast<unsigned>(day));
+            break;
+        }
+        case PosixRule::Kind::JulianNoLeap:
+            // Jn never counts Feb 29: in leap years, Jn for n >= 60 falls
+            // one day later than the zero-based count.
+            days = days_from_civil(year, 1, 1) + (rule.day_of_year - 1) +
+                   (is_leap_year_for_posix(year) && rule.day_of_year >= 60 ? 1 : 0);
+            break;
+        case PosixRule::Kind::JulianZeroBased:
+            days = days_from_civil(year, 1, 1) + rule.day_of_year;
+            break;
+    }
+    return days * 86400 + rule.time_sec;
+}
+
+std::optional<int64_t> posix_offset_at(const PosixTz& tz, int64_t epoch) {
+    if (!tz.has_dst) return tz.std_gmtoff;
+    if (!tz.has_rules) return std::nullopt;
+    const int64_t epoch_days =
+        epoch >= 0 ? epoch / 86400 : -((-epoch + 86399) / 86400);
+    const int64_t year = civil_from_days(epoch_days).year;
+    struct Event {
+        int64_t utc = 0;
+        int64_t offset_after = 0;
+        bool is_start = false;
+    };
+    std::vector<Event> events;
+    events.reserve(6);
+    // Adjacent years cover southern-hemisphere zones whose DST season
+    // spans the year boundary (start month after end month).
+    for (int64_t y = year - 1; y <= year + 1; ++y) {
+        events.push_back(Event{posix_rule_wall_epoch(y, tz.start) - tz.std_gmtoff,
+                               tz.dst_gmtoff, true});
+        events.push_back(Event{posix_rule_wall_epoch(y, tz.end) - tz.dst_gmtoff,
+                               tz.std_gmtoff, false});
+    }
+    std::sort(events.begin(), events.end(),
+              [](const Event& a, const Event& b) { return a.utc < b.utc; });
+    std::optional<int64_t> result;
+    for (const Event& e : events) {
+        if (e.utc > epoch) break;
+        result = e.offset_after;
+    }
+    if (result) return result;
+    const Event& first = events.front();
+    return first.is_start ? tz.std_gmtoff : tz.dst_gmtoff;
 }
 
 std::filesystem::path zone_file_path(const std::string& zone) {
@@ -306,6 +581,29 @@ bool key_has(const std::string& key, const std::string& needle) {
     return contains_ci(key, needle);
 }
 
+// First alphabetic character (uppercased) of a hemisphere-ref string such
+// as GPSLatitudeRef ("S") / GPSLongitudeRef ("W"); nullopt when absent.
+std::optional<char> json_ref_char(const nlohmann::json& obj, const char* key) {
+    if (!obj.is_object() || !obj.contains(key)) return std::nullopt;
+    auto s = json_string(obj.at(key));
+    if (!s) return std::nullopt;
+    for (char c : *s) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (std::isalpha(uc)) return static_cast<char>(std::toupper(uc));
+    }
+    return std::nullopt;
+}
+
+// EXIF GPS coordinates are unsigned magnitudes; GPSLatitudeRef (N/S) and
+// GPSLongitudeRef (E/W) carry the hemisphere. Apply the ref to a numeric
+// value (S/W -> negative). With no ref, keep any sign already present.
+double apply_hemisphere_ref(double value, std::optional<char> ref) {
+    if (!ref) return value;
+    if (*ref == 'S' || *ref == 'W') return -std::fabs(value);
+    if (*ref == 'N' || *ref == 'E') return std::fabs(value);
+    return value;
+}
+
 }  // namespace
 
 std::optional<GeoCoordinates> find_geo_coordinates(const nlohmann::json& exif,
@@ -316,29 +614,28 @@ std::optional<GeoCoordinates> find_geo_coordinates(const nlohmann::json& exif,
     };
 
     if (exif.is_object()) {
-        // 1) Numeric GPSLatitude/GPSLongitude (signed degrees, exiftool -n).
+        const auto lat_ref = json_ref_char(exif, "GPSLatitudeRef");
+        const auto lon_ref = json_ref_char(exif, "GPSLongitudeRef");
+        // 1) Numeric GPSLatitude/GPSLongitude (degrees, exiftool -n). The
+        //    values are unsigned magnitudes with the hemisphere in the
+        //    separate refs above, so apply them (S/W -> negative) instead
+        //    of returning the magnitude as a northern/eastern coordinate.
         if (exif.contains("GPSLatitude") && exif.contains("GPSLongitude")) {
             if (auto lat = json_number(exif["GPSLatitude"]),
                 lon = json_number(exif["GPSLongitude"]); lat && lon) {
-                if (auto c = try_pair(*lat, *lon)) return c;
+                if (auto c = try_pair(apply_hemisphere_ref(*lat, lat_ref),
+                                      apply_hemisphere_ref(*lon, lon_ref))) {
+                    return c;
+                }
             }
         }
         // 2) DMS strings + hemisphere refs.
         if (exif.contains("GPSLatitude") && exif.contains("GPSLongitude")) {
             auto lat_s = json_string(exif["GPSLatitude"]);
             auto lon_s = json_string(exif["GPSLongitude"]);
-            char lat_ref = 'N', lon_ref = 'E';
-            if (exif.contains("GPSLatitudeRef") && exif["GPSLatitudeRef"].is_string() &&
-                !exif["GPSLatitudeRef"].get<std::string>().empty()) {
-                lat_ref = exif["GPSLatitudeRef"].get<std::string>().front();
-            }
-            if (exif.contains("GPSLongitudeRef") && exif["GPSLongitudeRef"].is_string() &&
-                !exif["GPSLongitudeRef"].get<std::string>().empty()) {
-                lon_ref = exif["GPSLongitudeRef"].get<std::string>().front();
-            }
             if (lat_s && lon_s) {
-                auto lat = parse_coordinate_with_ref(*lat_s, lat_ref);
-                auto lon = parse_coordinate_with_ref(*lon_s, lon_ref);
+                auto lat = parse_coordinate_with_ref(*lat_s, lat_ref.value_or('N'));
+                auto lon = parse_coordinate_with_ref(*lon_s, lon_ref.value_or('E'));
                 if (lat && lon) {
                     if (auto c = try_pair(*lat, *lon)) return c;
                 }
