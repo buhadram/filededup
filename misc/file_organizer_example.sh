@@ -14,8 +14,7 @@ REVIEW_ROOT="${REVIEW_ROOT:-File_Review}"
 file_organizer --db "${DB}" \
     --review-root "${REVIEW_ROOT}" \
     --dry-run \
-    --log-level debug \
-    --log-file /tmp/organize_preview.log
+    --log-level debug
 
-# Inspect File_Review/ and the log, then uncomment to move for real:
+# Inspect File_Review/, then uncomment to move for real:
 # file_organizer --db "${DB}" --review-root "${REVIEW_ROOT}"

@@ -1,7 +1,5 @@
 #pragma once
 
-#include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -19,6 +17,12 @@ enum class LogLevel {
 std::optional<LogLevel> parse_log_level(std::string_view text);
 std::string_view log_level_name(LogLevel level);
 
+// Terminal logger: one compact JSON object per line (JSON Lines) on
+// stderr, e.g.
+//   {"ts":"2026-12-31T08:03:01Z","level":"WARN","logger":"file_renamer.renamer","msg":"Failed writing suggestions file","path":"/tmp/a b.json"}
+// The "logger" field is "<app>.<component>" when an app name is set
+// (see set_app_name), otherwise just the component. There is no log
+// file sink: capture output externally (redirection or `tee`).
 class Logger {
 public:
     Logger() = default;
@@ -26,12 +30,12 @@ public:
     void set_level(LogLevel level);
     LogLevel level() const;
 
+    void set_app_name(std::string_view app_name);
+    std::string app_name() const;
+
     void set_stderr_enabled(bool enabled);
     bool stderr_enabled() const;
 
-    // Opens a log file in append mode (creating parent directories if needed).
-    // Passing an empty path closes any active log file.
-    bool set_file(const std::filesystem::path& path, std::string* error_out = nullptr);
     void flush();
 
     void log(LogLevel level, std::string_view component, std::string_view message);
@@ -44,7 +48,7 @@ private:
     mutable std::mutex mutex_;
     LogLevel level_ = LogLevel::Info;
     bool stderr_enabled_ = true;
-    std::ofstream file_;
+    std::string app_name_;
 };
 
 }  // namespace filededup

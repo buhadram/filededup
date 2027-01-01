@@ -44,7 +44,6 @@ struct ScannerConfig {
     std::string progress_file;
     std::string workflow_id;
     LogLevel log_level = LogLevel::Info;
-    std::string log_file;
 };
 
 // Loads scanner settings from a JSON configuration file into `config`.

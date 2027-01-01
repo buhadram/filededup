@@ -597,7 +597,6 @@ void print_usage() {
         << "  --store-raw-metadata     Persist raw ExifTool/ffprobe JSON in LMDB metadata_raw DBI\n"
         << "  --no-geo-timezone        Do not resolve timezones from GPS/geolocation metadata\n"
         << "  --log-level <level>      Log level: debug|info|warn|error (default: info)\n"
-        << "  --log-file <path>        Append logs to file\n"
         << "  -h, --help               Show this help message\n"
         << "\n"
         << "Note: Full SHA-256 hashing is mandatory for every completed metadata record.\n";
@@ -617,7 +616,6 @@ int main(int argc, char** argv) {
     bool store_raw_metadata = false;
     bool no_geo_timezone = false;
     filededup::LogLevel log_level = filededup::LogLevel::Info;
-    std::string log_file;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -673,9 +671,6 @@ int main(int argc, char** argv) {
                 return 2;
             }
             log_level = *parsed;
-        } else if (a == "--log-file") {
-            if (i + 1 >= argc) { std::cerr << "Missing value for --log-file\n"; return 2; }
-            log_file = argv[++i];
         } else {
             std::cerr << "Unknown argument: " << a << "\n";
             return 2;
@@ -683,14 +678,8 @@ int main(int argc, char** argv) {
     }
 
     filededup::Logger logger;
+    logger.set_app_name("metadata_extractor");
     logger.set_level(log_level);
-    if (!log_file.empty()) {
-        std::string log_err;
-        if (!logger.set_file(log_file, &log_err)) {
-            std::cerr << log_err << "\n";
-            return 2;
-        }
-    }
 
     std::shared_ptr<filededup::GeoTimezoneResolver> geo_resolver;
     if (!no_geo_timezone) {

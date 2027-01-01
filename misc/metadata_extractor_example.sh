@@ -21,5 +21,4 @@ metadata_extractor --db "${DB}" \
 metadata_extractor --db "${DB}" \
     --threads "${THREADS}" \
     --store-raw-metadata \
-    --log-level info \
-    --log-file /tmp/metadata_extract.log
+    --log-level info

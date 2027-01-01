@@ -62,7 +62,7 @@ Purpose: recursively scan configured directories and create a file inventory.
 - **Pattern semantics:** Exclude patterns match filenames and `/`-separated relative paths and prune matching directory subtrees. Include patterns apply only to files and never prune directories; an empty `include_patterns` array includes every non-excluded file. `cache` prunes a directory named `cache`, while `cache/*` only matches entries below it.
 - **Default lookup and legacy key:** With no `--config`, the scanner loads `${HOME}/.config/filededup/settings.json`, then the installed settings file resolved relative to the executable (`<installation root>/etc/filededup/settings.json`, default `/usr/local/etc/filededup/settings.json`; the configure-time `${CMAKE_INSTALL_FULL_SYSCONFDIR}/filededup/settings.json` is a fallback), then built-in defaults if neither file exists; a candidate that exists but is malformed exits `2` without falling through. If `HOME` is unset or empty, the user candidate is skipped. The obsolete `"ignore_eadir"` key is no longer read; if present, the scanner logs a warning and `@eaDir` is excluded only when it appears in `exclude_patterns`.
 - **Shared traversal policy:** Use the compiled `PatternMatcher` from `core/config` rather than hardcoding separate `@eaDir` or pattern-matching logic in new directory walkers.
-- **Logging:** Record the loaded config source and effective `exclude_patterns`/`include_patterns` counts in the scanner startup log, and log pruned/excluded paths at `debug` level.
+- **Logging:** Record the loaded config source and effective `exclude_patterns`/`include_patterns` counts in the scanner startup log, and log pruned/excluded paths at `debug` level, using the shared one-line terminal JSON-lines format (§6.1).
 
 #### Network-mounted filesystem optimization & stale-handle handling (CIFS/SMB, NFS)
 
@@ -579,10 +579,44 @@ The renamer should be independently executable and may reuse scanner and metadat
 | Metadata | ExifTool subprocess batches (`third_party/cpp_exiftool` is vendored but not built; extraction shells out to the system `exiftool`) |
 | Video/audio analysis | FFmpeg / FFprobe subprocesses for probing, frame extraction, and audio fingerprints |
 | Parallel processing | `std::thread` pools (`parallel_for`), bounded by per-tool `--threads` |
-| Logging | In-tree logger (`core/logger.*`) |
+| Logging | In-tree logger (`core/logger.*`) writing the shared terminal JSON-lines format (§6.1) |
 | Testing | GoogleTest via CTest |
 | Optional GUI | Qt6 (future; not implemented) |
 | Configuration | JSON (`config/*.json`) |
+
+### 6.1 Shared Logging Format (JSON Lines, one event per line)
+
+Every tool logs human-readable events to the terminal console by default — no flag is required to enable logging. Each log event is exactly one compact JSON object on a single line (JSON Lines / NDJSON).
+
+**Record fields.** Every log record is a JSON object with these mandatory fields, in this order:
+
+1. `ts` — ISO 8601 UTC timestamp string (`YYYY-MM-DDTHH:MM:SSZ`, e.g. `"2026-12-31T08:03:01Z"`), always `Z`, never local wall time or a bare date. No fractional-second part is emitted.
+2. `level` — uppercase severity: `"DEBUG"`, `"INFO"`, `"WARN"`, or `"ERROR"`.
+3. `logger` — application-name field (`<tool>[.<component>]`) identifying the emitter, e.g. `"filededup.scanner"`, `"duplicate_detector"`, `"file_renamer.renamer"`, `"reporter"`.
+4. `msg` — the event text string.
+
+Additional tool-specific fields follow the mandatory four, as JSON values (strings, numbers, booleans, null, objects, or arrays) under lowercase `snake_case` field names (`[a-z][a-z0-9_]*`). JSON encoding handles all escaping (spaces, `=`, quotes, backslashes); no manual logfmt-style quoting is performed. The reserved keys `ts`, `level`, `logger`, and `msg` must not be reused for payload fields.
+
+Example lines:
+
+```text
+{"ts":"2026-12-31T08:02:47Z","level":"INFO","logger":"filededup.scanner","msg":"Starting scan","roots":2,"threads":"auto"}
+{"ts":"2026-12-31T08:02:47Z","level":"DEBUG","logger":"filededup.scanner","msg":"Scanning file: /mnt/synonas/photos/2019 trip/IMG_1.JPG"}
+{"ts":"2026-12-31T08:03:01Z","level":"WARN","logger":"file_renamer.renamer","msg":"Failed writing suggestions file","path":"/tmp/a b.json"}
+{"ts":"2026-12-31T08:03:07Z","level":"ERROR","logger":"metadata_extractor","msg":"exiftool failed","file_id":42,"stage":"metadata"}
+```
+
+**Complex structures.** Because the log format is JSON, structured data (objects, arrays, or multiple typed sub-values) is logged as additional fields of the same record — no second encoding is needed:
+
+```text
+{"ts":"2026-12-31T08:03:07Z","level":"INFO","logger":"reporter","msg":"summary","files_scanned":25000,"exact_groups":350,"zero_files":45}
+```
+
+Nested/multi-line decorative output (ASCII box summaries, tables) is reserved for explicit report commands (`reporter`), never emitted through the logger.
+
+**Levels.** Severity order `debug < info < warn < error` with a default terminal threshold of `info` (`debug` lines are hidden unless `--log-level debug` is given). `--log-level <level>` remains available to filter the default console stream but is never required to produce log output. There is no `--log-file` option: the terminal is the only log sink, and users capture or share logs externally with shell redirection or `tee` (e.g. `filededup … 2>&1 | tee scan.log`).
+
+**Determinism.** Timestamps are generated from a UTC wall clock at emission time; ordering of lines from different threads/processes is not guaranteed, so each line remains self-describing (no cross-line context).
 
 Keep the core engine independent of the GUI so it can support CLI use, scheduled batch jobs, and a future Qt6 interface.
 
@@ -682,6 +716,10 @@ On Synology NAS DSM volumes, `@eaDir` subdirectories contain system-managed thum
 ### I. Handle network-mounted filesystems (CIFS/NFS) safely and avoid stale state
 
 When scanning CIFS/SMB or NFS mounts, keep the LMDB catalog on local storage, recover from transient `ESTALE` errors with bounded retries (including a mount-outage circuit breaker), use remount-safe `(path, size_bytes, mtime_ns)` incremental diffing when `device_id`/inodes are not stable across remounts, and abort cleanly without falsely marking unreachable files as deleted. Implemented today: `statx` retry, single `statx` per candidate file via the existing traversal, batched commits after traversal/diff, and network-aware hashing limits. Deferred (see §3.1): `d_type` pre-filtering, per-directory reopen-and-retry, and streaming mid-traversal commits.
+
+### J. Log to the terminal by default with one event per line
+
+Logging is on by default and written to the terminal console; no flag enables it. Each event is one self-contained line in the shared format defined in **§6.1 Shared Logging Format**: a single compact JSON object with `ts` (ISO 8601 UTC, no fractional seconds), `level`, `logger`, and `msg` fields, plus optional tool-specific JSON fields (structured records are nested JSON values in the same object). `--log-level` only filters the default console stream and is never required for logging to occur; there is no `--log-file` option — capture or share logs externally with shell redirection or `tee`.
 
 ## 10. Recommended Initial Implementation Scope
 

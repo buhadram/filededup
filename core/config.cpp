@@ -202,12 +202,6 @@ bool load_scanner_config(const std::filesystem::path& path,
         }
         config.log_level = *parsed;
     }
-    if (doc.contains("log_file")) {
-        if (!doc.at("log_file").is_string()) {
-            return fail("Config field 'log_file' must be a string");
-        }
-        config.log_file = doc.at("log_file").get<std::string>();
-    }
 
     return true;
 }

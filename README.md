@@ -460,7 +460,7 @@ Then `./build/filescanner /mnt/synonas/photo --db filededup.lmdb` works the same
 - `--threads <N>` — local-file hashing workers (`N >= 1`; default: auto = `max(1, CPU threads - 1)`, configured with `"threads": 0` in `settings.json`); network files always use one worker
 - `--workflow-id <id>` — override generated workflow identifier
 - `--log-level <debug|info|warn|error>` — log verbosity (default: `info`; `debug` additionally logs every directory entered and file scanned/hashed, and info level logs a progress line every 10,000 files)
-- `--log-file <path>` — append structured logs to file
+- Logs are written to stderr as one JSON object per line by default; capture them with shell redirection or `tee` to save/share (there is no `--log-file` option)
 
 In LMDB mode, scans perform incremental `(device_id, inode, size_bytes, mtime_ns)` diffing to skip unchanged files, reset modified files to `pending`, and update moved/renamed paths while preserving `file_id`.
 
@@ -507,7 +507,7 @@ Include/exclude rules live in `settings.json`. A minimal copy-paste fragment:
 - `--max-batches <N>` — stop after N batches for resumable runs (`0` = unlimited)
 - `--store-raw-metadata` — store raw ExifTool/`ffprobe` JSON in LMDB `metadata_raw` (off by default)
 - `--no-geo-timezone` — do not resolve timezones from GPS/geolocation metadata (coordinates are still recorded)
-- `--log-level <debug|info|warn|error>` / `--log-file <path>`
+- `--log-level <debug|info|warn|error>`
 
 Full SHA-256 hashing is mandatory for every completed metadata record (there is no `--no-hash` flag); hash failures are recorded explicitly as errors and never marked `done`.
 
@@ -574,15 +574,15 @@ In LMDB mode, duplicate detection uses `by_size` buckets, cached partial/full SH
 ### 5. File Organizer (`build/file_organizer`)
 
 ```bash
-./build/file_organizer [--storage lmdb|json] [--db filededup.lmdb] [--review-root File_Review] [--dry-run] [--inventory file_inventory.json] [--recommendations duplicate_recommendations.json] [--output file_operations.json] [--log-level debug|info|warn|error] [--log-file <path>]
+./build/file_organizer [--storage lmdb|json] [--db filededup.lmdb] [--review-root File_Review] [--dry-run] [--inventory file_inventory.json] [--recommendations duplicate_recommendations.json] [--output file_operations.json] [--log-level debug|info|warn|error]
 ```
 
-In LMDB mode, `file_organizer` reconciles pending durable `intent` operations on startup, verifies source/destination identity, refuses occupied conflicting destinations, and atomically updates catalog paths and operation status. Like the other tools, it accepts `--log-level` (default `info`) and `--log-file <path>` to append structured logs (component `organizer`) to a file; failed moves are logged as errors and per-file planned/moved operations at `debug` level.
+In LMDB mode, `file_organizer` reconciles pending durable `intent` operations on startup, verifies source/destination identity, refuses occupied conflicting destinations, and atomically updates catalog paths and operation status. Like the other tools, it accepts `--log-level` (default `info`) and logs JSON lines to stderr (component `organizer`); failed moves are logged as errors and per-file planned/moved operations at `debug` level.
 
 ### 6. File Renamer (`build/file_renamer`)
 
 ```bash
-./build/file_renamer [--storage lmdb|json] [--db filededup.lmdb] [--date-source embedded|filesystem-created|filesystem-modified] [--lowercase] [--dry-run] [--suggestions rename_suggestions.json] [--input file_inventory.json] [--metadata file_metadata.json] [--output rename_operations.json] [--fill-date-from-filename] [--no-rename] [--progress-file <path>] [--log-level debug|info|warn|error] [--log-file <path>]
+./build/file_renamer [--storage lmdb|json] [--db filededup.lmdb] [--date-source embedded|filesystem-created|filesystem-modified] [--lowercase] [--dry-run] [--suggestions rename_suggestions.json] [--input file_inventory.json] [--metadata file_metadata.json] [--output rename_operations.json] [--fill-date-from-filename] [--no-rename] [--progress-file <path>] [--log-level debug|info|warn|error]
 ```
 
 Renamed filenames always place the formatted timestamp first (`YYYY-MM-DD_HH-MM-SS`, plus `-FF` 2-digit subseconds when present in a matching filename timestamp), followed by any non-date tokens in their original order. Timestamps always use a 24-hour clock with zero-padded components, and are validated as real calendar dates/times (month lengths and leap years included; hour 0–23, minute/second 0–59) plus any detected timezone offset (−12:00…+14:00) — invalid values are treated as "no usable date" (suggestion entry) instead of being written into a filename. When the metadata carries a detected UTC offset — an explicit embedded offset, or one derived offline from GPS/geolocation metadata via IANA `tzdata` (see `filededup` development plan §3.2) — a suffix is appended after the seconds: `_P7` for `+07:00`, `_N5-30` for `-05:30`, `_P0` for `Z`/`+00:00` (e.g. `2026-12-13 23:25:59 +7` → `2026-12-13_23-25-59_P7_...`); no suffix is added when no offset was detected; pass `--no-geo-timezone` to disable geolocation-derived suffixes. Only **full** timestamps (year, month, day, hour, minute, second — e.g. `YYYYMMDD_HHMMSS`, `YYYY-MM-DD_HH-MM-SS`, `YYYYMMDDHHMMSS`) are recognized as filename timestamps; partial numbers such as 4-digit tokens (`IMG_2024_ISO.JPG`, where `2024` may be a camera sequence number) or date-only tokens never count as timestamps:

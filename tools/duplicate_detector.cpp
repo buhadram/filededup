@@ -176,6 +176,7 @@ int main(int argc, char** argv) {
     }
 
     filededup::Logger logger;
+    logger.set_app_name("duplicate_detector");
     filededup::ProgressWriter progress(progress_path, "duplicate_detector",
                                        filededup::generate_workflow_id(), logger);
     auto set_stage = [&](const std::string& status, const std::string& stage) {

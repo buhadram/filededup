@@ -430,7 +430,6 @@ void print_usage(const char* argv0 = nullptr) {
         << "  --threads <N>            Local-file hashing workers; network files use 1 (default: auto = CPU threads - 1)\n"
         << "  --workflow-id <id>       Override generated workflow identifier\n"
         << "  --log-level <level>      Log level: debug|info|warn|error (default: info)\n"
-        << "  --log-file <path>        Append logs to file\n"
         << "  -h, --help               Show this help message\n";
 }
 
@@ -737,12 +736,6 @@ int main(int argc, char** argv) {
                 return 2;
             }
             config.log_level = *parsed;
-        } else if (arg == "--log-file") {
-            if (i + 1 >= argc) {
-                std::cerr << "Missing value for --log-file\n";
-                return 2;
-            }
-            config.log_file = argv[++i];
         } else if (!arg.empty() && arg[0] == '-') {
             std::cerr << "Unknown argument: " << arg << "\n";
             return 2;
@@ -773,15 +766,9 @@ int main(int argc, char** argv) {
     }
 
     filededup::Logger logger;
+    logger.set_app_name("filededup");
     logger.set_level(config.log_level);
     const bool debug_logging = config.log_level == filededup::LogLevel::Debug;
-    if (!config.log_file.empty()) {
-        std::string log_err;
-        if (!logger.set_file(config.log_file, &log_err)) {
-            std::cerr << log_err << "\n";
-            return 2;
-        }
-    }
     if (saw_legacy_ignore_eadir) {
         logger.warn("scanner", "Config key 'ignore_eadir' is obsolete and ignored; "
                                "@eaDir is excluded only when it appears in exclude_patterns");

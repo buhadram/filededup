@@ -98,8 +98,7 @@ filededup "${FULLPATH}" \
     --db "${LMDBFILE}" \
     "${SCAN_CFG_ARGS[@]}" \
     --threads "${THREADS}" \
-    --log-level debug \
-    --log-file "${LOG_DIR}/filededup.log"
+    --log-level debug
 
 if [[ "${RUN_BENCH:-0}" == "1" ]]; then
     benchmark_catalog \
@@ -163,9 +162,8 @@ file_renamer \
     --lowercase \
     --fill-date-from-filename \
     --suggestions "${SUGGESTION_JSON}" \
-    --log-level debug \
-    --log-file "${LOG_DIR}/renamer.log"
+    --log-level debug
 
 echo
-echo "Logs saved in: ${LOG_DIR}"
+echo "Progress saved in: ${LOG_DIR}"
 

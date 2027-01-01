@@ -1,6 +1,5 @@
 #include "logger.hpp"
 
-#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <ctime>
@@ -25,6 +24,34 @@ std::string to_lower_ascii(std::string_view text) {
     out.reserve(text.size());
     for (char ch : text) {
         out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
+}
+
+std::string json_escape(std::string_view text) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(text.size() + 8);
+    for (char ch : text) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out += "\\u00";
+                    out.push_back(kHex[(c >> 4) & 0x0f]);
+                    out.push_back(kHex[c & 0x0f]);
+                } else {
+                    out.push_back(ch);
+                }
+                break;
+        }
     }
     return out;
 }
@@ -64,6 +91,16 @@ LogLevel Logger::level() const {
     return level_;
 }
 
+void Logger::set_app_name(std::string_view app_name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    app_name_ = std::string(app_name);
+}
+
+std::string Logger::app_name() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return app_name_;
+}
+
 void Logger::set_stderr_enabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     stderr_enabled_ = enabled;
@@ -74,41 +111,8 @@ bool Logger::stderr_enabled() const {
     return stderr_enabled_;
 }
 
-bool Logger::set_file(const std::filesystem::path& path, std::string* error_out) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (file_.is_open()) {
-        file_.flush();
-        file_.close();
-    }
-    if (path.empty()) {
-        return true;
-    }
-    if (path.has_parent_path()) {
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (ec) {
-            if (error_out) {
-                *error_out = "Failed to create log directory '" +
-                             path.parent_path().string() + "': " + ec.message();
-            }
-            return false;
-        }
-    }
-    file_.open(path, std::ios::out | std::ios::app);
-    if (!file_.is_open()) {
-        if (error_out) {
-            *error_out = "Failed to open log file '" + path.string() + "'";
-        }
-        return false;
-    }
-    return true;
-}
-
 void Logger::flush() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (file_.is_open()) {
-        file_.flush();
-    }
     if (stderr_enabled_) {
         std::cerr.flush();
     }
@@ -119,15 +123,20 @@ void Logger::log(LogLevel level, std::string_view component, std::string_view me
     if (static_cast<int>(level) < static_cast<int>(level_)) {
         return;
     }
-    const std::string line = "[" + format_log_timestamp() + "] [" +
-                             std::string(log_level_name(level)) + "] [" +
-                             std::string(component) + "] " + std::string(message) + "\n";
+    std::string logger_name;
+    if (!app_name_.empty() && !component.empty()) {
+        logger_name = app_name_ + "." + std::string(component);
+    } else if (!app_name_.empty()) {
+        logger_name = app_name_;
+    } else {
+        logger_name = std::string(component);
+    }
+    const std::string line = "{\"ts\":\"" + format_log_timestamp() +
+                             "\",\"level\":\"" + std::string(log_level_name(level)) +
+                             "\",\"logger\":\"" + json_escape(logger_name) +
+                             "\",\"msg\":\"" + json_escape(message) + "\"}\n";
     if (stderr_enabled_) {
         std::cerr << line;
-    }
-    if (file_.is_open()) {
-        file_ << line;
-        file_.flush();
     }
 }
 

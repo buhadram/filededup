@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -322,26 +324,26 @@ TEST_F(FileDedupCliTest, ConfigAndSchemaFilesAreValidJson) {
     }
 }
 
-TEST_F(FileDedupCliTest, LoggerFiltersLevelsAndWritesFile) {
-    const fs::path log_path = temp_dir / "logs" / "scanner.log";
+TEST_F(FileDedupCliTest, LoggerFiltersLevelsAndWritesJsonLines) {
     filededup::Logger logger;
-    logger.set_stderr_enabled(false);
     logger.set_level(filededup::LogLevel::Warn);
-    std::string error;
-    ASSERT_TRUE(logger.set_file(log_path, &error)) << error;
 
+    std::ostringstream capture;
+    std::streambuf* old_buf = std::cerr.rdbuf(capture.rdbuf());
     logger.debug("test", "debug hidden");
     logger.info("test", "info hidden");
     logger.warn("test", "warn visible");
     logger.error("test", "error visible");
     logger.flush();
+    std::cerr.rdbuf(old_buf);
 
-    std::ifstream ifs(log_path);
-    const std::string text((std::istreambuf_iterator<char>(ifs)), {});
+    const std::string text = capture.str();
     EXPECT_EQ(text.find("debug hidden"), std::string::npos);
     EXPECT_EQ(text.find("info hidden"), std::string::npos);
-    EXPECT_NE(text.find("[WARN] [test] warn visible"), std::string::npos);
-    EXPECT_NE(text.find("[ERROR] [test] error visible"), std::string::npos);
+    EXPECT_NE(text.find("\"level\":\"WARN\",\"logger\":\"test\",\"msg\":\"warn visible\""),
+              std::string::npos);
+    EXPECT_NE(text.find("\"level\":\"ERROR\",\"logger\":\"test\",\"msg\":\"error visible\""),
+              std::string::npos);
 
     EXPECT_EQ(filededup::parse_log_level("DEBUG"), filededup::LogLevel::Debug);
     EXPECT_EQ(filededup::parse_log_level("warning"), filededup::LogLevel::Warn);
@@ -375,8 +377,7 @@ TEST_F(FileDedupCliTest, GlobMatchingAndConfigLoading) {
             {"follow_symlinks", false},
             {"compute_hash", true},
             {"threads", 2},
-            {"log_level", "debug"},
-            {"log_file", (temp_dir / "cfg.log").string()}
+            {"log_level", "debug"}
         }.dump(2);
     }
 
@@ -700,7 +701,7 @@ TEST_F(FileDedupCliTest, ScannerEmitsValidatedInventoryWithMetadataExcludeInclud
         " --output " + shell_quote(output.string()) +
         " --threads 2" +
         " --workflow-id wf-phase1" +
-        " --log-file " + shell_quote(log_file.string());
+        " 2> " + shell_quote(log_file.string());
     ASSERT_EQ(std::system(cmd.c_str()), 0);
 
     json manifest;
@@ -963,7 +964,7 @@ TEST_F(FileDedupCliTest, ScannerAutoLoadsHomeConfigAndPositionalRootsOverrideIt)
         shell_quote(home.string()) + " " + shell_quote(FILEDEDUP_EXECUTABLE) + " " +
         shell_quote(root.string()) +
         " --storage json --output " + shell_quote(output.string()) +
-        " --log-file " + shell_quote(log_file.string());
+        " 2> " + shell_quote(log_file.string());
     ASSERT_EQ(std::system(cmd.c_str()), 0);
 
     json manifest;
@@ -1078,7 +1079,7 @@ TEST_F(FileDedupCliTest, ScannerResolvesInstalledSettingsFromRelocatedPrefix) {
     const std::string cmd = "env HOME=" + shell_quote(home.string()) + " " +
         shell_quote(relocated_exe.string()) + " " + shell_quote(root.string()) +
         " --storage json --output " + shell_quote(output.string()) +
-        " --log-file " + shell_quote(log_file.string());
+        " 2> " + shell_quote(log_file.string());
     ASSERT_EQ(std::system(cmd.c_str()), 0);
 
     json manifest;
@@ -1266,7 +1267,7 @@ TEST_F(FileDedupCliTest, ScannerLegacyIgnoreEadirLogsWarningAndDoesNotProtectEad
         " " + shell_quote(root.string()) +
         " --storage json --config " + shell_quote(cfg.string()) +
         " --output " + shell_quote(output.string()) +
-        " --log-file " + shell_quote(log_file.string());
+        " 2> " + shell_quote(log_file.string());
     ASSERT_EQ(std::system(cmd.c_str()), 0);
 
     json manifest;
@@ -1276,7 +1277,7 @@ TEST_F(FileDedupCliTest, ScannerLegacyIgnoreEadirLogsWarningAndDoesNotProtectEad
 
     std::ifstream log_stream(log_file);
     const std::string log_text((std::istreambuf_iterator<char>(log_stream)), {});
-    EXPECT_NE(log_text.find("[WARN] [scanner]"), std::string::npos);
+    EXPECT_NE(log_text.find("\"level\":\"WARN\",\"logger\":\"filededup.scanner\""), std::string::npos);
     EXPECT_NE(log_text.find("ignore_eadir"), std::string::npos);
 }
 
@@ -1331,7 +1332,7 @@ TEST_F(FileDedupCliTest, ScannerReportsNetworkAndLocalHashConcurrency) {
             " --config " + shell_quote(cfg.string()) +
             " --storage json --network-fs " + mode +
             " --threads 4 --output " + shell_quote(output.string()) +
-            " --log-file " + shell_quote(log.string());
+            " 2> " + shell_quote(log.string());
         EXPECT_EQ(std::system(cmd.c_str()), 0);
 
         std::ifstream log_stream(log);
@@ -1412,7 +1413,7 @@ TEST_F(FileDedupCliTest, ScannerAutoThreadsDefaultAndExplicitOverride) {
         " " + shell_quote(root.string()) +
         " --storage json --config " + shell_quote(cfg.string()) +
         " --output " + shell_quote(auto_output.string()) +
-        " --log-file " + shell_quote(auto_log.string());
+        " 2> " + shell_quote(auto_log.string());
     ASSERT_EQ(std::system(auto_cmd.c_str()), 0);
 
     std::ifstream auto_stream(auto_log);
@@ -1430,7 +1431,7 @@ TEST_F(FileDedupCliTest, ScannerAutoThreadsDefaultAndExplicitOverride) {
         " " + shell_quote(root.string()) +
         " --storage json --config " + shell_quote(cfg.string()) +
         " --threads 4 --output " + shell_quote(explicit_output.string()) +
-        " --log-file " + shell_quote(explicit_log.string());
+        " 2> " + shell_quote(explicit_log.string());
     ASSERT_EQ(std::system(explicit_cmd.c_str()), 0);
 
     std::ifstream explicit_stream(explicit_log);
@@ -1613,7 +1614,7 @@ TEST_F(FileDedupCliTest, LmdbScannerLimitsNetworkHashWorkers) {
     ASSERT_EQ(std::system((shell_quote(FILEDEDUP_EXECUTABLE) + " " +
                            shell_quote(root.string()) + " --db " + shell_quote(db.string()) +
                            " --config " + shell_quote(cfg.string()) +
-                           " --network-fs on --threads 4 --log-file " +
+                           " --network-fs on --threads 4 2> " +
                            shell_quote(log.string())).c_str()), 0);
 
     std::ifstream log_stream(log);
@@ -1984,7 +1985,7 @@ TEST_F(FileDedupCliTest, M3EndToEndDefaultLmdbWorkflowAndDisplayMetadata) {
     EXPECT_TRUE(store.check_integrity().ok);
 }
 
-TEST_F(FileDedupCliTest, OrganizerLogLevelAndLogFileFlags) {
+TEST_F(FileDedupCliTest, OrganizerLogLevelAndStderrFlags) {
     const fs::path db = temp_dir / "organizer_log.lmdb";
     const fs::path empty_file = temp_dir / "empty.txt";
     {
@@ -2006,11 +2007,12 @@ TEST_F(FileDedupCliTest, OrganizerLogLevelAndLogFileFlags) {
     }
 
     const fs::path log_file = temp_dir / "logs" / "organizer.log";
+    fs::create_directories(log_file.parent_path());
     const fs::path stdout_file = temp_dir / "organizer_stdout.txt";
     ASSERT_EQ(std::system((shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --db " +
                            shell_quote(db.string()) + " --review-root " +
                            shell_quote((temp_dir / "review").string()) +
-                           " --dry-run --log-level debug --log-file " +
+                           " --dry-run --log-level debug 2> " +
                            shell_quote(log_file.string()) + " > " +
                            shell_quote(stdout_file.string()))
                               .c_str()),
@@ -2021,7 +2023,7 @@ TEST_F(FileDedupCliTest, OrganizerLogLevelAndLogFileFlags) {
     {
         std::ifstream lfs(log_file);
         const std::string text((std::istreambuf_iterator<char>(lfs)), {});
-        EXPECT_NE(text.find("[organizer]"), std::string::npos);
+        EXPECT_NE(text.find("\"logger\":\"file_organizer.organizer\""), std::string::npos);
         EXPECT_NE(text.find("Starting organize"), std::string::npos);
         EXPECT_NE(text.find("Organize targets: duplicates=0 zero_byte=1"), std::string::npos);
         EXPECT_NE(text.find("planned: " + empty_file.string()), std::string::npos);
@@ -2037,8 +2039,8 @@ TEST_F(FileDedupCliTest, OrganizerLogLevelAndLogFileFlags) {
     const fs::path missing_log = temp_dir / "missing.log";
     const fs::path missing_db = temp_dir / "missing.lmdb";
     EXPECT_NE(std::system((shell_quote(FILE_ORGANIZER_EXECUTABLE) + " --db " +
-                           shell_quote(missing_db.string()) + " --log-file " +
-                           shell_quote(missing_log.string()) + " >/dev/null 2>&1")
+                           shell_quote(missing_db.string()) + " 2> " +
+                           shell_quote(missing_log.string()) + " >/dev/null")
                               .c_str()),
               0);
     ASSERT_TRUE(fs::exists(missing_log));

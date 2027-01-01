@@ -17,6 +17,5 @@
   "compute_hash": true,
   "threads": 0,
   "log_level": "info",
-  "log_file": "",
   "review_root": "File_Review"
 }

@@ -668,7 +668,9 @@ check ) are also part of this program.
    debug  additionally logs every directory entered and file scanned/hashed, and
   info level logs a progress line every 10,000 files)
 
-•  --log-file <path>  — append structured logs to file
+• Logs are written to stderr as one JSON object per line by default; capture
+  them with shell redirection or  tee  to save/share (there is no  --log-file
+  option)
 
 In LMDB mode, scans perform incremental  (device_id, inode, size_bytes,
 mtime_ns)  diffing to skip unchanged files, reset modified files to  pending ,
@@ -767,7 +769,7 @@ Include/exclude rules live in  settings.json . A minimal copy-paste fragment:
 •  --no-geo-timezone  — do not resolve timezones from GPS/geolocation metadata
   (coordinates are still recorded)
 
-•  --log-level <debug|info|warn|error>  /  --log-file <path>
+•  --log-level <debug|info|warn|error>
 
 Full SHA-256 hashing is mandatory for every completed metadata record (there is
 no  --no-hash  flag); hash failures are recorded explicitly as errors and never
@@ -884,19 +886,18 @@ range-window matching for video/audio, and persisted  fingerprints , replacing
 
 5. File Organizer ( build/file_organizer )
 
-    ./build/file_organizer [--storage lmdb|json] [--db filededup.lmdb] [--review-root File_Review] [--dry-run] [--inventory file_inventory.json] [--recommendations duplicate_recommendations.json] [--output file_operations.json] [--log-level debug|info|warn|error] [--log-file <path>]
+    ./build/file_organizer [--storage lmdb|json] [--db filededup.lmdb] [--review-root File_Review] [--dry-run] [--inventory file_inventory.json] [--recommendations duplicate_recommendations.json] [--output file_operations.json] [--log-level debug|info|warn|error]
 
 In LMDB mode,  file_organizer  reconciles pending durable  intent  operations on
 startup, verifies source/destination identity, refuses occupied conflicting
 destinations, and atomically updates catalog paths and operation status. Like
-the other tools, it accepts  --log-level  (default  info ) and  --log-file
-<path>  to append structured logs (component  organizer ) to a file; failed
-moves are logged as errors and per-file planned/moved operations at  debug
-level.
+the other tools, it accepts  --log-level  (default  info ) and logs JSON lines
+to stderr (component  organizer ); failed moves are logged as errors and
+per-file planned/moved operations at  debug  level.
 
 6. File Renamer ( build/file_renamer )
 
-    ./build/file_renamer [--storage lmdb|json] [--db filededup.lmdb] [--date-source embedded|filesystem-created|filesystem-modified] [--lowercase] [--dry-run] [--suggestions rename_suggestions.json] [--input file_inventory.json] [--metadata file_metadata.json] [--output rename_operations.json] [--fill-date-from-filename] [--no-rename] [--progress-file <path>] [--log-level debug|info|warn|error] [--log-file <path>]
+    ./build/file_renamer [--storage lmdb|json] [--db filededup.lmdb] [--date-source embedded|filesystem-created|filesystem-modified] [--lowercase] [--dry-run] [--suggestions rename_suggestions.json] [--input file_inventory.json] [--metadata file_metadata.json] [--output rename_operations.json] [--fill-date-from-filename] [--no-rename] [--progress-file <path>] [--log-level debug|info|warn|error]
 
 Renamed filenames always place the formatted timestamp first
 ( YYYY-MM-DD_HH-MM-SS , plus  -FF  2-digit subseconds when present in a matching

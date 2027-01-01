@@ -59,14 +59,14 @@ EXPECTED_FLAGS = {
         "--storage", "--db", "--batch-size", "--config", "--output",
         "--progress-file", "--follow-symlinks", "--network-fs",
         "--stat-sync", "--io-retries", "--io-retry-delay-ms", "--no-hash",
-        "--threads", "--workflow-id", "--log-level", "--log-file",
+        "--threads", "--workflow-id", "--log-level",
         "--help",
     ],
     "metadata_extractor": [
         "--storage", "--db", "--input", "--output", "--out",
         "--batch-size", "--threads", "--max-batches",
         "--store-raw-metadata", "--no-geo-timezone", "--log-level",
-        "--log-file", "--help",
+        "--help",
     ],
     "duplicate_detector": [
         "--storage", "--db", "--inventory", "--input", "--metadata",
@@ -85,13 +85,13 @@ EXPECTED_FLAGS = {
     "file_organizer": [
         "--storage", "--db", "--inventory", "--recommendations",
         "--review-root", "--output", "--dry-run", "--log-level",
-        "--log-file", "--help",
+        "--help",
     ],
     "file_renamer": [
         "--storage", "--db", "--input", "--metadata", "--output",
         "--suggestions", "--date-source", "--lowercase", "--dry-run",
         "--fill-date-from-filename", "--no-rename", "--progress-file",
-        "--log-level", "--log-file", "--no-geo-timezone", "--help",
+        "--log-level", "--no-geo-timezone", "--help",
     ],
     "reporter": [
         "--storage", "--db", "--inventory", "--metadata", "--groups",

@@ -144,15 +144,6 @@ metadata_extractor \-\-log\-level debug
 .EE
 .RE
 .TP
-.BI \-\-log\-file " path"
-Append structured logs to
-.IR path .
-.RS
-.EX
-metadata_extractor \-\-log\-file ~/extract.log
-.EE
-.RE
-.TP
 .BR \-h ", " \-\-help
 Print usage help and exit successfully.
 .RS
@@ -180,8 +171,7 @@ metadata_extractor \-\-threads 4
 Keep raw tool payloads for debugging extraction problems:
 .RS
 .EX
-metadata_extractor \-\-store\-raw\-metadata \-\-log\-level debug \e
-    \-\-log\-file ~/extract-debug.log
+metadata_extractor \-\-store\-raw\-metadata \-\-log\-level debug 2> ~/extract-debug.log
 .EE
 .RE
 .PP

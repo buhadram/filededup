@@ -1014,7 +1014,6 @@ void print_usage() {
         << "                                 backfill missing capture dates\n"
         << "  --progress-file <path>         Atomically write live rename progress JSON for monitoring\n"
         << "  --log-level <level>            Log level: debug|info|warn|error (default: info)\n"
-        << "  --log-file <path>              Append logs to file\n"
         << "  --no-geo-timezone              Do not resolve timezones from GPS/geolocation metadata\n"
         << "  -h, --help                     Show this help message\n";
 }
@@ -1037,7 +1036,6 @@ int main(int argc, char** argv) {
     std::string progress_path;
     bool no_geo_timezone = false;
     filededup::LogLevel log_level = filededup::LogLevel::Info;
-    std::string log_file;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1092,9 +1090,6 @@ int main(int argc, char** argv) {
                 return 2;
             }
             log_level = *parsed;
-        } else if (a == "--log-file") {
-            if (i + 1 >= argc) { std::cerr << "Missing value for --log-file\n"; return 2; }
-            log_file = argv[++i];
         } else if (a == "--no-geo-timezone") {
             no_geo_timezone = true;
         } else {
@@ -1110,14 +1105,8 @@ int main(int argc, char** argv) {
     }
 
     filededup::Logger logger;
+    logger.set_app_name("file_renamer");
     logger.set_level(log_level);
-    if (!log_file.empty()) {
-        std::string log_err;
-        if (!logger.set_file(log_file, &log_err)) {
-            std::cerr << log_err << "\n";
-            return 2;
-        }
-    }
     filededup::ProgressWriter progress(progress_path, "file_renamer",
                                        filededup::generate_workflow_id(), logger);
 

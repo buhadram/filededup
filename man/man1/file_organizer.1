@@ -123,15 +123,6 @@ file_organizer \-\-dry\-run \-\-log\-level debug
 .EE
 .RE
 .TP
-.BI \-\-log\-file " path"
-Append structured logs to
-.IR path .
-.RS
-.EX
-file_organizer \-\-log\-file ~/organize.log
-.EE
-.RE
-.TP
 .BR \-h ", " \-\-help
 Print usage help and exit successfully.
 .RS
@@ -153,7 +144,7 @@ Use a review folder on the same volume as the photos, with logging:
 .RS
 .EX
 file_organizer \-\-review\-root /mnt/photos/File_Review \e
-    \-\-log\-level debug \-\-log\-file ~/organize.log \-\-dry\-run
+    \-\-log\-level debug \-\-dry\-run 2> ~/organize.log
 file_organizer \-\-review\-root /mnt/photos/File_Review
 .EE
 .RE
