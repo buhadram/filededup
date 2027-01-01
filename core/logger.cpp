@@ -1,5 +1,7 @@
 #include "logger.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <cctype>
 #include <chrono>
 #include <ctime>
@@ -24,34 +26,6 @@ std::string to_lower_ascii(std::string_view text) {
     out.reserve(text.size());
     for (char ch : text) {
         out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-    }
-    return out;
-}
-
-std::string json_escape(std::string_view text) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(text.size() + 8);
-    for (char ch : text) {
-        const unsigned char c = static_cast<unsigned char>(ch);
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    out += "\\u00";
-                    out.push_back(kHex[(c >> 4) & 0x0f]);
-                    out.push_back(kHex[c & 0x0f]);
-                } else {
-                    out.push_back(ch);
-                }
-                break;
-        }
     }
     return out;
 }
@@ -131,10 +105,14 @@ void Logger::log(LogLevel level, std::string_view component, std::string_view me
     } else {
         logger_name = std::string(component);
     }
-    const std::string line = "{\"ts\":\"" + format_log_timestamp() +
-                             "\",\"level\":\"" + std::string(log_level_name(level)) +
-                             "\",\"logger\":\"" + json_escape(logger_name) +
-                             "\",\"msg\":\"" + json_escape(message) + "\"}\n";
+    // nlohmann::ordered_json preserves insertion order, so the mandatory
+    // fields are emitted in the required ts / level / logger / msg order.
+    nlohmann::ordered_json record;
+    record["ts"] = format_log_timestamp();
+    record["level"] = std::string(log_level_name(level));
+    record["logger"] = logger_name;
+    record["msg"] = std::string(message);
+    const std::string line = record.dump() + "\n";
     if (stderr_enabled_) {
         std::cerr << line;
     }
