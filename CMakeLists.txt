@@ -377,6 +377,7 @@ install(PROGRAMS
     tools/display_metadata.py
     tools/list_duplicates.py
     tools/progress_server.py
+    tools/unzip_noclobber.py
     DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(FILES
