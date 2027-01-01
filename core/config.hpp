@@ -35,6 +35,7 @@ struct ScannerConfig {
     std::vector<std::string> include_patterns;
     bool follow_symlinks = false;
     bool compute_hash = true;
+    bool track_missing = false;  // Opt-in: mark cataloged-but-absent files as Missing.
     std::size_t threads = 0;  // 0 = auto (see resolve_worker_threads).
     NetworkFsMode network_fs = NetworkFsMode::Auto;
     StatSyncMode stat_sync = StatSyncMode::AsStat;

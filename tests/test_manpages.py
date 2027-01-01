@@ -60,7 +60,7 @@ EXPECTED_FLAGS = {
         "--storage", "--db", "--batch-size", "--config", "--output",
         "--progress-file", "--follow-symlinks", "--network-fs",
         "--stat-sync", "--io-retries", "--io-retry-delay-ms", "--no-hash",
-        "--threads", "--workflow-id", "--log-level",
+        "--track-missing", "--threads", "--workflow-id", "--log-level",
         "--help",
     ],
     "metadata_extractor": [
@@ -97,7 +97,7 @@ EXPECTED_FLAGS = {
     "reporter": [
         "--storage", "--db", "--inventory", "--metadata", "--groups",
         "--recommendations", "--operations", "--renames", "--list-files",
-        "--format", "--help",
+        "--format", "--missing", "--help",
     ],
     "json_to_db": [
         "--db", "--inventory", "--metadata", "--catalog", "--create",

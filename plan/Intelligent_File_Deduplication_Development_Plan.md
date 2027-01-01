@@ -53,6 +53,7 @@ Purpose: recursively scan configured directories and create a file inventory.
 - Ignore Synology NAS DSM `@eaDir` metadata directories by default via `"@eaDir"` in `exclude_patterns`; remove it from the configured list to scan them.
 - Optimize traversal and recover cleanly from stale file handles or stalled mounts when scanning network-mounted filesystems (CIFS/SMB, NFS).
 - Incremental scanning is implemented in LMDB mode: unchanged files are skipped via `(device_id, inode, size_bytes, mtime_ns)` diffing (path/size/mtime matching in network-filesystem mode), modified files reset to `pending`, and moved/renamed paths are detected while preserving `file_id`.
+- Opt-in missing-file tracking (`--track-missing`, default off; `"track_missing"` in `settings.json`): after a fully completed scan, cataloged Active files under the scanned roots that were not seen (unchanged/updated/moved) are marked `ScanStatus::Missing`, and the summary reports `missing=N`. The pass is skipped entirely when any scan root fails to open or aborts on mount/network errors, and only paths under the roots actually scanned are eligible (subset scans never mark other roots). A missing file that reappears is marked Active again. LMDB only; combining with `--storage json` is a usage error. See `plan/scanner_missing_file_tracking_plan.md`.
 
 #### Synology `@eaDir` handling
 
@@ -395,9 +396,10 @@ Logged errors:                      0
 `reporter --list-files` replaces the summary with one row per catalog file, in ascending `file_id` order. All rows come from one LMDB read snapshot, so the listing stays consistent even if the catalog changes while it runs. LMDB storage only.
 
 - Columns: `file_id`; `path` (full path, never truncated); `created` (UTC ISO 8601 from `ctime_ns`, blank when the catalog holds no timestamp); `sha256` (first 12 hex characters of the full SHA-256, blank when the file has no full hash, so partial hashes never appear in this column).
+- `--missing` (with `--list-files` only): list only files marked `scan_status == Missing` by `filededup --track-missing` (see §3.1); a usage error without `--list-files`.
 - `--format table` (default): an aligned table with ASCII borders. A first pass over the snapshot measures column widths and a second pass prints, so memory does not grow with the number of files. Widths count UTF-8 code points, not terminal columns. Control characters and malformed bytes print as `?` so each file stays on one line.
 - `--format csv`: RFC 4180 CSV with a header row and LF line endings. A field containing a comma, quote, CR, or LF is quoted, with embedded quotes doubled. Paths are written exactly as stored.
-- Output goes to stdout in place of the summary. Exit codes: 0 success; 2 usage error (`--format` without `--list-files`, an unknown format, or `--storage json`); 1 the catalog cannot be opened or read. If a read fails partway through CSV output, the output stops and the exit code is 1.
+- Output goes to stdout in place of the summary. Exit codes: 0 success; 2 usage error (`--format` or `--missing` without `--list-files`, an unknown format, or `--storage json`); 1 the catalog cannot be opened or read. If a read fails partway through CSV output, the output stops and the exit code is 1.
 - `created` comes from `ctime_ns`, which the scanner fills with the birth time when the filesystem reports it and otherwise with the inode change time. The `has_birth_time` flag records which one it holds, so on filesystems without birth time `has_birth_time` is false and `created` is a change time.
 - JSON storage is not listed. The JSON inventory records only birth time (null when unavailable), so the same file would show a different `created` value than in LMDB output.
 

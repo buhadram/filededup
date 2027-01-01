@@ -331,6 +331,15 @@ if(BUILD_TESTING)
         add_dependencies(test_catalog_interchange json_to_db db_to_json)
         gtest_discover_tests(test_catalog_interchange)
 
+        add_executable(test_scanner_missing tests/test_scanner_missing.cpp)
+        target_link_libraries(test_scanner_missing PRIVATE catalog_store filededup_foundation GTest::gtest_main)
+        target_compile_definitions(test_scanner_missing PRIVATE
+            FILEDEDUP_EXECUTABLE="$<TARGET_FILE:filededup>"
+            DB_TO_JSON_EXECUTABLE="$<TARGET_FILE:db_to_json>"
+        )
+        add_dependencies(test_scanner_missing filededup db_to_json)
+        gtest_discover_tests(test_scanner_missing)
+
         add_executable(test_reporter_listing tests/test_reporter_listing.cpp)
         target_link_libraries(test_reporter_listing PRIVATE catalog_store GTest::gtest_main)
         target_compile_definitions(test_reporter_listing PRIVATE

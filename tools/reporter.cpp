@@ -233,6 +233,7 @@ void print_usage() {
         << "  --renames <path>          Renamer operations manifest for JSON mode\n"
         << "  --list-files              List every catalog file (LMDB only) instead of the summary\n"
         << "  --format <table|csv>      Output format for --list-files (default: table)\n"
+        << "  --missing                 With --list-files: list only files marked missing (LMDB only)\n"
         << "  -h, --help                Show this help message\n";
 }
 
@@ -244,6 +245,7 @@ int main(int argc, char** argv) {
     std::string inv = "file_inventory.json", meta = "file_metadata.json", groups = "duplicate_groups.json";
     std::string recs = "duplicate_recommendations.json", ops = "file_operations.json", ren = "rename_operations.json";
     bool list_files = false;
+    bool missing_only = false;
     std::optional<OutputFormat> format_arg;
 
     for (int i = 1; i < argc; ++i) {
@@ -275,6 +277,8 @@ int main(int argc, char** argv) {
             ren = argv[++i];
         } else if (a == "--list-files") {
             list_files = true;
+        } else if (a == "--missing") {
+            missing_only = true;
         } else if (a == "--format" && i + 1 < argc) {
             const std::string val = argv[++i];
             if (val == "table") format_arg = OutputFormat::Table;
@@ -291,6 +295,10 @@ int main(int argc, char** argv) {
 
     if (format_arg && !list_files) {
         std::cerr << "--format requires --list-files\n";
+        return 2;
+    }
+    if (missing_only && !list_files) {
+        std::cerr << "--missing requires --list-files\n";
         return 2;
     }
     if (list_files && storage == StorageMode::Json) {
@@ -326,7 +334,14 @@ int main(int argc, char** argv) {
             // Both passes of the table writer read through this one snapshot.
             const RowSource rows = [&](const RowVisitor& visit, std::string* err) {
                 return snapshot->for_each_file(
-                    [&](const filededup::CatalogFileRecord& rec) { return visit(listing_row(rec)); }, err);
+                    [&](const filededup::CatalogFileRecord& rec) {
+                        if (missing_only &&
+                            rec.scan_status != filededup::ScanStatus::Missing) {
+                            return true;  // skip non-missing rows
+                        }
+                        return visit(listing_row(rec));
+                    },
+                    err);
             };
             const bool ok = format == OutputFormat::Csv ? write_csv(rows, std::cout, &read_err)
                                                         : write_table(rows, std::cout, &read_err);

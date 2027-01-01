@@ -15,6 +15,7 @@
   "io_retries": 3,
   "io_retry_delay_ms": 100,
   "compute_hash": true,
+  "track_missing": false,
   "threads": 0,
   "log_level": "info",
   "review_root": "File_Review"

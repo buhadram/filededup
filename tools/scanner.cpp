@@ -427,6 +427,7 @@ void print_usage(const char* argv0 = nullptr) {
         << "  --io-retries <N>         Retries for transient ESTALE/network errors (default: 3)\n"
         << "  --io-retry-delay-ms <N>  Initial backoff delay between retries (default: 100)\n"
         << "  --no-hash                Skip SHA-256 hashing during scan (hashing is on by default)\n"
+        << "  --track-missing          Mark cataloged files absent after a completed scan as missing (LMDB only)\n"
         << "  --threads <N>            Local-file hashing workers; network files use 1 (default: auto = CPU threads - 1)\n"
         << "  --workflow-id <id>       Override generated workflow identifier\n"
         << "  --log-level <level>      Log level: debug|info|warn|error (default: info)\n"
@@ -707,6 +708,8 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--no-hash") {
             config.compute_hash = false;
+        } else if (arg == "--track-missing") {
+            config.track_missing = true;
         } else if (arg == "--threads") {
             if (i + 1 >= argc) {
                 std::cerr << "Missing value for --threads\n";
@@ -744,6 +747,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (config.track_missing && storage == StorageMode::Json) {
+        std::cerr << "--track-missing requires --storage lmdb\n";
+        return 2;
+    }
     if (!cli_roots.empty()) {
         config.roots = std::move(cli_roots);
     }
@@ -813,7 +820,8 @@ int main(int argc, char** argv) {
                                 : std::string()) +
                            " network_fs=" + network_fs_mode_name(config.network_fs) +
                            " stat_sync=" + stat_sync_mode_name(config.stat_sync) +
-                           " io_retries=" + std::to_string(config.io_retries));
+                           " io_retries=" + std::to_string(config.io_retries) +
+                           " track_missing=" + (config.track_missing ? "true" : "false"));
 
     progress.start();
 
@@ -826,6 +834,20 @@ int main(int argc, char** argv) {
     if (config.follow_symlinks) {
         dir_opts |= fs::directory_options::follow_directory_symlink;
     }
+
+    // Roots resolved to absolute form for the missing-tracking prefix check:
+    // catalog paths are stored absolute while a CLI root may be relative (".").
+    std::vector<fs::path> abs_roots;
+    for (const auto& root : config.roots) {
+        std::error_code abs_ec;
+        fs::path abs = fs::absolute(root, abs_ec);
+        abs_roots.push_back(abs_ec ? fs::path(root) : abs);
+    }
+
+    // True only while every scan root completes; a skipped or aborted root
+    // disables missing-file tracking so an unreachable subtree is never
+    // mistaken for mass deletion.
+    bool roots_complete = true;
 
     for (const auto& root : config.roots) {
         manifest_roots.push_back(root);
@@ -846,6 +868,7 @@ int main(int argc, char** argv) {
         if (root_excluded) {
             logger.info("scanner", "Skipping root '" + root +
                                    "': excluded by exclude_patterns");
+            roots_complete = false;
             continue;
         }
         std::error_code root_ec;
@@ -859,6 +882,7 @@ int main(int argc, char** argv) {
                 {"message", msg}
             });
             progress.set_errors(errors.size());
+            roots_complete = false;
             continue;
         }
 
@@ -879,6 +903,7 @@ int main(int argc, char** argv) {
                 {"message", iter_ec.message()}
             });
             progress.set_errors(errors.size());
+            roots_complete = false;
             continue;
         }
 
@@ -905,6 +930,7 @@ int main(int argc, char** argv) {
                         {"stage", "scan"},
                         {"message", "Aborted root after repeated network/mount errors: " + msg}
                     });
+                    roots_complete = false;
                     break;
                 }
                 logger.warn("scanner", "Traversal error under '" + root + "': " + msg);
@@ -1013,6 +1039,10 @@ int main(int argc, char** argv) {
         std::size_t moved = 0;
         std::size_t unchanged = 0;
         std::unordered_set<uint64_t> claimed_moved_ids;
+        // File ids observed during this run (unchanged/updated/moved); the
+        // missing-tracking pass treats everything else under the scanned
+        // roots as a candidate for ScanStatus::Missing.
+        std::unordered_set<uint64_t> seen_ids;
 
         struct PendingWrite {
             filededup::CatalogFileRecord record;
@@ -1046,16 +1076,20 @@ int main(int argc, char** argv) {
                     existing->mtime_ns == st.mtime_ns;
 
                 if (unchanged_file) {
+                    seen_ids.insert(existing->file_id);
                     // Refresh birth-time provenance even though the content is
                     // unchanged: legacy records may decode with
                     // has_birth_time=false while statx reports a real birth
-                    // time here, and the evaluator keys off the flag.
+                    // time here, and the evaluator keys off the flag. A record
+                    // previously marked Missing is also reactivated here.
                     const bool provenance_stale =
                         existing->has_birth_time != st.has_created_time ||
                         existing->ctime_ns != st.ctime_ns;
+                    const bool status_stale =
+                        existing->scan_status != filededup::ScanStatus::Active;
                     const bool needs_hash =
                         config.compute_hash && !existing->has_full_sha256;
-                    if (needs_hash || provenance_stale) {
+                    if (needs_hash || provenance_stale || status_stale) {
                         PendingWrite pw;
                         pw.record = *existing;
                         pw.record.ctime_ns = st.ctime_ns;
@@ -1077,6 +1111,7 @@ int main(int argc, char** argv) {
                 }
 
                 // Modified file at same path: keep file_id, reset metadata & cached hashes.
+                seen_ids.insert(existing->file_id);
                 filededup::CatalogFileRecord rec;
                 rec.file_id = existing->file_id;
                 rec.path = path_str;
@@ -1125,6 +1160,7 @@ int main(int argc, char** argv) {
             }
 
             if (moved_match.has_value()) {
+                seen_ids.insert(moved_match->file_id);
                 filededup::CatalogFileRecord rec = *moved_match;
                 rec.path = path_str;
                 rec.ctime_ns = st.ctime_ns;
@@ -1240,8 +1276,59 @@ int main(int argc, char** argv) {
             cat_errors.push_back(std::move(err_rec));
         }
 
-        progress.set_phase("writing", errors.size());
         std::string txn_err;
+        // Opt-in missing-file reconciliation, before the walk results are
+        // committed: the catalog still holds the previous run's state, so the
+        // records added by this run cannot be misread as "missing", while
+        // records absent from this run and not seen (unchanged/updated/moved)
+        // under a scanned root are exactly the deleted files.
+        std::size_t missing = 0;
+        if (config.track_missing) {
+            if (!roots_complete) {
+                logger.warn("scanner", "Missing-file tracking skipped: one or more "
+                                       "scan roots did not complete");
+            } else {
+                std::vector<filededup::CatalogFileRecord> missing_recs;
+                store.for_each_file([&](const filededup::CatalogFileRecord& rec) {
+                    if (rec.scan_status != filededup::ScanStatus::Active) return true;
+                    if (seen_ids.count(rec.file_id) != 0) return true;
+                    bool under_root = false;
+                    for (const auto& ar : abs_roots) {
+                        const std::string& a = ar.string();
+                        if (rec.path == a ||
+                            (rec.path.size() > a.size() &&
+                             rec.path.compare(0, a.size(), a) == 0 &&
+                             rec.path[a.size()] == '/')) {
+                            under_root = true;
+                            break;
+                        }
+                    }
+                    if (!under_root) return true;
+                    missing_recs.push_back(rec);
+                    return true;
+                });
+                missing = missing_recs.size();
+                if (!missing_recs.empty()) {
+                    const bool ok =
+                        store.with_write_txn([&](filededup::CatalogStore::WriteBatch& batch) {
+                            for (auto& rec : missing_recs) {
+                                rec.scan_status = filededup::ScanStatus::Missing;
+                                if (batch.upsert_file(rec, &txn_err) == 0) return false;
+                            }
+                            return true;
+                        }, &txn_err);
+                    if (!ok) {
+                        logger.error("scanner", "LMDB missing-mark write failed: " + txn_err);
+                        progress.finish("failed", errors.size() + 1);
+                        return 1;
+                    }
+                    logger.info("scanner",
+                                "Marked missing files: " + std::to_string(missing));
+                }
+            }
+        }
+
+        progress.set_phase("writing", errors.size());
         for (std::size_t offset = 0; offset < to_write.size(); offset += batch_size) {
             const std::size_t end_idx = std::min(offset + batch_size, to_write.size());
             const bool ok = store.with_write_txn([&](filededup::CatalogStore::WriteBatch& batch) {
@@ -1304,10 +1391,12 @@ int main(int argc, char** argv) {
                                " updated=" + std::to_string(updated) +
                                " moved=" + std::to_string(moved) +
                                " unchanged=" + std::to_string(unchanged) +
+                               " missing=" + std::to_string(missing) +
                                " errors=" + std::to_string(total_errors));
         std::cout << "Scanned " << entries.size() << " files -> " << db_path
                   << " (added=" << added << ", updated=" << updated
                   << ", moved=" << moved << ", unchanged=" << unchanged
+                  << ", missing=" << missing
                   << ", errors=" << total_errors << ")\n";
         return 0;
     }

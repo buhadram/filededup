@@ -466,12 +466,15 @@ Then `./build/filescanner /mnt/synonas/photo --db filededup.lmdb` works the same
 - `--io-retries <N>` — bounded retries for transient `ESTALE`/network errors (default: `3`)
 - `--io-retry-delay-ms <N>` — initial backoff delay between retries (default: `100`)
 - `--no-hash` — skip SHA-256 content hashing during scan (hashing is on by default; set `"compute_hash": false` in `settings.json` to disable it persistently)
+- `--track-missing` — opt-in deletion tracking (LMDB only, default off; also `"track_missing": true` in `settings.json`): after a fully completed scan, cataloged files under the scanned roots that were not seen (unchanged/updated/moved) are marked `missing`, and the summary reports `missing=N`
 - `--threads <N>` — local-file hashing workers (`N >= 1`; default: auto = `max(1, CPU threads - 1)`, configured with `"threads": 0` in `settings.json`); network files always use one worker
 - `--workflow-id <id>` — override generated workflow identifier
 - `--log-level <debug|info|warn|error>` — log verbosity (default: `info`; `debug` additionally logs every directory entered and file scanned/hashed, and info level logs a progress line every 10,000 files)
 - Logs are written to stderr as one JSON object per line by default; capture them with shell redirection or `tee` to save/share (there is no `--log-file` option)
 
 In LMDB mode, scans perform incremental `(device_id, inode, size_bytes, mtime_ns)` diffing to skip unchanged files, reset modified files to `pending`, and update moved/renamed paths while preserving `file_id`.
+
+With `--track-missing` (LMDB only, off by default), a completed scan additionally marks cataloged files that were absent from the scanned roots as `missing` — list them with `reporter --list-files --missing`. The pass is skipped entirely when any scan root fails to open or aborts on mount/network errors (an unreachable NAS share is never mistaken for mass deletion), and only paths under the roots actually scanned are eligible. Moves/renames are detected separately and never counted as missing; a missing file that reappears is marked `active` again automatically.
 
 SHA-256 hashing is enabled by default (`"compute_hash": true` in `settings.json`); use `--no-hash` for a metadata-only run. Local hashing workers default to auto (one CPU thread left for the OS): `"threads": 0` resolves to `max(1, CPU threads - 1)`, and `--threads <N>` requires `N >= 1`.
 
@@ -606,10 +609,10 @@ Renamed filenames always place the formatted timestamp first (`YYYY-MM-DD_HH-MM-
 
 ```bash
 ./build/reporter [--storage lmdb|json] [--db filededup.lmdb] [--inventory ...] [--metadata ...] [--groups ...] [--recommendations ...] [--operations ...] [--renames ...]
-./build/reporter --list-files [--db filededup.lmdb] [--format table|csv]
+./build/reporter --list-files [--db filededup.lmdb] [--format table|csv] [--missing]
 ```
 
-`--list-files` replaces the summary with one row per catalog file, in `file_id` order: `file_id`, the full path, `created`, and the first 12 hex characters of the SHA-256 (blank when the file has no full hash). The default is an aligned table; `--format csv` writes CSV with a header row. It requires LMDB storage (the default). `created` is the file's birth time when the filesystem records it (`has_birth_time`); otherwise it is the inode change time.
+`--list-files` replaces the summary with one row per catalog file, in `file_id` order: `file_id`, the full path, `created`, and the first 12 hex characters of the SHA-256 (blank when the file has no full hash). The default is an aligned table; `--format csv` writes CSV with a header row. It requires LMDB storage (the default). `created` is the file's birth time when the filesystem records it (`has_birth_time`); otherwise it is the inode change time. Add `--missing` to list only files marked `missing` by `filededup --track-missing`.
 
 ### Listing duplicate groups (`tools/list_duplicates.py`)
 

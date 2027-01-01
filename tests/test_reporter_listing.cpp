@@ -277,3 +277,22 @@ TEST(ReporterListingTest, MissingCatalogFailsWithoutCreatingIt) {
     EXPECT_NE(r.err.find("Cannot open LMDB catalog"), std::string::npos) << r.err;
     EXPECT_FALSE(fs::exists(db));
 }
+
+TEST(ReporterListingTest, MissingFilterListsOnlyMissingRecordsAndRequiresListFiles) {
+    TempDir dir("missing_filter");
+    const fs::path db = dir.path() / "cat.lmdb";
+    CatalogFileRecord active = with_full_hash(record("/data/kept.jpg", kTime0), digest_of(0x10));
+    CatalogFileRecord gone = with_full_hash(record("/data/gone.jpg", kTime1), digest_of(0x20));
+    gone.scan_status = ScanStatus::Missing;
+    create_catalog(db, {active, gone});
+
+    const RunResult r = run_reporter(dir, "--list-files --format csv --missing" + db_arg(db));
+    ASSERT_EQ(r.exit_code, 0) << r.err;
+    EXPECT_EQ(r.out, "file_id,path,created,sha256\n2,/data/gone.jpg,2023-11-14T22:13:21Z," +
+                         short_hash(digest_of(0x20)) + "\n");
+
+    // --missing without --list-files is a usage error.
+    const RunResult usage = run_reporter(dir, "--missing" + db_arg(db));
+    EXPECT_EQ(usage.exit_code, 2) << usage.err;
+    EXPECT_NE(usage.err.find("--missing requires --list-files"), std::string::npos) << usage.err;
+}

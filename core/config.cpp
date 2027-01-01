@@ -163,6 +163,12 @@ bool load_scanner_config(const std::filesystem::path& path,
         }
         config.compute_hash = doc.at("compute_hash").get<bool>();
     }
+    if (doc.contains("track_missing")) {
+        if (!doc.at("track_missing").is_boolean()) {
+            return fail("Config field 'track_missing' must be a boolean");
+        }
+        config.track_missing = doc.at("track_missing").get<bool>();
+    }
     if (doc.contains("threads")) {
         if (!doc.at("threads").is_number_unsigned() && !doc.at("threads").is_number_integer()) {
             return fail("Config field 'threads' must be an integer >= 0");

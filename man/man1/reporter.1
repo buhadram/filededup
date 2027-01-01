@@ -144,6 +144,23 @@ reporter \-\-list\-files \-\-format table
 .EE
 .RE
 .TP
+.B \-\-missing
+With
+.BR \-\-list\-files ,
+list only files whose scan status is
+.BR missing
+(files marked by
+.B filededup \-\-track\-missing
+when they disappeared from a scanned root). Requires
+.BR \-\-list\-files ;
+using it alone is a usage error.
+.RS
+.EX
+reporter \-\-list\-files \-\-missing
+reporter \-\-list\-files \-\-missing \-\-format csv > missing_files.csv
+.EE
+.RE
+.TP
 .BR \-h ", " \-\-help
 Print usage help and exit successfully.
 .RS

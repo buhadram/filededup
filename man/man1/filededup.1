@@ -214,6 +214,30 @@ filededup /mnt/photos \-\-no\-hash
 .EE
 .RE
 .TP
+.B \-\-track\-missing
+Mark cataloged files that are absent after the scan as
+.BR missing
+(LMDB only, off by default; equivalent to
+.B "track_missing": true
+in the settings file). After a fully completed scan, every Active catalog
+record under the scanned roots that was not seen during the run (unchanged,
+updated, or moved) is marked
+.BR missing ,
+and the summary reports
+.BR missing=N .
+The pass is skipped entirely when any scan root fails to open or aborts on
+mount/network errors, and only paths under the roots actually scanned are
+eligible. A missing file that reappears is marked
+.B active
+again on the next scan. Use
+.B reporter \-\-list\-files \-\-missing
+to list the marked files.
+.RS
+.EX
+filededup /mnt/photos \-\-db filededup.lmdb \-\-track\-missing
+.EE
+.RE
+.TP
 .BI \-\-threads " N"
 Local\-file hashing workers.
 .IR N
