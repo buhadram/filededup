@@ -77,6 +77,14 @@ if [[ -n "${CONFIG_JSON}" ]]; then
     EVAL_CFG_ARGS=(--config "${CONFIG_JSON}")
 fi
 
+echo
+echo LMDBFILE="${LMDBFILE}"
+echo DUPLICATE_LIST="${DUPLICATE_LIST}"
+echo ZEROSIZE_LIST="${ZEROSIZE_LIST}"
+echo SUGGESTION_JSON="${SUGGESTION_JSON}"
+echo REVIEW_DIR="${REVIEW_DIR}"
+echo THREADS="${THREADS}"
+
 echo "Output dir: ${OUT_DIR}"
 echo "Log dir:    ${LOG_DIR}"
 

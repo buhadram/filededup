@@ -394,7 +394,9 @@ install(FILES
 )
 # Example of the runtime-generated missing-date suggestions document
 # (file_renamer writes the real one to --suggestions, default
-# ./rename_suggestions.json; this installed copy is format reference only).
+# ./rename_suggestions.json; this installed copy is the format reference
+# and the default exclude_extensions template loaded when the
+# --suggestions file defines none).
 install(FILES
     examples/rename_suggestions.json
     DESTINATION ${CMAKE_INSTALL_DATADIR}/filededup/examples

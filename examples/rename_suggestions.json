@@ -1,5 +1,9 @@
 {
   "date_source": "embedded",
+  "exclude_extensions": [
+    ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz",
+    ".zst", ".lz4", ".cab"
+  ],
   "schema_version": "1.0",
   "suggestions": [
     {

@@ -1,12 +1,27 @@
 {
   "date_source": "embedded",
+  "exclude_extensions": [
+    ".zip",
+    ".7z",
+    ".rar",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".bz2",
+    ".tbz2",
+    ".xz",
+    ".txz",
+    ".zst",
+    ".lz4",
+    ".cab"
+  ],
   "schema_version": "1.0",
   "suggestions": [
     {
       "candidate_date_source": "none",
       "candidate_name": null,
       "file_id": 1,
-      "path": "/tmp/filededup_backfill_test_1185726_12/20261227_203801000/IMG_1234.jpg",
+      "path": "/tmp/filededup_backfill_test_1595495_12/20261227_203801000/IMG_1234.jpg",
       "reason": "No valid date from selected source: embedded",
       "suggestion_only": true
     }
