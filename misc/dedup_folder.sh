@@ -98,6 +98,7 @@ filededup "${FULLPATH}" \
     --db "${LMDBFILE}" \
     "${SCAN_CFG_ARGS[@]}" \
     --threads "${THREADS}" \
+    --track-missing \
     --log-level debug
 
 if [[ "${RUN_BENCH:-0}" == "1" ]]; then
@@ -122,38 +123,42 @@ duplicate_detector \
     --exact-only \
     --threads "${THREADS}" \
     --progress-file "${LOG_DIR}/dupdet.log"
-reporter --db "${LMDBFILE}"
 
-# 4a
+# 4
+echo "reporter ..."
+reporter --db "${LMDBFILE}" --list-files --duplicates
+reporter --db "${LMDBFILE}" --list-files --missing
+
+# 5a
 echo
 echo "running list_duplicates.py ..."
 list_duplicates.py --db "${LMDBFILE}" --type exact --output "${DUPLICATE_LIST}"
 
-# 4b - list zero-size files (cannot use --type or --limit)
+# 5b - list zero-size files (cannot use --type or --limit)
 echo
 echo "running list_duplicates.py --zero-size ..."
 list_duplicates.py --db "${LMDBFILE}" --output "${ZEROSIZE_LIST}" --zero-size
 
-# 5
+# 6
 duplicate_evaluator --db "${LMDBFILE}" "${EVAL_CFG_ARGS[@]}"
 
-# 6
+# 7
 echo
 echo "Organizing files..."
 file_organizer --db "${LMDBFILE}" --dry-run --log-level info --review-root "${REVIEW_DIR}"
 
-# 7a
+# 8a
 echo
 echo "Content of ${DUPLICATE_LIST}:"
 cat "${DUPLICATE_LIST}"
 
-# 7b
+# 8b
 echo
 echo "Content of ${ZEROSIZE_LIST}:"
 cat "${ZEROSIZE_LIST}"
 
 
-# 8
+# 9
 echo
 echo "file renaming (dry-run)..."
 file_renamer \
