@@ -83,6 +83,7 @@ flowchart LR
 **External dependencies**
 
 - **LMDB** (`liblmdb-dev`, any version detected by CMake/pkg-config) — mandatory for catalog features; `catalog_store`, `catalog init`, and all LMDB-mode tools.
+- **nlohmann/json** (`nlohmann-json3-dev`, external) — required for all JSON parsing/serialization; configured via `find_package(nlohmann_json)`.
 - **OpenSSL** (optional) — hardware SHA-256; falls back to a built-in FIPS 180-4 implementation.
 - **ExifTool / FFprobe / FFmpeg** (optional) — metadata extraction, media probing, fingerprints.
 - **Python helpers** (installed): `display_metadata.py`, `list_duplicates.py`, `progress_server.py` (standard library only). Optional Python packages: Pillow / tabulate / python3-lmdb; repo-only helper `compute_phash.py` (not installed) uses Pillow.

@@ -9,7 +9,7 @@
 ## Design notes
 
 - LMDB storage only. `--storage json` exits with code 2, because the JSON inventory records birth time only (null when unavailable). The same file would show a different `created` value than in LMDB output.
-- `created` is the birth time where the filesystem reports it. Otherwise it is the inode change time, and the catalog does not record which. The plan (§3.7) and the README say so.
+- `created` is the birth time where the filesystem reports it; otherwise it is the inode change time. The catalog records which via the `has_birth_time` flag (see the plan §3.7).
 - Exit codes: 0 on success; 2 for a usage error (`--format` without `--list-files`, an unknown format, or `--storage json`); 1 when the catalog cannot be opened or read.
 - In table output, table widths count UTF-8 code points, not terminal columns, so wide CJK characters will look misaligned. Control characters and invalid UTF-8 print as `?`.
 - Table output makes two passes over the same snapshot to size the columns, so rows are not buffered in memory.

@@ -118,7 +118,7 @@ The Docker **build context** remains the repository root so the Dockerfile can r
 ### 4.1 Create `deployment/Dockerfile`
 
 - [x] Create **`deployment/Dockerfile`** with separate build and runtime stages.
-- [x] Install the C++20 compiler, CMake, pkg-config, `liblmdb-dev`, `libssl-dev`, and CA certificates only in the build stage.
+- [x] Install the C++20 compiler, CMake, pkg-config, `liblmdb-dev`, `nlohmann-json3-dev`, `libssl-dev`, and CA certificates only in the build stage.
 - [x] Run the normal host test suite in CI and configure the production image with `BUILD_TESTING=OFF`.
 - [x] Install through CMake into `/usr/local` so binaries, default configuration, schemas, and the installed Python helpers (`display_metadata.py`, `list_duplicates.py`, `progress_server.py`) follow the existing installation contract.
 - [x] Include LMDB/OpenSSL runtime libraries, `lmdb-utils`, ExifTool, FFmpeg/ffprobe, Python 3 with `python3-lmdb`, `python3-pil` (Pillow), `python3-tabulate`, `util-linux` (provides `flock`), timezone data, and CA certificates in the runtime stage.

@@ -244,7 +244,9 @@ information_richness@0.10@T{
 File size relative to the largest member in the group.
 T}
 filesystem_timestamp@0.05@T{
-Baseline 50 (tie-broken toward oldest creation timestamp for exact duplicates).
+Baseline 50 (exact duplicates tie-break toward the oldest filesystem birth
+timestamp when the catalog recorded a true birth time; ignored when birth
+time is unavailable).
 T}
 filename_quality@0.05@T{
 85 for descriptive names (60 for IMG_/DSC names), +10 if longer than 20 chars (max 100).
